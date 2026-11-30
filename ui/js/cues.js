@@ -169,7 +169,22 @@ export async function splitCue(idx) {
     toast("这一句还没有文字，无法拆分");
     return;
   }
-  const res = await call("split_cue_item", cue);
+  let wfHint = null;
+  const wf = state.waveform;
+  if (state.mediaLoaded && wf?.peaks?.length && wf.peaks_per_sec > 0) {
+    const pps = wf.peaks_per_sec;
+    const padMs = 500;
+    const i0 = Math.max(0, Math.floor(((cue.start_ms - padMs) / 1000) * pps));
+    const i1 = Math.min(wf.peaks.length, Math.ceil(((cue.end_ms + padMs) / 1000) * pps));
+    if (i1 - i0 >= 5) {
+      wfHint = {
+        peaks_per_sec: pps,
+        slice_start_ms: (i0 / pps) * 1000,
+        peaks: wf.peaks.slice(i0, i1),
+      };
+    }
+  }
+  const res = await call("split_cue_item", cue, wfHint);
   if (res.ok && res.parts?.length === 2) {
     const at = state.subtitles.indexOf(cue); // rows may have moved while waiting
     if (at < 0) return;
@@ -253,8 +268,9 @@ export async function cleanPunctuation({ quiet = false } = {}) {
     return "无需改动";
   }
   replaceCues(res.subtitles, "标点清洗", { select: state.selectedIdx });
-  toast(`已规范 ${res.changed_count} 句标点`, { type: "success", action: undoAction() });
-  return `改了 ${res.changed_count} 句`;
+  const splitMsg = res.split_count ? `，并拆开 ${res.split_count} 处双人对话` : "";
+  toast(`已规范 ${res.changed_count} 处标点${splitMsg}`, { type: "success", action: undoAction() });
+  return `改了 ${res.changed_count} 处`;
 }
 
 const CJK = /[一-鿿]/;

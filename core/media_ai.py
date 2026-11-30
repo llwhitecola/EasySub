@@ -19,7 +19,12 @@ from typing import Any, Callable
 import httpx
 import numpy as np
 
-from core.subtitles import has_cjk, is_foreign_lang_annotated, is_pure_sdh_noise
+from core.subtitles import (
+    has_cjk,
+    is_credits_or_watermark,
+    is_foreign_lang_annotated,
+    is_pure_sdh_noise,
+)
 
 ProgressCallback = Callable[[str, int], None]
 
@@ -839,11 +844,14 @@ def _polish_subtitle_output_line(text: str, to_lang: str, preset_id: str) -> str
     t = re.sub(r"^\[\d+(?:\.\d+)?s\]\s*", "", t).strip()
     if to_lang == "zh":
         t = re.sub(r"[。\.]+([\"”』」]?)$", r"\1", t)
+        if has_cjk(t):
+            t = t.replace("?", "？").replace("!", "！")
         if preset_id in ("us_drama", "scifi_epic"):
-            t = t.replace("？", "?").replace("！", "!")
             t = re.sub(r"[，、；]+([\"”』」]?)$", r"\1", t)
             t = re.sub(r"[，、]", " ", t)
             t = re.sub(r"\s+", " ", t).strip()
+            if has_cjk(t):
+                t = re.sub(r"([！？])\s+(?!-(?![-\d]))", r"\1", t)
     return t
 
 
@@ -1056,9 +1064,13 @@ def translate_subtitles(
     for idx, item in enumerate(updated):
         if item.get("motion"):
             continue
+        if not overwrite_existing and item.get("credit"):
+            continue
         src_txt = (item.get(src_field) or "").strip()
         dst_txt = (item.get(dst_field) or "").strip()
         if not src_txt or not (overwrite_existing or not dst_txt):
+            continue
+        if not overwrite_existing and is_credits_or_watermark(src_txt):
             continue
         if direction == "en_to_zh" and is_pure_sdh_noise(src_txt):
             continue

@@ -134,6 +134,7 @@ function frame(now) {
 
 /* ---------- cue helpers ---------- */
 export const isTop = (cue) => cue.pos === "top";
+export const isCredit = (cue) => Boolean(cue.credit);
 export const trimmed = (v) => String(v ?? "").trim();
 
 export function normalizeCues(list) {
@@ -150,6 +151,10 @@ export function normalizeCues(list) {
         zh: String(c.zh ?? "").replace(/\s*\r?\n\s*/g, " "),
         en: String(c.en ?? "").replace(/\s*\r?\n\s*/g, " "),
       };
+      if (cue.lyric) cue.lyric = true;
+      else delete cue.lyric;
+      if (cue.credit) cue.credit = true;
+      else delete cue.credit;
       if (cue.style_override !== undefined) {
         const override = normalizeCueStyle(cue.style_override);
         if (override) cue.style_override = override;
@@ -207,7 +212,7 @@ export function cueIssues(cue) {
   const out = [];
   const zh = trimmed(cue.zh);
   const en = trimmed(cue.en);
-  if (!isTop(cue) && (!zh || !en)) out.push("missing");
+  if (!isTop(cue) && !isCredit(cue) && (!zh || !en)) out.push("missing");
   if (cue.end_ms - cue.start_ms < LIMITS.minMs) out.push("short");
   if (zhLen(cue) > LIMITS.zhMax || enLen(cue) > LIMITS.enMax) out.push("long");
   return out;

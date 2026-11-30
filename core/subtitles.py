@@ -5,6 +5,7 @@ style presets, and ASS v4+ / SRT export engine.
 
 from __future__ import annotations
 
+import bisect
 import json
 import math
 import re
@@ -21,6 +22,14 @@ from core.lyrics_fx import (
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
 LATIN_RE = re.compile(r"[A-Za-z]")
 ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+ASS_DRAWING_SPAN_RE = re.compile(
+    r"\{[^}]*\\p[1-9]\d*(?![a-zA-Z])[^}]*\}.*?(?:\{[^}]*\\p0(?![a-zA-Z0-9])[^}]*\}|(?=\{[^}]*\\r[^}]*\})|$)",
+    re.DOTALL,
+)
+ASS_VECTOR_PATH_RE = re.compile(
+    r"^\s*m\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?(?:\s+(?:[mnlbspc]|-?\d+(?:\.\d+)?))+\s*$",
+    re.IGNORECASE,
+)
 HTML_TAG_RE = re.compile(r"<[^>]+>")
 DEFAULT_LINE_GAP = 13
 
@@ -253,14 +262,23 @@ def has_cjk(text: str) -> bool:
     return bool(CJK_RE.search(text))
 
 
+def is_ass_vector_drawing(text: str) -> bool:
+    """Detect raw ASS vector polygon path coordinates (e.g. 'm 0 0 l 100 0 100 50')."""
+    return bool(ASS_VECTOR_PATH_RE.match(text or ""))
+
+
 def is_chinese_clean(text: str) -> bool:
     """Strictly contains CJK ideographs."""
     return bool(CJK_RE.search(text))
 
 
 def is_english_clean(text: str) -> bool:
-    """Contains Latin letters [A-Za-z] and NO CJK ideographs (excludes pure symbols/numbers like '♪' or '1999')."""
-    return bool(LATIN_RE.search(text)) and not bool(CJK_RE.search(text))
+    """Contains Latin letters [A-Za-z], NO CJK ideographs, and is NOT an ASS vector drawing path."""
+    return (
+        bool(LATIN_RE.search(text))
+        and not bool(CJK_RE.search(text))
+        and not is_ass_vector_drawing(text)
+    )
 
 
 def cjk_ratio(text: str) -> float:
@@ -272,11 +290,101 @@ def cjk_ratio(text: str) -> float:
 
 
 def clean_subtitle_tags(text: str) -> str:
-    """Strip ASS override blocks {...} and HTML tags <i>...</i>."""
+    """Strip ASS vector drawing spans (\\p1..\\p0), ASS override blocks {...}, and HTML tags <i>...</i>."""
+    text = ASS_DRAWING_SPAN_RE.sub("", text)
     text = ASS_TAG_RE.sub("", text)
     text = HTML_TAG_RE.sub("", text)
     text = text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
-    return text.strip()
+    cleaned = text.strip()
+    if is_ass_vector_drawing(cleaned):
+        return ""
+    return cleaned
+
+
+_TITLE_PARTICLES = {
+    "of", "the", "and", "in", "on", "at", "for", "to", "a", "an",
+    "by", "with", "from", "de", "la", "von", "van", "vs",
+}
+_EN_CONTRACTION_RE = re.compile(
+    r"\b(?:i'm|i'll|i've|i'd|you're|you'll|you've|you'd|we're|we'll|we've|we'd|"
+    r"they're|they'll|they've|he's|he'll|she's|she'll|it's|that's|there's|here's|"
+    r"what's|who's|where's|how's|let's|don't|doesn't|didn't|can't|couldn't|"
+    r"won't|wouldn't|shouldn't|isn't|aren't|wasn't|weren't|haven't|hasn't|hadn't|"
+    r"ain't|c'mon|y'all)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_substantial_en_clause(en_part: str, *, has_explicit_sep: bool = False) -> bool:
+    en = en_part.strip()
+    if not is_english_clean(en):
+        return False
+    words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", en)
+    if not words:
+        return False
+    ends_sent_punct = en.rstrip("\"'”’)]}").endswith((".", "?", "!", "…"))
+    if has_explicit_sep:
+        return len(words) >= 2 or (len(words) == 1 and ends_sent_punct and len(en) >= 3)
+
+    has_contraction = bool(_EN_CONTRACTION_RE.search(en))
+    if len(words) < 3 and not (len(words) == 2 and (has_contraction or ends_sent_punct)):
+        return False
+    non_particle_lower = [w for w in words if w.islower() and w not in _TITLE_PARTICLES]
+    return has_contraction or bool(non_particle_lower) or (ends_sent_punct and any(w.islower() for w in words))
+
+
+def _try_split_flattened_same_line(line: str) -> tuple[str, str] | None:
+    """
+    Split a single line where Chinese and English translations were flattened onto one line
+    (e.g. '别怕 Don't be afraid.' or '晚上好 / Good evening'), while NEVER splitting natural
+    code-switching like '你拿到 VIP 卡了吗？', '我刚去了 New York City', or '我最爱看 Lord of the Rings'.
+    """
+    if not (has_cjk(line) and LATIN_RE.search(line)):
+        return None
+
+    # 1) Explicit bilingual separator: ' / ', ' | ', ' || ', '\t'
+    sep_parts = re.split(r"\s*(?:\|\||\|)\s*|\s+/\s+|\t+", line)
+    if len(sep_parts) == 2:
+        p0, p1 = sep_parts[0].strip(), sep_parts[1].strip()
+        if has_cjk(p0) and not LATIN_RE.search(p0) and _is_substantial_en_clause(p1, has_explicit_sep=True):
+            return p0, p1
+        if has_cjk(p1) and not LATIN_RE.search(p1) and _is_substantial_en_clause(p0, has_explicit_sep=True):
+            return p1, p0
+
+    # 2) Unseparated bipartite line: all CJK must sit strictly on one side and all Latin on the other!
+    cjk_matches = list(CJK_RE.finditer(line))
+    lat_matches = list(LATIN_RE.finditer(line))
+    if not cjk_matches or not lat_matches:
+        return None
+    first_cjk, last_cjk = cjk_matches[0].start(), cjk_matches[-1].end()
+    first_lat, last_lat = lat_matches[0].start(), lat_matches[-1].end()
+
+    cjk_char_count = len(cjk_matches)
+    # Case A: [Chinese] + [English]
+    if last_cjk < first_lat:
+        # Include any trailing CJK/sentence punctuation attached to the Chinese segment
+        m_tail = re.match(r"^[。？！，、；：…—”’）》】?!.\s]*", line[last_cjk:])
+        cut = last_cjk + (m_tail.end() if m_tail else 0)
+        # Do not swallow leading quote/bracket belonging to English
+        zh_part = line[:cut].strip()
+        en_part = line[cut:].strip()
+        zh_valid = cjk_char_count >= 2 or (cjk_char_count == 1 and bool(re.search(r"[？?！!]", zh_part)))
+        if zh_valid and not LATIN_RE.search(zh_part) and _is_substantial_en_clause(en_part):
+            return zh_part, en_part
+
+    # Case B: [English] + [Chinese]
+    if last_lat < first_cjk:
+        # Include any leading CJK opening punctuation/dash attached to the Chinese segment
+        prefix_before_cjk = line[:first_cjk]
+        m_lead_zh = re.search(r"[（《【“‘「『—\s]*$", prefix_before_cjk)
+        cut = m_lead_zh.start() if m_lead_zh else first_cjk
+        en_part = line[:cut].strip()
+        zh_part = line[cut:].strip()
+        zh_valid = cjk_char_count >= 2 or (cjk_char_count == 1 and bool(re.search(r"[？?！!]", zh_part)))
+        if zh_valid and not LATIN_RE.search(zh_part) and _is_substantial_en_clause(en_part):
+            return zh_part, en_part
+
+    return None
 
 
 def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, str]:
@@ -308,6 +416,9 @@ def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, 
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     if len(lines) == 1:
         line = lines[0]
+        same_line_pair = _try_split_flattened_same_line(line)
+        if same_line_pair is not None:
+            return same_line_pair
         if is_chinese_clean(line):
             return line, ""
         if is_english_clean(line):
@@ -327,13 +438,22 @@ def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, 
         else:
             neutral_lines.append(ln)
 
+    def _join_lang_lines(lang_lines: list[str]) -> str:
+        if (
+            len(lang_lines) == 2
+            and not re.match(r"^-(?![-\d])", lang_lines[0])
+            and re.match(r"^-(?![-\d])\s*\S", lang_lines[1])
+        ):
+            return f"- {lang_lines[0]} {lang_lines[1]}"
+        return " ".join(lang_lines)
+
     if zh_lines and en_lines:
         if neutral_lines:
             zh_lines.extend(neutral_lines)
-        return " ".join(zh_lines), " ".join(en_lines)
+        return _join_lang_lines(zh_lines), _join_lang_lines(en_lines)
 
     # All lines same language: keep together
-    joined = " ".join(lines)
+    joined = _join_lang_lines(lines)
     if is_english_clean(joined):
         return "", joined
     return joined, ""
@@ -413,33 +533,113 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
 
         text_body = "\n".join(lines[time_line_idx + 1 :])
         zh, en = split_bilingual_lines(text_body, lang_hint=lang_hint)
-        items.append(
-            {
-                "id": len(items) + 1,
-                "start_ms": start_ms,
-                "end_ms": end_ms,
-                "zh": zh,
-                "en": en,
-            }
-        )
+        ev_item: dict[str, Any] = {
+            "id": len(items) + 1,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "zh": zh,
+            "en": en,
+        }
+        if (bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en):
+            ev_item["credit"] = True
+        items.append(ev_item)
 
-    # Automatically merge pseudo-bilingual SRTs where CN and EN are separate blocks at matching timestamps (<=150ms)
+    # Automatically merge dual-track SRTs where CN and EN are separate blocks at matching/overlapping timestamps
     if lang_hint == "auto" and len(items) >= 2:
         auto_res = merge_internal_bilingual_lines(
-            items, tolerance_ms=150, time_base="union", match_mode="tolerance", preview_only=False
+            items, tolerance_ms=250, time_base="union", match_mode="smart", preview_only=False
         )
         if auto_res["matched_count"] > 0:
             return auto_res["subtitles"]
     return items
 
 
+_ASS_POS_Y_RE = re.compile(r"\\(?:pos|move)\(\s*-?\d+(?:\.\d+)?\s*,\s*(-?\d+(?:\.\d+)?)")
+_ASS_LYRIC_STYLE_RE = re.compile(
+    r"(?:lyric|song|music|karaoke|insert|(?:^|[\s_\-])(?:op|ed)(?:$|[\s_\-0-9])|歌词|插曲|片头曲|片尾曲|主题曲|唱词)",
+    re.IGNORECASE,
+)
+_ASS_CREDIT_STYLE_RE = re.compile(
+    r"(?:credit|staff|watermark|制作|署名|职员|字幕组|压制)",
+    re.IGNORECASE,
+)
+
+
+def _collapse_ass_duplicate_events(
+    events: list[dict[str, Any]], max_gap_ms: int = 50
+) -> list[dict[str, Any]]:
+    """
+    Collapse multi-layer shadow/glow clones and frame-by-frame (e.g. 24/60fps) animation slices
+    in ASS files that share identical (pos_is_top, zh, en) and overlap or touch within <= max_gap_ms.
+    """
+    if len(events) < 2:
+        return events
+
+    groups: dict[tuple[bool, str, str], list[dict[str, Any]]] = {}
+    for ev in events:
+        key = (ev.get("pos") == "top", ev.get("zh", ""), ev.get("en", ""))
+        groups.setdefault(key, []).append(ev)
+
+    collapsed: list[dict[str, Any]] = []
+    for grp in groups.values():
+        grp.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
+        cur = dict(grp[0])
+        for nxt in grp[1:]:
+            if int(nxt["start_ms"]) <= int(cur["end_ms"]) + max_gap_ms:
+                cur["end_ms"] = max(int(cur["end_ms"]), int(nxt["end_ms"]))
+                if nxt.get("lyric"):
+                    cur["lyric"] = True
+                if nxt.get("credit"):
+                    cur["credit"] = True
+            else:
+                collapsed.append(cur)
+                cur = dict(nxt)
+        collapsed.append(cur)
+
+    collapsed.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
+    return collapsed
+
+
 def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
     content = content.replace("\r\n", "\n").replace("\r", "\n")
     section = ""
+    play_res_x = 0.0
+    play_res_y = 0.0
     style_fields: list[str] = []
+    style_rows_raw: list[dict[str, str]] = []
     top_style_names: set[str] = set()
+    lyric_style_names: set[str] = set()
+    credit_style_names: set[str] = set()
     format_fields: list[str] = []
     raw_events: list[dict[str, Any]] = []
+    styles_finalized = False
+
+    def finalize_styles() -> None:
+        nonlocal play_res_y, styles_finalized
+        if styles_finalized:
+            return
+        styles_finalized = True
+        if play_res_y <= 0:
+            play_res_y = round(play_res_x * 9.0 / 16.0) if play_res_x >= 600 else 288.0
+        for srow in style_rows_raw:
+            sname = srow.get("name", "")
+            if not sname:
+                continue
+            align_val = srow.get("alignment", "2").strip()
+            try:
+                mv_val = float(srow.get("marginv", "0") or 0)
+            except ValueError:
+                mv_val = 0.0
+            if (
+                align_val in ("7", "8", "9")
+                or (align_val in ("1", "2", "3") and mv_val >= play_res_y * 0.55)
+                or any(kw in sname.lower() for kw in ("注释", "top", "sign"))
+            ):
+                top_style_names.add(sname)
+            if _ASS_LYRIC_STYLE_RE.search(sname):
+                lyric_style_names.add(sname)
+            if _ASS_CREDIT_STYLE_RE.search(sname):
+                credit_style_names.add(sname)
 
     for line in content.split("\n"):
         stripped = line.strip()
@@ -447,21 +647,31 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
             continue
         if stripped.startswith("[") and stripped.endswith("]"):
             section = stripped.lower()
+            if section == "[events]":
+                finalize_styles()
             continue
 
-        # Detect top-aligned styles (Alignment in 7, 8, 9 or named 注释/top/sign)
+        if section == "[script info]":
+            low = stripped.lower()
+            if low.startswith("playresx:"):
+                try:
+                    play_res_x = float(stripped.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            elif low.startswith("playresy:"):
+                try:
+                    play_res_y = float(stripped.split(":", 1)[1].strip())
+                except ValueError:
+                    pass
+            continue
+
+        # Collect styles (Alignment, MarginV, and semantic style names for top/lyric/credits)
         if section in ("[v4+ styles]", "[v4 styles]"):
             if stripped.lower().startswith("format:"):
                 style_fields = [f.strip().lower() for f in stripped.split(":", 1)[1].split(",")]
             elif stripped.lower().startswith("style:") and style_fields:
                 sparts = [p.strip() for p in stripped.split(":", 1)[1].split(",")]
-                srow = dict(zip(style_fields, sparts))
-                sname = srow.get("name", "")
-                align_val = srow.get("alignment", "2")
-                if align_val in ("7", "8", "9") or any(
-                    kw in sname.lower() for kw in ("注释", "top", "sign")
-                ):
-                    top_style_names.add(sname)
+                style_rows_raw.append(dict(zip(style_fields, sparts)))
             continue
 
         if section != "[events]":
@@ -471,6 +681,7 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
             fields_str = stripped.split(":", 1)[1]
             format_fields = [f.strip().lower() for f in fields_str.split(",")]
         elif stripped.lower().startswith("dialogue:"):
+            finalize_styles()
             if not format_fields:
                 format_fields = [
                     "layer",
@@ -492,30 +703,62 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
             start_ms = parse_ass_timestamp(row.get("start", "0:00:00.00"))
             end_ms = parse_ass_timestamp(row.get("end", "0:00:02.00"))
             style_used = (row.get("style") or "").strip()
+            effect_used = (row.get("effect") or "").strip()
             text = row.get("text", "")
-            is_top = (
+
+            # Detect upper-screen positioning via Top Style, \an7/8/9, legacy \a5/6/7, or \pos/\move in upper 42% of PlayResY
+            pos_m = _ASS_POS_Y_RE.search(text)
+            pos_in_upper = False
+            if pos_m and play_res_y > 0:
+                try:
+                    py = float(pos_m.group(1))
+                    pos_in_upper = 0.0 <= py <= play_res_y * 0.42
+                except ValueError:
+                    pos_in_upper = False
+
+            explicit_bot_align = bool(re.search(r"\\an[123]\b", text)) and not pos_in_upper
+            is_top = not explicit_bot_align and (
                 style_used in top_style_names
-                or bool(re.search(r"\\an[789]\b", text))
+                or bool(re.search(r"\\an[789]\b|\\a[567]\b", text))
+                or pos_in_upper
             )
+
             zh, en = split_bilingual_lines(text, lang_hint=lang_hint)
             if not zh and not en:
                 continue
+
+            is_lyric = (
+                style_used in lyric_style_names
+                or bool(_ASS_LYRIC_STYLE_RE.search(effect_used))
+                or bool(re.search(r"[♪♫♬♩]", f"{zh} {en}"))
+            )
+            is_credit = style_used in credit_style_names or (
+                (bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en)
+            )
+
             ev_obj: dict[str, Any] = {
                 "id": len(raw_events) + 1,
                 "start_ms": start_ms,
-                "end_ms": max(end_ms, start_ms + 500),
+                "end_ms": max(end_ms, start_ms + 10),
                 "zh": zh,
                 "en": en,
             }
             if is_top:
                 ev_obj["pos"] = "top"
+            if is_lyric and not is_credit:
+                ev_obj["lyric"] = True
+            if is_credit:
+                ev_obj["credit"] = True
             raw_events.append(ev_obj)
 
+    raw_events = _collapse_ass_duplicate_events(raw_events, max_gap_ms=50)
+    for ev in raw_events:
+        ev["end_ms"] = max(int(ev["end_ms"]), int(ev["start_ms"]) + 500)
     raw_events.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
     reindex_subtitles(raw_events)
     if lang_hint == "auto" and len(raw_events) >= 2:
         auto_res = merge_internal_bilingual_lines(
-            raw_events, tolerance_ms=150, time_base="union", match_mode="tolerance", preview_only=False
+            raw_events, tolerance_ms=250, time_base="union", match_mode="smart", preview_only=False
         )
         if auto_res["matched_count"] > 0:
             return auto_res["subtitles"]
@@ -657,6 +900,335 @@ def _resolve_merged_times(
     return s, e
 
 
+_SDH_FULL_LINE_RE = re.compile(
+    r"^[\s♪♫♬\-\–\—]*(?:[\(\[（【][^)\]）】]*[\)\]）】][\s♪♫♬\-\–\—]*)+$"
+)
+_SDH_INLINE_TAG_RE = re.compile(r"[\(\[][^)\]]{1,70}[\)\]]")
+_FOREIGN_LANG_PREFIX_RE = re.compile(r"^[（\(【\[].{1,8}语[）\)】\]]")
+
+_SDH_ACOUSTIC_EN_RE = re.compile(
+    r"\b(?:sigh\w*|grunt\w*|groan\w*|gasp\w*|pant\w*|laugh\w*|chuckl\w*|giggl\w*|snicker\w*|"
+    r"sob\w*|cry|cries|crying|weep\w*|sniff\w*|snort\w*|cough\w*|throat|scream\w*|shriek\w*|"
+    r"shout\w*|yell\w*|roar\w*|howl\w*|whisper\w*|murmur\w*|mutter\w*|stammer\w*|stutter\w*|"
+    r"breath\w*|exhal\w*|inhal\w*|wheez\w*|yawn\w*|hiccup\w*|slurp\w*|gulp\w*|chew\w*|smack\w*|"
+    r"clap\w*|applau\w*|cheer\w*|boo\w*|hiss\w*|whistl\w*|hum|hums|humming|sing|sings|singing|"
+    r"music|song|melody|tune|lyric\w*|instrument\w*|piano|guitar|drum\w*|violin|playing|beat|"
+    r"footstep\w*|door\w*|knock\w*|slam\w*|creak\w*|squeak\w*|click\w*|clack\w*|clatter\w*|"
+    r"rattl\w*|jingl\w*|beep\w*|buzz\w*|ring\w*|bell\w*|chim\w*|siren\w*|alarm\w*|horn\w*|honk\w*|"
+    r"engine\w*|tire\w*|screech\w*|brak\w*|gun\w*|shot\w*|explosi\w*|boom\w*|blast\w*|crash\w*|"
+    r"smash\w*|shatter\w*|thud\w*|thump\w*|bang\w*|pop\w*|snap\w*|crack\w*|rumbl\w*|thunder\w*|"
+    r"wind|rain\w*|storm\w*|water|splash\w*|drip\w*|rustl\w*|bark\w*|growl\w*|meow\w*|chirp\w*|"
+    r"chatter\w*|commotion|inaudible|indistinct|unintelligible|muffled|faint|distant|"
+    r"over\s+radio|over\s+pa|over\s+phone|narrat\w*|announc\w*|speaks?\s+in|speaking|"
+    r"silence|pauses?|pausing|static|feedback|bleep\w*)\b",
+    re.IGNORECASE,
+)
+_SDH_ACOUSTIC_ZH_RE = re.compile(
+    r"(?:音效|音乐|伴奏|歌声|掌声|笑声|哭声|叹气|叹息|喘息|咳嗽|清嗓|尖叫|欢呼|"
+    r"脚步声|敲门声|开门声|关门声|铃声|电话铃|警笛|枪声|爆炸声|雷声|雨声|风声|嘈杂声|低语|耳语)"
+)
+_CREDITS_ZH_RE = re.compile(
+    r"(?:字幕组|压制组|译制组|翻译组|特效组|仅供[^。！？\n]{0,14}(?:交流|学习|试看)|"
+    r"严禁(?:商用|转载|用于商业)|禁止(?:商用|用于商业)|商业用途|本字幕由|原创翻译|双语字幕制作|"
+    r"关注(?:微信|公众号|微博)|(?:时间轴|压制|后期|校对|总监|监制|统筹|听译|片源|美工|特效)\s*[:：]\s*\S|"
+    r"^\s*(?:翻译|译制|听译|轴|鸣谢)\s*[:：]\s*[^。！？?!\n]{1,36}$|"
+    r"翻译\s*[:：].*(?:校对|时间轴|后期|压制|监制|总监|@))"
+)
+_CREDITS_EN_RE = re.compile(
+    r"(?:\bsubtitles?\s+by\b|\bsynced\s+and\s+corrected\s+by\b|\bsync\s*(?:&|and)\s*corrections?\b|"
+    r"\bresync(?:ed)?\s+by\b|\btranscript(?:ion)?\s+by\b|\bcaptions?\s+by\b|"
+    r"\bopensubtitles\.org\b|\baddic7ed\.com\b|\bsubscene\.com\b|\bpodnapisi\.net\b|\bwww\.ydy\.com\b|\bzimuzu\b)",
+    re.IGNORECASE,
+)
+
+
+def is_pure_sdh_noise(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    if re.fullmatch(r"[\s♪♫♬\-\–\—]+", t):
+        return True
+    return bool(_SDH_FULL_LINE_RE.match(t))
+
+
+def is_sdh_sound_cue(text: str) -> bool:
+    """
+    Identify acoustic/hearing-impaired SDH cues like '(sighs)', '[door slams]', '[music playing]', '♪'
+    that have NO spoken translation, while returning False for genuine on-screen title/location cards
+    like '[Three Years Later]' or '（三年后）' so those can still pair across languages!
+    """
+    t = (text or "").strip()
+    if not t:
+        return False
+    if re.fullmatch(r"[\s♪♫♬\-\–\—]+", t):
+        return True
+    if not _SDH_FULL_LINE_RE.match(t):
+        return False
+
+    inner = re.sub(r"[\s♪♫♬\-\–\—\(\)\[\]（）【】]+", " ", t).strip()
+    if not inner:
+        return True
+    if has_cjk(inner):
+        return bool(_SDH_ACOUSTIC_ZH_RE.search(inner))
+    if _SDH_ACOUSTIC_EN_RE.search(inner):
+        return True
+    # Lowercase-only English parentheticals like '(softly)', '[hesitates]' are stage directions,
+    # whereas capitalized cards like '[Three Years Later]' or '[London, 1940]' are on-screen signs!
+    if re.search(r"\d", inner):
+        return False
+    return inner == inner.lower()
+
+
+def is_credits_or_watermark(text: str) -> bool:
+    """Detect fansub credits, watermarks, or non-dialogue disclaimers without false positives on dialogue."""
+    t = (text or "").strip()
+    if not t:
+        return False
+    return bool(_CREDITS_ZH_RE.search(t) or _CREDITS_EN_RE.search(t))
+
+
+def is_foreign_lang_annotated(zh_text: str) -> bool:
+    return bool(_FOREIGN_LANG_PREFIX_RE.search((zh_text or "").strip()))
+
+
+def _join_merged_slice_texts(texts: list[str]) -> str:
+    parts = [t.strip() for t in texts if t and t.strip()]
+    if not parts:
+        return ""
+    if len(parts) == 1:
+        return parts[0]
+    joined = " ".join(parts)
+    # Collapse stitched continuation ellipses like 'Wait... ...for me' -> 'Wait for me'
+    joined = re.sub(r"(?:\.{2,}|…+)\s+(?:\.{2,}|…+)\s*", " ", joined)
+    return re.sub(r"\s+", " ", joined).strip()
+
+
+def _score_pair_slice(
+    cn_slice: list[dict[str, Any]],
+    en_slice: list[dict[str, Any]],
+    align_mode: str,
+    tol: int,
+) -> int:
+    """
+    Symmetric integer affinity score (> 0 iff valid match, 0 iff disallowed) for pairing
+    `cn_slice` (1..3 cues) with `en_slice` (1..3 cues) using frozen original timestamps.
+    100% invariant under swapping CN <-> EN!
+    """
+    c_s, c_e = int(cn_slice[0]["start_ms"]), int(cn_slice[-1]["end_ms"])
+    e_s, e_e = int(en_slice[0]["start_ms"]), int(en_slice[-1]["end_ms"])
+    start_diff = abs(c_s - e_s)
+    end_diff = abs(c_e - e_e)
+    overlap = min(c_e, e_e) - max(c_s, e_s)
+    dur_c = max(1, c_e - c_s)
+    dur_e = max(1, e_e - e_s)
+
+    if len(cn_slice) == 1 and len(en_slice) == 1:
+        if align_mode in ("tolerance", "strict_time"):
+            if start_diff <= tol and end_diff <= tol:
+                return max(1, 100_000 - (start_diff + end_diff) * 10)
+            return 0
+        if align_mode == "smart":
+            tol_ok = start_diff <= tol and end_diff <= max(tol, 350)
+            ov_ok = (
+                overlap > 0
+                and (overlap / min(dur_c, dur_e)) >= 0.65
+                and start_diff <= 500
+                and end_diff <= 800
+            )
+            if tol_ok or ov_ok:
+                return max(1, 100_000 + max(0, overlap) * 5 - (start_diff + end_diff) * 20)
+            return 0
+        if align_mode == "overlap":
+            if overlap > 0:
+                return max(1, 50_000 + overlap * 20 - (start_diff + end_diff) * 3)
+            if start_diff <= tol and end_diff <= tol:
+                return max(1, 20_000 - (start_diff + end_diff) * 5)
+            return 0
+
+        # align_mode == 'time' (1:1)
+        mid_dist = abs((c_s + c_e) * 0.5 - (e_s + e_e) * 0.5)
+        if overlap > 0:
+            span = max(1, max(c_e, e_e) - min(c_s, e_s))
+            iou_bonus = int(round((overlap / span) * 4_000))
+            base = 10_000 + overlap * 2 + iou_bonus - int(round((start_diff + end_diff) * 0.8))
+        elif mid_dist <= tol:
+            base = int(round(4_500 * (1.0 - mid_dist / max(1.0, tol + 1.0)) - (start_diff + end_diff) * 0.3))
+        else:
+            return 0
+    else:
+        # Multi-cue group (1:2, 2:1, 1:3, 3:1), allowed only in align_mode == 'time'
+        if align_mode != "time" or (len(cn_slice) > 1 and len(en_slice) > 1):
+            return 0
+        big = cn_slice[0] if len(cn_slice) == 1 else en_slice[0]
+        subs = en_slice if len(cn_slice) == 1 else cn_slice
+        b_s, b_e = int(big["start_ms"]), int(big["end_ms"])
+
+        # 1) Consecutive fragments must be temporally close
+        for r in range(len(subs) - 1):
+            if int(subs[r + 1]["start_ms"]) - int(subs[r]["end_ms"]) > max(800, tol):
+                return 0
+        # 2) Every fragment must genuinely overlap `big`
+        for s in subs:
+            s_s, s_e = int(s["start_ms"]), int(s["end_ms"])
+            sub_ov = min(b_e, s_e) - max(b_s, s_s)
+            req_ov = min(200, int(0.35 * max(1, s_e - s_s)))
+            if sub_ov < max(100, req_ov):
+                return 0
+        # 3) Combined span must fit `big` meaningfully better than any single fragment alone
+        comb_err = abs(b_s - int(subs[0]["start_ms"])) + abs(b_e - int(subs[-1]["end_ms"]))
+        best_single_err = min(abs(b_s - int(s["start_ms"])) + abs(b_e - int(s["end_ms"])) for s in subs)
+        if comb_err > best_single_err - 150:
+            return 0
+
+        span = max(1, max(c_e, e_e) - min(c_s, e_s))
+        iou_bonus = int(round((max(0, overlap) / span) * 4_000))
+        base = (
+            10_000
+            + max(0, overlap) * 2
+            + iou_bonus
+            - int(round((start_diff + end_diff) * 0.8))
+            + 3_500 * (len(subs) - 1)
+        )
+
+    # Zero-AI cross-lingual structural tie-breakers (strictly symmetric!)
+    zh_txt = _join_merged_slice_texts([x.get("zh", "") for x in cn_slice])
+    en_txt = _join_merged_slice_texts([x.get("en", "") for x in en_slice])
+    zh_q = zh_txt.rstrip("\"'”’)]}").endswith(("?", "？"))
+    en_q = en_txt.rstrip("\"'”’)]}").endswith(("?", "？"))
+    if zh_q and en_q:
+        base += 800
+    elif zh_q != en_q:
+        base -= 300
+
+    zh_ex = zh_txt.rstrip("\"'”’)]}").endswith(("!", "！"))
+    en_ex = en_txt.rstrip("\"'”’)]}").endswith(("!", "！"))
+    if zh_ex and en_ex:
+        base += 500
+
+    if ("♪" in zh_txt or "♫" in zh_txt) and ("♪" in en_txt or "♫" in en_txt):
+        base += 1_200
+
+    zh_nums = set(re.findall(r"\d+", zh_txt))
+    en_nums = set(re.findall(r"\d+", en_txt))
+    if zh_nums and (zh_nums & en_nums):
+        base += 1_200
+
+    return max(1, base) if base > 0 else 0
+
+
+def _align_cn_en_monotonic(
+    cn_cues: list[dict[str, Any]],
+    en_cues: list[dict[str, Any]],
+    align_mode: str,
+    tol: int,
+) -> list[tuple[int, int, int, int]]:
+    """
+    Find the globally optimal monotonic non-crossing sequence of matched blocks
+    (ci_start, ci_end, ej_start, ej_end) maximizing total affinity via O(|B| log N)
+    Sweep-Line + Prefix-Max Fenwick Tree DP.
+    """
+    m, n = len(cn_cues), len(en_cues)
+    if m == 0 or n == 0:
+        return []
+
+    cn_starts = [int(c["start_ms"]) for c in cn_cues]
+    cn_ends = [int(c["end_ms"]) for c in cn_cues]
+    en_starts = [int(e["start_ms"]) for e in en_cues]
+    en_ends = [int(e["end_ms"]) for e in en_cues]
+    reach = max(tol + 3_500, 6_000)
+    allow_multi = align_mode == "time"
+    max_k = 3 if allow_multi else 1
+    two_tol = tol * 2
+
+    # Generate sparse candidate blocks: (i_start, i_end, j_start, j_end, score)
+    blocks: list[tuple[int, int, int, int, int]] = []
+    blocks_by_i: list[list[int]] = [[] for _ in range(m)]
+
+    for i in range(m):
+        c_s = cn_starts[i]
+        c_e = cn_ends[i]
+        c_e_max = cn_ends[min(m - 1, i + max_k - 1)]
+        j_lo = max(0, bisect.bisect_left(en_starts, c_s - reach) - 3)
+        j_hi = bisect.bisect_right(en_starts, c_e_max + reach)
+
+        for j in range(j_lo, j_hi):
+            e_s = en_starts[j]
+            e_e = en_ends[j]
+            ov = (c_e if c_e < e_e else e_e) - (c_s if c_s > e_s else e_s)
+
+            # (1, 1): fast reject before allocating slices
+            if ov > 0 or abs((c_s + c_e) - (e_s + e_e)) <= two_tol:
+                sc11 = _score_pair_slice(cn_cues[i : i + 1], en_cues[j : j + 1], align_mode, tol)
+                if sc11 > 0:
+                    bid = len(blocks)
+                    blocks.append((i, i + 1, j, j + 1, sc11))
+                    blocks_by_i[i].append(bid)
+
+            # Multi-cue groups require the first fragment (i, j) itself to overlap >= 100ms
+            if allow_multi and ov >= 100:
+                for k in (2, 3):
+                    if j + k <= n:
+                        sc1k = _score_pair_slice(cn_cues[i : i + 1], en_cues[j : j + k], align_mode, tol)
+                        if sc1k > 0:
+                            bid = len(blocks)
+                            blocks.append((i, i + 1, j, j + k, sc1k))
+                            blocks_by_i[i].append(bid)
+                for k in (2, 3):
+                    if i + k <= m:
+                        sck1 = _score_pair_slice(cn_cues[i : i + k], en_cues[j : j + 1], align_mode, tol)
+                        if sck1 > 0:
+                            bid = len(blocks)
+                            blocks.append((i, i + k, j, j + 1, sck1))
+                            blocks_by_i[i].append(bid)
+
+    if not blocks:
+        return []
+
+    # 1-based Fenwick Tree over j_end in 0..n storing (score, matched_items_count, block_id)
+    size = n + 1
+    bit_val: list[tuple[int, int, int]] = [(0, 0, -1)] * (size + 1)
+    prev_block = [-1] * len(blocks)
+    commits_at_i: list[list[tuple[int, tuple[int, int, int]]]] = [[] for _ in range(m + 1)]
+
+    def bit_update(j_pos: int, cand: tuple[int, int, int]) -> None:
+        idx = j_pos + 1
+        while idx <= size:
+            if cand[:2] > bit_val[idx][:2]:
+                bit_val[idx] = cand
+            idx += idx & -idx
+
+    def bit_query(j_limit: int) -> tuple[int, int, int]:
+        idx = j_limit + 1
+        best = (0, 0, -1)
+        while idx > 0:
+            if bit_val[idx][:2] > best[:2]:
+                best = bit_val[idx]
+            idx -= idx & -idx
+        return best
+
+    for i in range(m + 1):
+        for j_end, cand in commits_at_i[i]:
+            bit_update(j_end, cand)
+        if i == m:
+            break
+        for bid in blocks_by_i[i]:
+            i1, i2, j1, j2, w = blocks[bid]
+            prior_sc, prior_cnt, prior_id = bit_query(j1)
+            prev_block[bid] = prior_id
+            cand = (prior_sc + w, prior_cnt + (i2 - i1) + (j2 - j1), bid)
+            commits_at_i[i2].append((j2, cand))
+
+    _, _, best_last = bit_query(n)
+    chosen: list[tuple[int, int, int, int]] = []
+    cur_id = best_last
+    while cur_id >= 0:
+        i1, i2, j1, j2, _ = blocks[cur_id]
+        chosen.append((i1, i2, j1, j2))
+        cur_id = prev_block[cur_id]
+    chosen.reverse()
+    return chosen
+
+
 def merge_internal_bilingual_lines(
     subtitles: list[dict[str, Any]],
     tolerance_ms: int = 200,
@@ -666,75 +1238,49 @@ def merge_internal_bilingual_lines(
 ) -> dict[str, Any]:
     """
     Smartly merge separate single-language Chinese & English rows within a single subtitle list!
-    Inspired by Aegisub v4.1 macro, enhanced so rows DO NOT even need to be strictly alternating
-    (works both for [CN, EN, CN, EN...] and [all CN..., all EN...]).
+    Uses frozen original timestamps and globally optimal monotonic matching, while isolating
+    top-screen annotations, acoustic SDH noise cues, and fansub credit/watermark rows.
 
     match_mode:
       - 'tolerance': abs(start1 - start2) <= tolerance_ms and abs(end1 - end2) <= tolerance_ms
-      - 'overlap': time overlap > 0 or midpoint distance <= tolerance_ms
+      - 'overlap': time overlap > 0 or start/end within tolerance_ms
+      - 'smart': dual-track auto-import mode (tight tolerance OR >=65% temporal containment)
     """
     tol = max(0, int(tolerance_ms))
     cn_candidates: list[int] = []
     en_candidates: list[int] = []
 
     for i, item in enumerate(subtitles):
-        # Do not merge top-screen annotations into bottom dialogue lines!
-        if item.get("pos") == "top":
+        if item.get("pos") == "top" or item.get("motion"):
             continue
         zh = (item.get("zh") or "").strip()
         en = (item.get("en") or "").strip()
         if zh and not en and is_chinese_clean(zh):
-            cn_candidates.append(i)
+            if not is_sdh_sound_cue(zh) and not is_credits_or_watermark(zh):
+                cn_candidates.append(i)
         elif en and not zh and is_english_clean(en):
-            en_candidates.append(i)
+            if not is_sdh_sound_cue(en) and not is_credits_or_watermark(en):
+                en_candidates.append(i)
 
-    used_en: set[int] = set()
-    pairs: list[tuple[int, int]] = []
-    report_lines: list[str] = [
-        f"扫描完成：检测到单语中文行 {len(cn_candidates)} 条，单语英文行 {len(en_candidates)} 条（允许误差: ±{tol}ms）"
+    cn_sorted = sorted(cn_candidates, key=lambda idx: (int(subtitles[idx]["start_ms"]), int(subtitles[idx]["end_ms"]), idx))
+    en_sorted = sorted(en_candidates, key=lambda idx: (int(subtitles[idx]["start_ms"]), int(subtitles[idx]["end_ms"]), idx))
+    cn_cues = [subtitles[idx] for idx in cn_sorted]
+    en_cues = [subtitles[idx] for idx in en_sorted]
+
+    dp_mode = match_mode if match_mode in ("tolerance", "overlap", "smart") else "overlap"
+    blocks = _align_cn_en_monotonic(cn_cues, en_cues, align_mode=dp_mode, tol=tol)
+    pairs: list[tuple[int, int]] = [
+        (cn_sorted[i1], en_sorted[j1]) for (i1, i2, j1, j2) in blocks if (i2 - i1 == 1 and j2 - j1 == 1)
     ]
 
-    for cn_idx in cn_candidates:
-        cn_row = subtitles[cn_idx]
-        c_s, c_e = int(cn_row["start_ms"]), int(cn_row["end_ms"])
-        best_en = -1
-        best_score = -1e12
-
-        for en_idx in en_candidates:
-            if en_idx in used_en:
-                continue
-            en_row = subtitles[en_idx]
-            e_s, e_e = int(en_row["start_ms"]), int(en_row["end_ms"])
-            start_diff = abs(c_s - e_s)
-            end_diff = abs(c_e - e_e)
-
-            if match_mode == "tolerance":
-                if start_diff <= tol and end_diff <= tol:
-                    # Prefer closest timestamp, with slight tie-breaker for adjacent row index
-                    score = -(start_diff + end_diff) - abs(cn_idx - en_idx) * 0.5
-                    if score > best_score:
-                        best_score = score
-                        best_en = en_idx
-            else:
-                overlap = min(c_e, e_e) - max(c_s, e_s)
-                if overlap > 0:
-                    score = overlap * 2.0 - (start_diff + end_diff) * 0.25
-                    if score > best_score:
-                        best_score = score
-                        best_en = en_idx
-                elif start_diff <= tol and end_diff <= tol:
-                    score = -(start_diff + end_diff)
-                    if score > best_score:
-                        best_score = score
-                        best_en = en_idx
-
-        if best_en >= 0:
-            used_en.add(best_en)
-            pairs.append((cn_idx, best_en))
-
     paired_cn = {p[0] for p in pairs}
+    used_en = {p[1] for p in pairs}
     unmatched_cn = [i for i in cn_candidates if i not in paired_cn]
     unmatched_en = [i for i in en_candidates if i not in used_en]
+
+    report_lines: list[str] = [
+        f"扫描完成：检测到有效单语中文行 {len(cn_candidates)} 条，有效单语英文行 {len(en_candidates)} 条（允许误差: ±{tol}ms）"
+    ]
 
     for k, (ci, ei) in enumerate(pairs[:80], start=1):
         cr = subtitles[ci]
@@ -777,9 +1323,9 @@ def merge_internal_bilingual_lines(
             "subtitles": subtitles,
         }
 
-    # Build merged output list preserving chronological order
     cn_to_en = dict(pairs)
-    deleted_indices = set()
+    en_to_cn = {ei: ci for ci, ei in pairs}
+    deleted_indices: set[int] = set()
     new_list: list[dict[str, Any]] = []
 
     for idx, item in enumerate(subtitles):
@@ -800,26 +1346,23 @@ def merge_internal_bilingual_lines(
             merged_row["zh"] = (item.get("zh") or "").strip()
             merged_row["en"] = (en_item.get("en") or "").strip()
             new_list.append(merged_row)
+        elif idx in en_to_cn and en_to_cn[idx] > idx:
+            cn_idx = en_to_cn[idx]
+            cn_item = subtitles[cn_idx]
+            deleted_indices.add(cn_idx)
+            ns, ne = _resolve_merged_times(
+                cn_item["start_ms"], cn_item["end_ms"],
+                item["start_ms"], item["end_ms"],
+                time_base, item["start_ms"], item["end_ms"],
+            )
+            merged_row = dict(item)
+            merged_row["start_ms"] = ns
+            merged_row["end_ms"] = ne
+            merged_row["zh"] = (cn_item.get("zh") or "").strip()
+            merged_row["en"] = (item.get("en") or "").strip()
+            new_list.append(merged_row)
         else:
-            # What if the English row appeared BEFORE its paired Chinese row?
-            # Since we iterate 0..N-1, check if idx is an en_idx paired with a LATER cn_idx!
-            paired_later_cn = next((ci for ci, ei in pairs if ei == idx and ci > idx), None)
-            if paired_later_cn is not None:
-                cn_item = subtitles[paired_later_cn]
-                deleted_indices.add(paired_later_cn)
-                ns, ne = _resolve_merged_times(
-                    cn_item["start_ms"], cn_item["end_ms"],
-                    item["start_ms"], item["end_ms"],
-                    time_base, item["start_ms"], item["end_ms"],
-                )
-                merged_row = dict(item)
-                merged_row["start_ms"] = ns
-                merged_row["end_ms"] = ne
-                merged_row["zh"] = (cn_item.get("zh") or "").strip()
-                merged_row["en"] = (item.get("en") or "").strip()
-                new_list.append(merged_row)
-            else:
-                new_list.append(dict(item))
+            new_list.append(dict(item))
 
     new_list.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
     reindex_subtitles(new_list)
@@ -844,21 +1387,15 @@ def merge_two_subtitles(
 ) -> Any:
     """
     Merge two subtitle lists into one clean bilingual subtitle list!
-    - align_mode:
-        'time' -> Smart overlap & midpoint alignment
-        'strict_time' -> Strict start & end tolerance matching (abs(diff) <= tolerance_ms)
-        'index' -> Line-by-line 1-to-1 pairing
-    - time_base:
-        'union' -> min(start), max(end)
-        'zh' -> Chinese line timing
-        'en' -> English line timing
-        'primary' -> Keep primary subtitle timing
+    - Symmetric, order-independent monotonic DP alignment (supports 1:1, 1:2, 2:1, 1:3, 3:1)
+    - Frozen original timestamps during matching (no snowballing window drift)
+    - Strict plane isolation between `pos == 'top'` annotations and bottom dialogue
+    - Isolates acoustic SDH cues and fansub watermarks/credits so they never steal dialogue pairs
     """
     motion_rows = [dict(item) for item in (*primary_subs, *secondary_subs) if item.get("motion")]
-    result = [dict(item) for item in primary_subs if not item.get("motion")]
-    secondary_subs = [item for item in secondary_subs if not item.get("motion")]
+    pri_non_motion = [dict(item) for item in primary_subs if not item.get("motion")]
+    sec_non_motion = [dict(item) for item in secondary_subs if not item.get("motion")]
     tol = max(0, int(tolerance_ms))
-    matched_count = 0
 
     def extract_sec_text(sec_item: dict[str, Any]) -> tuple[str, str]:
         """Return ('zh'|'en', text) from secondary item."""
@@ -878,133 +1415,184 @@ def merge_two_subtitles(
         return "zh", combined
 
     if align_mode == "index":
-        for idx, sec in enumerate(secondary_subs):
+        result = [dict(x) for x in pri_non_motion]
+        matched_count = 0
+        for idx, sec in enumerate(sec_non_motion):
             lang_key, txt = extract_sec_text(sec)
+            txt = txt.strip()
             if not txt:
                 continue
             if idx < len(result):
                 matched_count += 1
-                if result[idx].get(lang_key):
-                    result[idx][lang_key] = f"{result[idx][lang_key]} {txt}".strip()
+                existing = (result[idx].get(lang_key) or "").strip()
+                if existing and existing != txt:
+                    result[idx][lang_key] = f"{existing} {txt}".strip()
                 else:
                     result[idx][lang_key] = txt
             else:
-                new_item = {
+                new_item: dict[str, Any] = {
                     "id": len(result) + 1,
                     "start_ms": sec.get("start_ms", 0),
                     "end_ms": sec.get("end_ms", 2500),
                     "zh": txt if lang_key == "zh" else "",
                     "en": txt if lang_key == "en" else "",
                 }
+                if sec.get("pos") == "top":
+                    new_item["pos"] = "top"
                 result.append(new_item)
         if motion_rows:
             result.extend(motion_rows)
             result.sort(key=lambda item: (item["start_ms"], item["end_ms"]))
         final_list = reindex_subtitles(result)
         if return_stats:
-            return final_list, {"matched_count": matched_count, "unmatched_secondary": max(0, len(secondary_subs) - matched_count)}
+            return final_list, {
+                "matched_count": matched_count,
+                "unmatched_secondary": max(0, len(sec_non_motion) - matched_count),
+            }
         return final_list
 
-    # Time-based alignment ('time' or 'strict_time')
-    unmatched_secondary: list[dict[str, Any]] = []
-    for sec in secondary_subs:
-        lang_key, txt = extract_sec_text(sec)
-        if not txt:
-            continue
-        s_start = int(sec["start_ms"])
-        s_end = int(sec["end_ms"])
-        s_mid = (s_start + s_end) / 2.0
+    # Normalize secondary items into explicit {'zh', 'en', '_origin': 'sec'} records
+    norm_pri: list[dict[str, Any]] = []
+    for item in pri_non_motion:
+        r = dict(item)
+        r["zh"] = (r.get("zh") or "").strip()
+        r["en"] = (r.get("en") or "").strip()
+        r["_origin"] = "pri"
+        norm_pri.append(r)
 
-        best_idx = -1
-        best_score = -1e12
+    norm_sec: list[dict[str, Any]] = []
+    for item in sec_non_motion:
+        r = dict(item)
+        zh_s = (r.get("zh") or "").strip()
+        en_s = (r.get("en") or "").strip()
+        if secondary_lang in ("zh", "en") or not (zh_s and en_s):
+            lk, txt = extract_sec_text(r)
+            txt = txt.strip()
+            if not txt:
+                continue
+            r["zh"] = txt if lk == "zh" else ""
+            r["en"] = txt if lk == "en" else ""
+        r["_origin"] = "sec"
+        norm_sec.append(r)
 
-        for idx, pri in enumerate(result):
-            p_start = int(pri["start_ms"])
-            p_end = int(pri["end_ms"])
-            start_diff = abs(p_start - s_start)
-            end_diff = abs(p_end - s_end)
+    def merge_plane(plane_items: list[dict[str, Any]], is_top_plane: bool) -> tuple[list[dict[str, Any]], int, int]:
+        bilingual_fixed: list[dict[str, Any]] = []
+        isolated_rows: list[dict[str, Any]] = []
+        cn_pool: list[dict[str, Any]] = []
+        en_pool: list[dict[str, Any]] = []
 
-            if align_mode == "strict_time":
-                if start_diff <= tol and end_diff <= tol:
-                    score = -(start_diff + end_diff)
-                    if score > best_score:
-                        best_score = score
-                        best_idx = idx
+        for r in plane_items:
+            zh, en = r["zh"], r["en"]
+            if zh and en:
+                bilingual_fixed.append(r)
+                continue
+            txt = zh or en
+            if not txt:
+                continue
+            if is_sdh_sound_cue(txt) or is_credits_or_watermark(txt):
+                isolated_rows.append(r)
+                continue
+            if zh:
+                cn_pool.append(r)
             else:
-                overlap = min(p_end, s_end) - max(p_start, s_start)
-                if overlap > 0:
-                    score = overlap * 2.0 - start_diff * 0.2
-                    if score > best_score:
-                        best_score = score
-                        best_idx = idx
-                else:
-                    p_mid = (p_start + p_end) / 2.0
-                    dist = abs(p_mid - s_mid)
-                    if dist <= tol:
-                        score = -dist
-                        if score > best_score:
-                            best_score = score
-                            best_idx = idx
+                en_pool.append(r)
 
-        if best_idx >= 0:
-            matched_count += 1
-            pri_row = result[best_idx]
-            existing = pri_row.get(lang_key, "").strip()
-            pri_row[lang_key] = f"{existing} {txt}".strip() if existing else txt
+        cn_pool.sort(key=lambda x: (int(x["start_ms"]), int(x["end_ms"])))
+        en_pool.sort(key=lambda x: (int(x["start_ms"]), int(x["end_ms"])))
 
-            # Apply time_base rule!
-            p_start, p_end = int(pri_row["start_ms"]), int(pri_row["end_ms"])
-            if lang_key == "zh":
-                cn_s, cn_e, en_s, en_e = s_start, s_end, p_start, p_end
-            else:
-                cn_s, cn_e, en_s, en_e = p_start, p_end, s_start, s_end
-            ns, ne = _resolve_merged_times(cn_s, cn_e, en_s, en_e, time_base, p_start, p_end)
-            pri_row["start_ms"] = ns
-            pri_row["end_ms"] = ne
-        else:
-            unmatched_secondary.append(
-                {
-                    "id": 0,
-                    "start_ms": s_start,
-                    "end_ms": s_end,
-                    "zh": txt if lang_key == "zh" else "",
-                    "en": txt if lang_key == "en" else "",
-                }
-            )
+        dp_mode = "strict_time" if align_mode == "strict_time" else "time"
+        blocks = _align_cn_en_monotonic(cn_pool, en_pool, align_mode=dp_mode, tol=tol)
 
-    result.extend(unmatched_secondary)
-    result.extend(motion_rows)
-    result.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
-    # When align_mode == 'time', automatically absorb 1-to-N split-sentence orphans whose timestamps overlap!
-    if align_mode == "time":
-        result, _ = fix_split_orphan_lines(result, mode="merge")
-    final_list = reindex_subtitles(result)
+        used_cn: set[int] = set()
+        used_en: set[int] = set()
+        plane_out: list[dict[str, Any]] = []
+        matched_groups = 0
+
+        for i1, i2, j1, j2 in blocks:
+            cn_slice = cn_pool[i1:i2]
+            en_slice = en_pool[j1:j2]
+            used_cn.update(range(i1, i2))
+            used_en.update(range(j1, j2))
+            matched_groups += 1
+
+            cn_s, cn_e = int(cn_slice[0]["start_ms"]), int(cn_slice[-1]["end_ms"])
+            en_s, en_e = int(en_slice[0]["start_ms"]), int(en_slice[-1]["end_ms"])
+            pri_slice = cn_slice if cn_slice[0]["_origin"] == "pri" else en_slice
+            pri_s, pri_e = int(pri_slice[0]["start_ms"]), int(pri_slice[-1]["end_ms"])
+            ns, ne = _resolve_merged_times(cn_s, cn_e, en_s, en_e, time_base, pri_s, pri_e)
+
+            base_template = dict(pri_slice[0])
+            base_template.pop("_origin", None)
+            base_template["start_ms"] = ns
+            base_template["end_ms"] = ne
+            base_template["zh"] = _join_merged_slice_texts([x["zh"] for x in cn_slice])
+            base_template["en"] = _join_merged_slice_texts([x["en"] for x in en_slice])
+            if is_top_plane:
+                base_template["pos"] = "top"
+            plane_out.append(base_template)
+
+        def covered_by_existing_bilingual(cand: dict[str, Any]) -> bool:
+            if not bilingual_fixed:
+                return False
+            c_s, c_e = int(cand["start_ms"]), int(cand["end_ms"])
+            c_dur = max(1, c_e - c_s)
+            lang = "zh" if cand["zh"] else "en"
+            for bi in bilingual_fixed:
+                if not bi.get(lang):
+                    continue
+                b_s, b_e = int(bi["start_ms"]), int(bi["end_ms"])
+                ov = min(c_e, b_e) - max(c_s, b_s)
+                if (ov > 0 and ov / c_dur >= 0.6) or (abs(c_s - b_s) <= tol and abs(c_e - b_e) <= tol):
+                    return True
+            return False
+
+        unmatched_sec_count = 0
+        for r in bilingual_fixed:
+            clean_r = dict(r)
+            clean_r.pop("_origin", None)
+            plane_out.append(clean_r)
+
+        leftovers = (
+            [cn_pool[i] for i in range(len(cn_pool)) if i not in used_cn]
+            + [en_pool[j] for j in range(len(en_pool)) if j not in used_en]
+            + isolated_rows
+        )
+        for r in leftovers:
+            if r["_origin"] == "sec" and covered_by_existing_bilingual(r):
+                matched_groups += 1
+                continue
+            if r["_origin"] == "sec":
+                unmatched_sec_count += 1
+            clean_r = dict(r)
+            clean_r.pop("_origin", None)
+            if is_top_plane:
+                clean_r["pos"] = "top"
+            plane_out.append(clean_r)
+
+        return plane_out, matched_groups, unmatched_sec_count
+
+    all_items = norm_pri + norm_sec
+    top_items = [x for x in all_items if x.get("pos") == "top"]
+    bot_items = [x for x in all_items if x.get("pos") != "top"]
+
+    bot_out, bot_matched, bot_unmatched_sec = merge_plane(bot_items, is_top_plane=False)
+    top_out, top_matched, top_unmatched_sec = merge_plane(top_items, is_top_plane=True)
+
+    # Absorb any remaining 1-to-N split-sentence orphans on the bottom plane when align_mode == 'time'
+    if align_mode == "time" and bot_out:
+        bot_out.sort(key=lambda x: (int(x["start_ms"]), int(x["end_ms"])))
+        bot_out, _ = fix_split_orphan_lines(bot_out, mode="merge")
+
+    combined_out = bot_out + top_out + motion_rows
+    combined_out.sort(key=lambda x: (int(x["start_ms"]), int(x["end_ms"])))
+    final_list = reindex_subtitles(combined_out)
+
     if return_stats:
         return final_list, {
-            "matched_count": matched_count,
-            "unmatched_secondary": len(unmatched_secondary),
+            "matched_count": bot_matched + top_matched,
+            "unmatched_secondary": bot_unmatched_sec + top_unmatched_sec,
         }
     return final_list
-
-
-_SDH_FULL_LINE_RE = re.compile(
-    r"^[\s♪♫♬\-\–\—]*(?:[\(\[（【][^)\]）】]*[\)\]）】][\s♪♫♬\-\–\—]*)+$"
-)
-_SDH_INLINE_TAG_RE = re.compile(r"[\(\[][^)\]]{1,70}[\)\]]")
-_FOREIGN_LANG_PREFIX_RE = re.compile(r"^[（\(【\[].{1,8}语[）\)】\]]")
-
-
-def is_pure_sdh_noise(text: str) -> bool:
-    t = (text or "").strip()
-    if not t:
-        return False
-    if re.fullmatch(r"[\s♪♫♬\-\–\—]+", t):
-        return True
-    return bool(_SDH_FULL_LINE_RE.match(t))
-
-
-def is_foreign_lang_annotated(zh_text: str) -> bool:
-    return bool(_FOREIGN_LANG_PREFIX_RE.search((zh_text or "").strip()))
 
 
 def _find_best_orphan_neighbor(
@@ -1016,13 +1604,14 @@ def _find_best_orphan_neighbor(
     Otherwise return (-1, -999999).
     """
     cur = subs[idx]
-    if cur.get("pos") == "top":
+    if cur.get("pos") == "top" or cur.get("motion"):
         return -1, -999999
     zh = (cur.get("zh") or "").strip()
     en = (cur.get("en") or "").strip()
     if not (bool(zh) ^ bool(en)):
         return -1, -999999
-    if en and is_pure_sdh_noise(en):
+    single_txt = zh or en
+    if is_pure_sdh_noise(single_txt) or is_sdh_sound_cue(single_txt) or is_credits_or_watermark(single_txt):
         return -1, -999999
 
     c_s, c_e = int(cur["start_ms"]), int(cur["end_ms"])
@@ -1032,10 +1621,12 @@ def _find_best_orphan_neighbor(
         if nb < 0 or nb >= len(subs):
             continue
         other = subs[nb]
-        if other.get("pos") == "top":
+        if other.get("pos") == "top" or other.get("motion"):
             continue
         o_zh = (other.get("zh") or "").strip()
         o_en = (other.get("en") or "").strip()
+        if is_credits_or_watermark(o_zh) or is_credits_or_watermark(o_en):
+            continue
         # Neighbor must have the language that cur is missing, AND also have cur's language
         # (classic 1-to-2 split where neighbor got paired and cur was left orphaned!)
         if zh and not (o_en and o_zh and not is_pure_sdh_noise(o_en)):
@@ -1044,7 +1635,7 @@ def _find_best_orphan_neighbor(
             continue
 
         ov = min(c_e, int(other["end_ms"])) - max(c_s, int(other["start_ms"]))
-        # Overlap > -60ms means overlapping in time or virtually contiguous (<=60ms gap)
+        # Overlap >= 0 means overlapping in time
         if ov >= 0 and ov > best_ov:
             best_ov = ov
             best_nb = nb
@@ -1065,6 +1656,9 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
     pure_sdh_row_count = 0
     inline_sdh_count = 0
     foreign_note_count = 0
+    credit_row_count = 0
+    dual_speaker_count = 0
+    orphan_dash_count = 0
     missing_trans_count = 0
     time_overlap_count = 0
 
@@ -1073,17 +1667,30 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
         zh = (s.get("zh") or "").strip()
         en = (s.get("en") or "").strip()
         is_top = s.get("pos") == "top"
+        st = int(s.get("start_ms", 0))
+        ed = int(s.get("end_ms", 0))
 
         if not is_top:
-            st = int(s.get("start_ms", 0))
-            ed = int(s.get("end_ms", 0))
             if prev_bot_end > st + 10:
                 time_overlap_count += 1
             prev_bot_end = max(prev_bot_end, ed)
 
+        if s.get("credit") or ((bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en)):
+            credit_row_count += 1
+            continue
+
         if en and not zh and is_pure_sdh_noise(en):
             pure_sdh_row_count += 1
             continue
+
+        if not is_top and not s.get("motion"):
+            zt = _extract_dual_speaker_turns(zh) if zh else None
+            et = _extract_dual_speaker_turns(en) if en else None
+            if (zt and len(zt) == 2) or (et and len(et) == 2):
+                if ed - st >= 1400:
+                    dual_speaker_count += 1
+            elif re.match(r"^-(?![-\d])\s*\S", zh) or re.match(r"^-(?![-\d])\s*\S", en):
+                orphan_dash_count += 1
 
         if en and (_SDH_INLINE_TAG_RE.search(en) or "♪" in en):
             inline_sdh_count += 1
@@ -1096,7 +1703,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
         if bool(zh) ^ bool(en):
             if zh and is_foreign_lang_annotated(zh):
                 foreign_note_count += 1
-            else:
+            elif not is_top:
                 missing_trans_count += 1
 
     return {
@@ -1106,9 +1713,31 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
         "pure_sdh_row_count": pure_sdh_row_count,
         "inline_sdh_count": inline_sdh_count,
         "foreign_note_count": foreign_note_count,
+        "credit_row_count": credit_row_count,
+        "dual_speaker_count": dual_speaker_count,
+        "orphan_dash_count": orphan_dash_count,
         "missing_trans_count": missing_trans_count,
         "time_overlap_count": time_overlap_count,
     }
+
+
+def clean_credits_and_watermarks(
+    subtitles: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """Remove standalone fansub staff credit / watermark / disclaimer rows."""
+    kept: list[dict[str, Any]] = []
+    removed = 0
+    for item in subtitles:
+        zh = (item.get("zh") or "").strip()
+        en = (item.get("en") or "").strip()
+        is_credit = bool(item.get("credit")) or (
+            (bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en)
+        )
+        if is_credit:
+            removed += 1
+            continue
+        kept.append(dict(item))
+    return reindex_subtitles(kept), removed
 
 
 def clean_sdh_and_hearing_tags(
@@ -1416,41 +2045,342 @@ def fix_overlapping_timestamps(subtitles: list[dict[str, Any]]) -> tuple[list[di
     return out, fixed
 
 
-def format_us_drama_punctuation(subtitles: list[dict[str, Any]]) -> dict[str, Any]:
+_COMMON_SUBTITLE_TYPOS: tuple[tuple[str, str], ...] = (
+    ("说的算", "说了算"),
+    ("莫明其妙", "莫名其妙"),
+    ("走头无路", "走投无路"),
+    ("迫不急待", "迫不及待"),
+    ("按步就班", "按部就班"),
+    ("挺而走险", "铤而走险"),
+    ("记忆尤新", "记忆犹新"),
+    ("不记其数", "不计其数"),
+    ("再接再励", "再接再厉"),
+    ("一如继往", "一如既往"),
+    ("直接了当", "直截了当"),
+    ("不可思义", "不可思议"),
+    ("无可耐何", "无可奈何"),
+    ("穿流不息", "川流不息"),
+    ("相辅相承", "相辅相成"),
+    ("出奇不意", "出其不意"),
+)
+
+_ABBREV_DOT_RE = re.compile(
+    r"\b(?:mr|mrs|ms|dr|prof|st|capt|lt|gen|col|sgt|jr|sr|vs|etc)\.$",
+    re.IGNORECASE,
+)
+_LEADING_SPEAKER_DASH_RE = re.compile(r"^\s*-(?![-\d])\s*")
+_SPEAKER_TURN_SPLIT_RE = re.compile(
+    r"(?:\s+|(?<=[!！?？。.;；”\"'』」])\s*)-(?![-\d])\s*(?=\S)"
+)
+_UNPREFIXED_SECOND_SPEAKER_RE = re.compile(
+    r"(?<=[!！?？。.”\"'』」])\s+-(?![-\d])\s*(?=[A-Z\u4e00-\u9fff\"“‘'])"
+)
+
+
+def _strip_leading_speaker_dash(text: str) -> str:
+    return _LEADING_SPEAKER_DASH_RE.sub("", (text or "").strip()).strip()
+
+
+def _extract_dual_speaker_turns(text: str) -> list[str] | None:
     """
-    Clean and normalize subtitle punctuation in classic US-drama subtitle-group style:
-      - Chinese internal commas/enumeration commas/semicolons -> single space
-      - Strip trailing periods/commas/semicolons on Chinese lines (keep ? ! ... quotes)
-      - Normalize full-width ？ ！ -> ? !
-      - Normalize dual-speaker hyphens (- A - B) and collapse duplicate spaces
+    If `text` represents multi-speaker dialogue on one cue (e.g. '- 你差点把我点着! -但我没有'
+    or 'You almost set me on fire! - But I didn't.'), return clean stripped speaker turns ['...', '...'].
+    Never misclassifies hyphenated words ('well-known'), em-dashes ('--'), or negative numbers ('-5').
     """
-    updated: list[dict[str, Any]] = []
-    changed_count = 0
+    t = (text or "").strip()
+    if not t:
+        return None
+    if _LEADING_SPEAKER_DASH_RE.match(t):
+        rest = _LEADING_SPEAKER_DASH_RE.sub("", t, count=1)
+        parts = [p.strip() for p in _SPEAKER_TURN_SPLIT_RE.split(rest) if p.strip()]
+        return parts if len(parts) >= 2 else None
+
+    parts2 = [p.strip() for p in _UNPREFIXED_SECOND_SPEAKER_RE.split(t) if p.strip()]
+    return parts2 if len(parts2) >= 2 else None
+
+
+def _fix_common_zh_subtitle_typos(zh: str) -> str:
+    for wrong, right in _COMMON_SUBTITLE_TYPOS:
+        if wrong in zh:
+            zh = zh.replace(wrong, right)
+    return zh
+
+
+def _normalize_zh_single_turn_punct(zh_raw: str) -> str:
+    zh = zh_raw.strip()
+    if not zh:
+        return ""
+    zh = _fix_common_zh_subtitle_typos(zh)
+    if has_cjk(zh):
+        # Convert ASCII '...' to Chinese ellipsis '……'
+        zh = re.sub(r"\.{3,}", "……", zh)
+        # Convert half-width ? / ! to authentic full-width Chinese ？ / ！
+        zh = zh.replace("?", "？").replace("!", "！")
+    # Strip trailing periods/commas/semicolons right before optional closing quotes or end of turn
+    zh = re.sub(r"[。，、；;]+([\"”』」]?)$", r"\1", zh)
+    zh = re.sub(r"(?<!\.)\.(?!\.)([\"”』」]?)$", r"\1", zh)
+    # Replace internal Chinese commas/enumeration commas/semicolons/periods with space
+    zh = re.sub(r"[，、；]", " ", zh)
+    zh = re.sub(r"(?<=[\u4e00-\u9fff])\s*,\s*|\s*,\s*(?=[\u4e00-\u9fff])", " ", zh)
+    zh = re.sub(r"。+", " ", zh)
+    zh = re.sub(r"\s+", " ", zh).strip()
+    if has_cjk(zh):
+        # Full-width ！ and ？ already include right-side glyph padding; drop redundant trailing space
+        zh = re.sub(r"([！？])\s+(?!-(?![-\d]))", r"\1", zh)
+    return zh
+
+
+def _normalize_en_single_turn_punct(en_raw: str) -> str:
+    en = re.sub(r"\s+", " ", en_raw or "").strip()
+    if en and not has_cjk(en):
+        en = en.replace("？", "?").replace("！", "!").replace("；", "; ")
+        en = re.sub(r"\s*，\s*", ", ", en)
+        en = re.sub(r"\s+", " ", en).strip()
+    return en
+
+
+def _project_en_emotion_single_turn(zh_seg: str, en_seg: str) -> str:
+    zh_s = zh_seg.strip()
+    en_s = en_seg.strip()
+    if not zh_s or not en_s or not has_cjk(zh_s) or is_credits_or_watermark(zh_s):
+        return zh_s
+
+    en_core = re.sub(r"[\"'”’)\]}♪♫♬\s]+$", "", en_s)
+    if not en_core:
+        return zh_s
+
+    if en_core.endswith(("?!", "!?")):
+        end_p = "？！"
+    elif en_core.endswith("!"):
+        end_p = "！"
+    elif en_core.endswith("?"):
+        end_p = "？"
+    else:
+        end_p = ""
+
+    # Project internal strong sentence breaks ('!' / '?') onto space-only Chinese clauses
+    # e.g. zh='我说了算 跳 斯温' + en='I do! Jump, Sven!' -> '我说了算！跳 斯温！'
+    en_body = en_core[:-2] if end_p == "？！" else (en_core[:-1] if end_p or en_core.endswith(".") else en_core)
+    if len(en_body) >= 3 and len(zh_s) >= 3 and not re.search(r"[?!？！]", zh_s[:-1]):
+        zh_spaces = list(re.finditer(r" +", zh_s))
+        if zh_spaces:
+            en_breaks: list[tuple[str, float]] = []
+            for bm in re.finditer(r"([!?]+|(?:[,;:]|--|—))\s+(?=\S)", en_body):
+                tok = bm.group(1)
+                rel = bm.start() / max(1.0, float(len(en_body)))
+                if "!" in tok or "?" in tok:
+                    p_ch = "？！" if ("!" in tok and "?" in tok) else ("！" if "!" in tok else "？")
+                    en_breaks.append((p_ch, rel))
+                else:
+                    en_breaks.append(("", rel))
+
+            strong_breaks = [(idx, p_ch, rel) for idx, (p_ch, rel) in enumerate(en_breaks) if p_ch]
+            if strong_breaks:
+                replace_map: dict[int, str] = {}
+                if len(en_breaks) == len(zh_spaces):
+                    for sp_i, (p_ch, _) in enumerate(en_breaks):
+                        if p_ch:
+                            replace_map[sp_i] = p_ch
+                elif len(strong_breaks) == 1:
+                    _, p_ch, target_rel = strong_breaks[0]
+                    best_sp = min(
+                        range(len(zh_spaces)),
+                        key=lambda k: abs((zh_spaces[k].start() / max(1.0, float(len(zh_s)))) - target_rel),
+                    )
+                    if zh_spaces[best_sp].start() >= 2 or target_rel <= 0.28:
+                        replace_map[best_sp] = p_ch
+
+                if replace_map:
+                    rebuilt: list[str] = []
+                    last_pos = 0
+                    for sp_i, sp_m in enumerate(zh_spaces):
+                        rebuilt.append(zh_s[last_pos : sp_m.start()])
+                        rebuilt.append(replace_map.get(sp_i, " "))
+                        last_pos = sp_m.end()
+                    rebuilt.append(zh_s[last_pos:])
+                    zh_s = "".join(rebuilt).strip()
+
+    # Project trailing '！' / '？' if Chinese currently lacks any terminal emotion/ellipsis mark
+    if end_p and not re.search(r"[?!？！.…~～][\"'”’』」）】\s]*$", zh_s):
+        q_tail = re.search(r"([\"”』」]+)$", zh_s)
+        if q_tail:
+            zh_s = zh_s[: q_tail.start()] + end_p + q_tail.group(1)
+        else:
+            zh_s = zh_s + end_p
+
+    return zh_s
+
+
+def _slice_waveform_for_cue(
+    full_waveform: dict[str, Any] | None, start_ms: int, end_ms: int
+) -> dict[str, Any] | None:
+    if not isinstance(full_waveform, dict):
+        return None
+    if "slice_start_ms" in full_waveform:
+        return full_waveform
+    peaks = full_waveform.get("peaks")
+    pps = float(full_waveform.get("peaks_per_sec") or 0)
+    if not peaks or pps <= 0:
+        return None
+    pad_ms = 500
+    i0 = max(0, int(math.floor(((start_ms - pad_ms) / 1000.0) * pps)))
+    i1 = min(len(peaks), int(math.ceil(((end_ms + pad_ms) / 1000.0) * pps)))
+    if i1 - i0 < 5:
+        return None
+    return {
+        "peaks_per_sec": pps,
+        "slice_start_ms": (i0 / pps) * 1000.0,
+        "peaks": peaks[i0:i1],
+    }
+
+
+def split_dual_speaker_and_clean_dashes(
+    subtitles: list[dict[str, Any]],
+    *,
+    split_dual: bool = True,
+    min_split_dur_ms: int = 1400,
+    waveform: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """
+    Scheme A for dialogue hyphens ('-'):
+      1) Single-speaker orphan leading '-' (e.g. '- 快跑！', '- Run!') -> stripped unconditionally.
+      2) Dual-speaker cues ('- 甲 - 乙', e.g. '- 你差点把我点着! -但我没有'):
+         - If `split_dual` is True and cue duration >= `min_split_dur_ms` (default 1.4s):
+           split into 2 sequential single-speaker cues with '-' cleanly removed!
+         - Otherwise (< 1.4s rapid simultaneous overlap): keep on 1 cue with clean '- 甲 - 乙' spacing.
+    """
+    out: list[dict[str, Any]] = []
+    split_count = 0
+    orphan_dash_cleaned = 0
 
     for item in subtitles:
+        row = dict(item)
+        if row.get("motion") or row.get("credit"):
+            out.append(row)
+            continue
+
+        zh = (row.get("zh") or "").strip()
+        en = (row.get("en") or "").strip()
+        zh_turns = _extract_dual_speaker_turns(zh) if zh else None
+        en_turns = _extract_dual_speaker_turns(en) if en else None
+
+        is_dual = False
+        if zh and en:
+            is_dual = bool(zh_turns and en_turns and len(zh_turns) == 2 and len(en_turns) == 2)
+        elif zh:
+            is_dual = bool(zh_turns and len(zh_turns) == 2)
+        elif en:
+            is_dual = bool(en_turns and len(en_turns) == 2)
+
+        if is_dual:
+            start_ms = int(row.get("start_ms", 0))
+            end_ms = int(row.get("end_ms", start_ms + 1500))
+            dur = end_ms - start_ms
+            if split_dual and row.get("pos") != "top" and dur >= min_split_dur_ms:
+                zt1, zt2 = zh_turns if zh_turns else ("", "")
+                et1, et2 = en_turns if en_turns else ("", "")
+                w1 = max(1, len(zt1) * 2 + len(et1))
+                w2 = max(1, len(zt2) * 2 + len(et2))
+                ratio = max(0.22, min(0.78, w1 / (w1 + w2)))
+                est_mid = start_ms + int(round(dur * ratio))
+                wf_slice = _slice_waveform_for_cue(waveform, start_ms, end_ms)
+                e1, s2 = _snap_split_ms_to_waveform_valley(start_ms, end_ms, est_mid, wf_slice)
+
+                c1 = dict(row)
+                c1["start_ms"], c1["end_ms"] = start_ms, e1
+                c1["zh"], c1["en"] = zt1, et1
+
+                c2 = dict(row)
+                c2["start_ms"], c2["end_ms"] = s2, max(s2 + 250, end_ms)
+                c2["zh"], c2["en"] = zt2, et2
+
+                out.extend([c1, c2])
+                split_count += 1
+                continue
+            else:
+                # Rapid overlap (< min_split_dur_ms) or top cue: normalize clean '- Turn 1 - Turn 2' spacing
+                if zh_turns:
+                    row["zh"] = "- " + " - ".join(zh_turns)
+                if en_turns:
+                    row["en"] = "- " + " - ".join(en_turns)
+                out.append(row)
+                continue
+
+        # Not a consistent bilingual dual-speaker cue: check if ONLY one side had dual turns
+        if (zh_turns and len(zh_turns) >= 2) or (en_turns and len(en_turns) >= 2):
+            if zh_turns and len(zh_turns) >= 2:
+                row["zh"] = "- " + " - ".join(zh_turns)
+            if en_turns and len(en_turns) >= 2:
+                row["en"] = "- " + " - ".join(en_turns)
+            out.append(row)
+            continue
+
+        # Single-speaker cue: strip any orphan leading '-'!
+        new_zh = _strip_leading_speaker_dash(zh) if zh else ""
+        new_en = _strip_leading_speaker_dash(en) if en else ""
+        if new_zh != zh or new_en != en:
+            orphan_dash_cleaned += 1
+            row["zh"] = new_zh
+            row["en"] = new_en
+        out.append(row)
+
+    return reindex_subtitles(out), {
+        "split_count": split_count,
+        "orphan_dash_cleaned": orphan_dash_cleaned,
+    }
+
+
+def format_us_drama_punctuation(
+    subtitles: list[dict[str, Any]],
+    *,
+    split_dual_speaker: bool = True,
+    min_split_dur_ms: int = 1400,
+    waveform: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Clean and normalize subtitle punctuation & dialogue dashes:
+      - Full-width Chinese ！ / ？ / …… on Chinese lines; half-width ! / ? on English lines
+      - Chinese internal commas/enumeration commas/semicolons -> single space (no space after full-width ！/？)
+      - Strip trailing periods/commas/semicolons on Chinese lines
+      - Project missing ！ / ？ pause hierarchy from paired English lines (e.g. '我说了算！跳 斯温！')
+      - Fix unambiguous homophone typos (e.g. '我说的算' -> '我说了算')
+      - Scheme A for '-': delete single-speaker orphan '-', auto-split >=1.4s dual-speaker '- A - B' cues
+        into 2 dash-free single-speaker cues (and normalize spacing on <1.4s rapid overlaps)
+    """
+    work, dash_stats = split_dual_speaker_and_clean_dashes(
+        subtitles,
+        split_dual=split_dual_speaker,
+        min_split_dur_ms=min_split_dur_ms,
+        waveform=waveform,
+    )
+    updated: list[dict[str, Any]] = []
+    changed_count = dash_stats["split_count"] + dash_stats["orphan_dash_cleaned"]
+
+    for item in work:
         row = dict(item)
         orig_zh = row.get("zh") or ""
         orig_en = row.get("en") or ""
 
-        zh = orig_zh.strip()
-        if zh:
-            # Normalize full-width ? and ! to crisp half-width ? and !
-            zh = zh.replace("？", "?").replace("！", "!")
-            # Strip trailing periods/commas/semicolons right before optional closing quotes or end of line
-            zh = re.sub(r"[。，、；;]+([\"”』」]?)$", r"\1", zh)
-            zh = re.sub(r"(?<!\.)\.(?!\.)([\"”』」]?)$", r"\1", zh)
-            # Replace internal Chinese commas/頓號/semicolons (and ASCII commas adjacent to CJK) with space
-            zh = re.sub(r"[，、；]", " ", zh)
-            zh = re.sub(r"(?<=[\u4e00-\u9fff])\s*,\s*|\s*,\s*(?=[\u4e00-\u9fff])", " ", zh)
-            # Replace internal Chinese periods '。' (when two sentences are on one line) with space
-            zh = re.sub(r"。+", " ", zh)
-            # Normalize leading speaker dash '-你好' -> '- 你好'
-            zh = re.sub(r"^-\s*(\S)", r"- \1", zh)
-            zh = re.sub(r"\s+", " ", zh).strip()
+        zh_turns = _extract_dual_speaker_turns(orig_zh) if orig_zh else None
+        en_turns = _extract_dual_speaker_turns(orig_en) if orig_en else None
 
-        en = re.sub(r"\s+", " ", orig_en).strip()
-        if en:
-            en = re.sub(r"^-\s*(\S)", r"- \1", en)
+        if zh_turns and len(zh_turns) >= 2:
+            norm_zt = [_normalize_zh_single_turn_punct(t) for t in zh_turns]
+            if en_turns and len(en_turns) == len(norm_zt):
+                norm_et = [_normalize_en_single_turn_punct(t) for t in en_turns]
+                norm_zt = [_project_en_emotion_single_turn(zt, et) for zt, et in zip(norm_zt, norm_et)]
+                en = "- " + " - ".join(norm_et)
+            else:
+                en = _normalize_en_single_turn_punct(orig_en)
+            zh = "- " + " - ".join(norm_zt)
+        else:
+            en = _normalize_en_single_turn_punct(orig_en)
+            if orig_zh.strip() and not row.get("credit") and not is_credits_or_watermark(orig_zh):
+                zh = _normalize_zh_single_turn_punct(orig_zh)
+                if en:
+                    zh = _project_en_emotion_single_turn(zh, en)
+            else:
+                zh = re.sub(r"\s+", " ", orig_zh).strip()
 
         if zh != orig_zh or en != orig_en:
             changed_count += 1
@@ -1458,60 +2388,219 @@ def format_us_drama_punctuation(subtitles: list[dict[str, Any]]) -> dict[str, An
         row["en"] = en
         updated.append(row)
 
-    return {"ok": True, "subtitles": updated, "changed_count": changed_count}
+    return {
+        "ok": True,
+        "subtitles": reindex_subtitles(updated),
+        "changed_count": changed_count,
+        "split_count": dash_stats["split_count"],
+    }
+
+
+def _find_tiered_split_point(
+    text: str, target_ratio: float = 0.5
+) -> tuple[str, str, int, float]:
+    """
+    Split `text` into (left, right, boundary_tier, actual_ratio) respecting syntactic hierarchy:
+      Tier 3: Dual-speaker dash ('- A - B' or '-A -B'), stripping leading '-' on both output turns!
+      Tier 2: Strong sentence end ('!', '?', '！', '？', '。', '.')
+      Tier 1: Clause comma / semicolon / em-dash (',', '，', ';', '；', '—')
+      Tier 0: Plain whitespace or CJK character cut
+    """
+    text = text.strip()
+    if not text:
+        return "", "", 0, 0.5
+    n = len(text)
+    if n <= 2:
+        return text, "", 0, 1.0
+
+    target_ratio = max(0.15, min(0.85, target_ratio))
+    target_pos = n * target_ratio
+
+    # Tier 3: Dual-speaker turns (handles both '- A - B' and tight '- A -B', stripping '-' cleanly!)
+    turns = _extract_dual_speaker_turns(text)
+    if turns and len(turns) >= 2:
+        if len(turns) == 2:
+            left, right = turns[0], turns[1]
+        else:
+            best_k = 1
+            best_diff = 1e9
+            total_t = sum(len(t) for t in turns)
+            acc = 0
+            for k in range(1, len(turns)):
+                acc += len(turns[k - 1])
+                diff = abs((acc / max(1.0, float(total_t))) - target_ratio)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_k = k
+            left = "- " + " - ".join(turns[:best_k]) if best_k > 1 else turns[0]
+            right = "- " + " - ".join(turns[best_k:]) if len(turns) - best_k > 1 else turns[best_k]
+        if left and right:
+            return left, right, 3, len(left) / max(1.0, float(len(left) + len(right)))
+
+    lo = max(1, int(n * 0.12))
+    hi = min(n - 1, max(lo + 1, int(math.ceil(n * 0.88))))
+    candidates: list[tuple[float, int, int]] = []
+
+    for m in re.finditer(r"([?!？！。.]+\s*|[，、；,;:]+\s*|\s*(?:--|—)\s*|\s+)", text):
+        tok = m.group(0)
+        split_at = m.end()
+        if not (lo <= split_at <= hi):
+            continue
+
+        char_ratio = split_at / float(n)
+        dist = abs(char_ratio - target_ratio)
+
+        if re.search(r"[?!？！。.]", tok):
+            # Ignore abbreviations like 'Mr. ' or 'Dr. ' and internal '...' unless followed by sentence start
+            prefix = text[: m.end()].rstrip()
+            if tok.lstrip().startswith(".") and (
+                _ABBREV_DOT_RE.search(prefix) or ("..." in tok and len(tok.strip()) >= 3 and dist > 0.28)
+            ):
+                tier = 0
+                score = 18.0 - dist * 35.0
+            else:
+                tier = 2
+                score = 100.0 - dist * 25.0
+        elif re.search(r"[，、；,;:]|--|—", tok):
+            tier = 1
+            score = 55.0 - dist * 30.0
+        else:
+            tier = 0
+            score = 20.0 - dist * 35.0
+
+        candidates.append((score, tier, split_at))
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        _, best_tier, split_at = candidates[0]
+        left, right = text[:split_at].strip(), text[split_at:].strip()
+        if left and right:
+            return left, right, best_tier, len(left) / float(n)
+
+    all_spaces = [m.start() for m in re.finditer(r"\s+", text)]
+    if all_spaces:
+        sp = min(all_spaces, key=lambda idx: abs(idx - target_pos))
+        left, right = text[:sp].strip(), text[sp:].strip()
+        if left and right:
+            return left, right, 0, len(left) / float(n)
+
+    cut = max(1, min(n - 1, int(round(target_pos))))
+    return text[:cut].strip(), text[cut:].strip(), 0, cut / float(n)
+
+
+def _snap_split_ms_to_waveform_valley(
+    start_ms: int,
+    end_ms: int,
+    est_mid_ms: int,
+    waveform_hint: dict[str, Any] | None,
+) -> tuple[int, int]:
+    """
+    Search within ±min(380ms, 28% duration) around `est_mid_ms` for the lowest acoustic energy dip
+    (speaker's breath pause) in the extracted audio waveform, returning `(first_end_ms, second_start_ms)`.
+    """
+    total_dur = end_ms - start_ms
+    default_gap = 30 if total_dur >= 900 else 0
+    fallback = (max(start_ms + 250, est_mid_ms - default_gap), est_mid_ms)
+    if not isinstance(waveform_hint, dict) or total_dur < 700:
+        return fallback
+
+    try:
+        pps = float(waveform_hint.get("peaks_per_sec") or 0)
+        slice_start_ms = float(waveform_hint.get("slice_start_ms") or 0)
+        peaks = [float(x) for x in (waveform_hint.get("peaks") or [])]
+    except (TypeError, ValueError):
+        return fallback
+
+    if pps <= 0 or len(peaks) < 5:
+        return fallback
+
+    step_ms = 1000.0 / pps
+    window_ms = min(380, int(total_dur * 0.28))
+    lo_ms = max(start_ms + 260, est_mid_ms - window_ms)
+    hi_ms = min(end_ms - 260, est_mid_ms + window_ms)
+    if hi_ms <= lo_ms:
+        return fallback
+
+    cue_i0 = max(0, int((start_ms - slice_start_ms) / step_ms))
+    cue_i1 = min(len(peaks), int(math.ceil((end_ms - slice_start_ms) / step_ms)) + 1)
+    cue_slice = peaks[cue_i0:cue_i1]
+    if not cue_slice or max(cue_slice) < 15.0:
+        return fallback
+
+    mean_energy = sum(cue_slice) / len(cue_slice)
+    k_lo = max(0, int(math.floor((lo_ms - slice_start_ms) / step_ms)))
+    k_hi = min(len(peaks) - 1, int(math.ceil((hi_ms - slice_start_ms) / step_ms)))
+    if k_hi < k_lo:
+        return fallback
+
+    best_k = -1
+    best_cost = 1e12
+    best_smoothed = 1e12
+    for k in range(k_lo, k_hi + 1):
+        t_ms = slice_start_ms + (k + 0.5) * step_ms
+        if not (lo_ms <= t_ms <= hi_ms):
+            continue
+        p_prev = peaks[k - 1] if k > 0 else peaks[k]
+        p_cur = peaks[k]
+        p_next = peaks[k + 1] if k + 1 < len(peaks) else peaks[k]
+        smoothed = 0.25 * p_prev + 0.50 * p_cur + 0.25 * p_next
+        dist_pen = (abs(t_ms - est_mid_ms) / max(1.0, float(window_ms))) * 12.0
+        cost = smoothed + dist_pen
+        if cost < best_cost:
+            best_cost = cost
+            best_k = k
+            best_smoothed = smoothed
+
+    if best_k < 0 or (best_smoothed > mean_energy * 0.78 and best_smoothed > 22.0):
+        return fallback
+
+    valley_ms = int(round(slice_start_ms + (best_k + 0.5) * step_ms))
+    valley_ms = max(start_ms + 260, min(end_ms - 260, valley_ms))
+    # Expand slightly across contiguous silence bins (<= 18% of mean energy) for a crisp pause gap
+    left_k = right_k = best_k
+    silence_thresh = max(8.0, min(18.0, mean_energy * 0.32))
+    while left_k > k_lo and peaks[left_k - 1] <= silence_thresh:
+        left_k -= 1
+    while right_k < k_hi and peaks[right_k + 1] <= silence_thresh:
+        right_k += 1
+
+    e1 = max(start_ms + 250, int(round(slice_start_ms + left_k * step_ms)))
+    s2 = min(end_ms - 250, int(round(slice_start_ms + (right_k + 1) * step_ms)))
+    if s2 < e1 + 20:
+        e1 = max(start_ms + 250, valley_ms - default_gap)
+        s2 = max(e1 + 10, valley_ms)
+    elif s2 - e1 > 260:
+        # Avoid eating an overly wide silence gap; hug the pause boundaries cleanly
+        e1 = max(start_ms + 250, valley_ms - 60)
+        s2 = min(end_ms - 250, valley_ms + 60)
+    return e1, s2
 
 
 def _split_single_sentence_near_mid(text: str) -> tuple[str, str]:
-    text = text.strip()
-    if not text:
-        return "", ""
-    n = len(text)
-    if n <= 2:
-        return text, ""
-
-    mid = n / 2.0
-    # Priority 1: dual-speaker dash ' - '
-    dash_matches = [m.start() for m in re.finditer(r"\s+-\s+", text)]
-    if dash_matches:
-        best = min(dash_matches, key=lambda idx: abs(idx - mid))
-        left = text[:best].strip()
-        right = text[best:].strip()
-        if left and right:
-            return left, right
-
-    # Priority 2: punctuation or space near middle (within 18%..82% of length)
-    lo, hi = int(n * 0.18), max(int(n * 0.18) + 1, int(n * 0.82))
-    candidates: list[tuple[float, int, int]] = []
-    for m in re.finditer(r"([?!。，、；,;.]+\s*|\s+)", text):
-        split_at = m.end()
-        if lo <= split_at <= hi:
-            # Punctuation breaks get a slight bonus over plain whitespace
-            is_punct = bool(re.search(r"[?!。，、；,;.]", m.group(0)))
-            penalty = abs(split_at - mid) - (3.5 if is_punct else 0.0)
-            candidates.append((penalty, split_at, m.start()))
-
-    if candidates:
-        candidates.sort(key=lambda x: x[0])
-        _, split_at, _ = candidates[0]
-        return text[:split_at].strip(), text[split_at:].strip()
-
-    # Fallback: split at character midpoint (for unspaced CJK) or nearest space
-    all_spaces = [m.start() for m in re.finditer(r"\s+", text)]
-    if all_spaces:
-        sp = min(all_spaces, key=lambda idx: abs(idx - mid))
-        return text[:sp].strip(), text[sp:].strip()
-
-    cut = int(round(mid))
-    return text[:cut].strip(), text[cut:].strip()
+    left, right, _, _ = _find_tiered_split_point(text, 0.5)
+    return left, right
 
 
-def split_subtitle_cue_in_two(cue: dict[str, Any]) -> list[dict[str, Any]]:
+def split_subtitle_cue_in_two(
+    cue: dict[str, Any],
+    waveform_hint: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     """
-    Intelligently split one long subtitle cue into two sequential cues,
-    allocating timestamps proportionally to character count.
+    Intelligently split one composite subtitle cue into two sequential cues:
+      1) Prioritizes strong sentence punctuation (! ? .) > clause commas > spaces
+      2) Synchronizes split ratio across CN & EN when one side has stronger punctuation (e.g. 'I do! Jump, Sven!')
+      3) Snaps split timestamp to the actual audio waveform breath pause when waveform data is available!
     """
-    zh1, zh2 = _split_single_sentence_near_mid(cue.get("zh") or "")
-    en1, en2 = _split_single_sentence_near_mid(cue.get("en") or "")
+    raw_zh = cue.get("zh") or ""
+    raw_en = cue.get("en") or ""
+    zh1, zh2, zh_tier, zh_ratio = _find_tiered_split_point(raw_zh, 0.5)
+    en1, en2, en_tier, en_ratio = _find_tiered_split_point(raw_en, 0.5)
+
+    # Guide the less-punctuated language using the stronger-punctuated language's split ratio!
+    if en_tier > zh_tier and raw_zh.strip():
+        zh1, zh2, _, zh_ratio = _find_tiered_split_point(raw_zh, en_ratio)
+    elif zh_tier > en_tier and raw_en.strip():
+        en1, en2, _, en_ratio = _find_tiered_split_point(raw_en, zh_ratio)
 
     start_ms = int(cue.get("start_ms", 0))
     end_ms = max(start_ms + 600, int(cue.get("end_ms", start_ms + 2000)))
@@ -1519,20 +2608,22 @@ def split_subtitle_cue_in_two(cue: dict[str, Any]) -> list[dict[str, Any]]:
 
     len1 = max(1, len(zh1) * 2 + len(en1))
     len2 = max(1, len(zh2) * 2 + len(en2))
-    ratio = max(0.25, min(0.75, len1 / (len1 + len2)))
+    ratio = max(0.20, min(0.80, len1 / (len1 + len2)))
 
-    mid_ms = start_ms + int(round(total_dur * ratio))
-    gap = 30 if total_dur >= 900 else 0
+    est_mid_ms = start_ms + int(round(total_dur * ratio))
+    first_end_ms, second_start_ms = _snap_split_ms_to_waveform_valley(
+        start_ms, end_ms, est_mid_ms, waveform_hint
+    )
 
     first = dict(cue)
     first["start_ms"] = start_ms
-    first["end_ms"] = max(start_ms + 250, mid_ms - gap)
+    first["end_ms"] = first_end_ms
     first["zh"] = zh1
     first["en"] = en1
 
     second = dict(cue)
-    second["start_ms"] = mid_ms
-    second["end_ms"] = max(mid_ms + 250, end_ms)
+    second["start_ms"] = second_start_ms
+    second["end_ms"] = max(second_start_ms + 250, end_ms)
     second["zh"] = zh2
     second["en"] = en2
 

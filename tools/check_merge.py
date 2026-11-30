@@ -1,0 +1,363 @@
+"""Regression checks for the 5 foundation guarantees of bilingual subtitle parsing & merging.
+
+    python tools/check_merge.py
+"""
+
+from __future__ import annotations
+
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from core.subtitles import (  # noqa: E402
+    clean_credits_and_watermarks,
+    clean_subtitle_tags,
+    diagnose_bilingual_issues,
+    format_us_drama_punctuation,
+    is_ass_vector_drawing,
+    is_credits_or_watermark,
+    is_english_clean,
+    is_sdh_sound_cue,
+    merge_internal_bilingual_lines,
+    merge_two_subtitles,
+    parse_ass,
+    parse_srt_or_vtt,
+    split_bilingual_lines,
+    split_subtitle_cue_in_two,
+)
+
+
+def check_flaw1_symmetry_and_no_snowball() -> None:
+    # 1) 1 long CN cue <-> 2 short EN cues: order of (primary, secondary) must NOT change result!
+    cn_subs = [
+        {"id": 1, "start_ms": 10_000, "end_ms": 14_000, "zh": "如果当时你没有拉住我 我早就掉下去了", "en": ""},
+        {"id": 2, "start_ms": 14_500, "end_ms": 16_200, "zh": "谢谢你救了我?", "en": ""},
+    ]
+    en_subs = [
+        {"id": 1, "start_ms": 10_050, "end_ms": 11_900, "zh": "", "en": "If you hadn't pulled me back,"},
+        {"id": 2, "start_ms": 12_050, "end_ms": 13_950, "zh": "", "en": "I would have fallen down long ago."},
+        {"id": 3, "start_ms": 14_480, "end_ms": 16_250, "zh": "", "en": "Thank you for saving me?"},
+    ]
+
+    for tb in ("union", "zh", "en"):
+        m_cn_first, st1 = merge_two_subtitles(cn_subs, en_subs, align_mode="time", time_base=tb, return_stats=True)
+        m_en_first, st2 = merge_two_subtitles(en_subs, cn_subs, align_mode="time", time_base=tb, return_stats=True)
+        assert m_cn_first == m_en_first, f"Symmetry broken for time_base={tb}:\n{m_cn_first}\nvs\n{m_en_first}"
+        assert len(m_cn_first) == 2, f"Expected 2 merged bilingual cues, got {len(m_cn_first)}"
+        assert st1["matched_count"] == 2 and st2["matched_count"] == 2
+        assert st1["unmatched_secondary"] == 0 and st2["unmatched_secondary"] == 0
+        assert m_cn_first[0]["en"] == "If you hadn't pulled me back, I would have fallen down long ago."
+
+    # 2) Mirror case: 2 short CN cues <-> 1 long EN cue
+    cn_split = [
+        {"id": 1, "start_ms": 20_000, "end_ms": 21_800, "zh": "不管发生什么事", "en": ""},
+        {"id": 2, "start_ms": 21_950, "end_ms": 24_000, "zh": "都不要打开那扇门!", "en": ""},
+    ]
+    en_whole = [
+        {"id": 1, "start_ms": 20_020, "end_ms": 23_980, "zh": "", "en": "No matter what happens, never open that door!"},
+    ]
+    a = merge_two_subtitles(cn_split, en_whole, align_mode="time", time_base="union")
+    b = merge_two_subtitles(en_whole, cn_split, align_mode="time", time_base="union")
+    assert a == b and len(a) == 1
+    assert a[0]["zh"] == "不管发生什么事 都不要打开那扇门!"
+    assert a[0]["en"] == "No matter what happens, never open that door!"
+
+    # 3) Fast rapid-fire dialogue: no timestamp snowballing across adjacent 1:1 cues
+    rapid_cn = [
+        {"id": i + 1, "start_ms": i * 1000, "end_ms": i * 1000 + 900, "zh": f"第{i+1}句中文", "en": ""}
+        for i in range(10)
+    ]
+    rapid_en = [
+        {"id": i + 1, "start_ms": i * 1000 + 220, "end_ms": i * 1000 + 1120, "zh": "", "en": f"Line {i+1} English"}
+        for i in range(10)
+    ]
+    merged_rapid = merge_two_subtitles(rapid_cn, rapid_en, align_mode="time", time_base="union")
+    assert len(merged_rapid) == 10
+    for i, row in enumerate(merged_rapid):
+        assert row["zh"] == f"第{i+1}句中文" and row["en"] == f"Line {i+1} English"
+
+    # 4) Merging into partially-bilingual list must NOT create 'Hello Hello' duplicates
+    partial_bi = [
+        {"id": 1, "start_ms": 1000, "end_ms": 3000, "zh": "你好", "en": "Hello"},
+        {"id": 2, "start_ms": 4000, "end_ms": 6000, "zh": "再见", "en": ""},
+    ]
+    sec_en = [
+        {"id": 1, "start_ms": 1000, "end_ms": 3000, "zh": "", "en": "Hello"},
+        {"id": 2, "start_ms": 4000, "end_ms": 6000, "zh": "", "en": "Goodbye"},
+    ]
+    merged_partial, st_p = merge_two_subtitles(partial_bi, sec_en, align_mode="time", return_stats=True)
+    assert len(merged_partial) == 2
+    assert merged_partial[0]["en"] == "Hello"
+    assert merged_partial[1]["en"] == "Goodbye"
+    assert st_p["unmatched_secondary"] == 0
+
+
+def check_flaw2_ass_vector_and_frame_dedup() -> None:
+    # 1) Pure ASS vector drawing must be stripped completely, never classified as English
+    vec = r"{\an7\pos(0,0)\p1}m 0 0 l 1920 0 1920 1080 0 1080"
+    assert clean_subtitle_tags(vec) == ""
+    assert is_ass_vector_drawing("m 0 0 l 100 0 100 50 0 50")
+    assert not is_english_clean("m 0 0 l 100 0 100 50 0 50")
+
+    # 2) Vector prefix + real text keeps real text; \pos and \pbo are untouched!
+    mixed = r"{\p1}m 0 0 l 20 20{\p0}Hold the door!"
+    assert split_bilingual_lines(mixed) == ("", "Hold the door!")
+    positioned = r"{\pos(960,1020)\pbo-8}正常定位字幕\N{\rEng}Positioned line"
+    assert split_bilingual_lines(positioned) == ("正常定位字幕", "Positioned line")
+
+    # 3) Multi-layer glow clones & 25fps frame-by-frame sign slices collapse cleanly
+    ass_lines = [
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, Alignment",
+        "Style: Default,Arial,48,2",
+        "Style: TopSign,Arial,48,8",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        # Vector mask event (should vanish)
+        r"Dialogue: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,{\p1}m 0 0 l 500 0 500 80 0 80{\p0}",
+        # Multi-layer glow + fill clone at exact same timestamp (should collapse to 1)
+        r"Dialogue: 0,0:00:02.00,0:00:04.50,Default,,0,0,0,,{\blur6}欢迎来到沙丘\NWelcome to Arrakis",
+        r"Dialogue: 1,0:00:02.00,0:00:04.50,Default,,0,0,0,,欢迎来到沙丘\NWelcome to Arrakis",
+        # Repeated 'No!' separated by 400ms silence (must remain 2 separate cues!)
+        r"Dialogue: 0,0:00:10.00,0:00:10.80,Default,,0,0,0,,不要!\NNo!",
+        r"Dialogue: 0,0:00:11.20,0:00:12.00,Default,,0,0,0,,不要!\NNo!",
+    ]
+    # Add 30 contiguous 40ms frame-by-frame sign slices from 0:00:06.00 to 0:00:07.20
+    for f in range(30):
+        t0 = 6.0 + f * 0.04
+        t1 = t0 + 0.04
+        ass_lines.append(
+            f"Dialogue: 2,0:00:{t0:05.2f},0:00:{t1:05.2f},TopSign,,0,0,0,,{{\\pos(960,{200+f})}}【帝国历 10191 年】"
+        )
+
+    parsed = parse_ass("\n".join(ass_lines))
+    assert len(parsed) == 4, f"Expected 4 clean events after collapsing clones/frames, got {len(parsed)}: {parsed}"
+    assert parsed[0]["zh"] == "欢迎来到沙丘" and parsed[0]["en"] == "Welcome to Arrakis"
+    assert parsed[1]["zh"] == "【帝国历 10191 年】" and parsed[1].get("pos") == "top"
+    assert parsed[1]["start_ms"] == 6000 and parsed[1]["end_ms"] == 7200
+    assert parsed[2]["en"] == "No!" and parsed[3]["en"] == "No!"
+
+
+def check_flaw3_top_plane_isolation() -> None:
+    pri = [
+        {"id": 1, "start_ms": 5000, "end_ms": 8500, "zh": "【华盛顿特区 白宫】", "en": "", "pos": "top"},
+        {"id": 2, "start_ms": 5200, "end_ms": 8000, "zh": "总统先生 快来看这个", "en": ""},
+    ]
+    sec = [
+        {"id": 1, "start_ms": 5250, "end_ms": 8050, "zh": "", "en": "Mr. President, come look at this."},
+    ]
+    merged = merge_two_subtitles(pri, sec, align_mode="time", time_base="union")
+    assert len(merged) == 2
+    top_rows = [r for r in merged if r.get("pos") == "top"]
+    bot_rows = [r for r in merged if r.get("pos") != "top"]
+    assert len(top_rows) == 1 and top_rows[0]["zh"] == "【华盛顿特区 白宫】" and top_rows[0]["en"] == ""
+    assert len(bot_rows) == 1 and bot_rows[0]["zh"] == "总统先生 快来看这个"
+    assert bot_rows[0]["en"] == "Mr. President, come look at this."
+
+
+def check_flaw4_sdh_and_credits_isolation() -> None:
+    assert is_sdh_sound_cue("(sighs)")
+    assert is_sdh_sound_cue("[dramatic music playing]")
+    assert is_sdh_sound_cue("♪ ♪")
+    assert not is_sdh_sound_cue("[Three Years Later]")
+    assert not is_sdh_sound_cue("（三年后）")
+
+    assert is_credits_or_watermark("本字幕由衣柜字幕组原创翻译 仅供交流学习")
+    assert is_credits_or_watermark("翻译：阿强  校对：阿珍  时间轴：老王")
+    assert is_credits_or_watermark("Synced and corrected by ElderMan")
+    assert not is_credits_or_watermark("快去把翻译叫过来核对这份文件")
+
+    zh_subs = [
+        {"id": 1, "start_ms": 1000, "end_ms": 4500, "zh": "本字幕由某某字幕组译制 严禁商用", "en": ""},
+        {"id": 2, "start_ms": 10_700, "end_ms": 12_300, "zh": "我们走吧", "en": ""},
+        {"id": 3, "start_ms": 20_000, "end_ms": 23_000, "zh": "三年后", "en": ""},
+    ]
+    en_subs = [
+        {"id": 1, "start_ms": 1200, "end_ms": 4200, "zh": "", "en": "Previously on Severance..."},
+        {"id": 2, "start_ms": 10_000, "end_ms": 11_200, "zh": "", "en": "(sighs deeply)"},
+        {"id": 3, "start_ms": 11_250, "end_ms": 12_400, "zh": "", "en": "Let's go."},
+        {"id": 4, "start_ms": 20_050, "end_ms": 22_950, "zh": "", "en": "[Three Years Later]"},
+    ]
+    merged = merge_two_subtitles(zh_subs, en_subs, align_mode="time", time_base="union")
+
+    # Credits and 'Previously on...' must NOT merge together
+    prev_row = next(r for r in merged if "Previously on" in r.get("en", ""))
+    assert prev_row["zh"] == "", f"Credits polluted dialogue: {prev_row}"
+
+    # '(sighs deeply)' must NOT steal '我们走吧' or attach to "Let's go."
+    go_row = next(r for r in merged if r.get("zh") == "我们走吧")
+    assert go_row["en"] == "Let's go.", f"SDH stole/polluted dialogue: {go_row}"
+
+    # Genuine sign '[Three Years Later]' MUST still pair with '三年后'!
+    sign_row = next(r for r in merged if r.get("zh") == "三年后")
+    assert sign_row["en"] == "[Three Years Later]", f"Sign card failed to pair: {sign_row}"
+
+
+def check_flaw5_dual_track_and_flattened_lines() -> None:
+    # 1) Dual-track SRT where CN track was shifted by 240ms and extended by 400ms (> old 150ms limit)
+    dual_srt = """1
+00:00:05,000 --> 00:00:07,200
+Stay close to me.
+
+2
+00:00:05,240 --> 00:00:07,600
+紧跟着我
+
+3
+00:00:08,000 --> 00:00:09,200
+Why?
+
+4
+00:00:09,350 --> 00:00:10,800
+别问那么多
+"""
+    parsed = parse_srt_or_vtt(dual_srt)
+    # #1 and #2 overlap strongly -> merged! #3 (08.0~09.2) and #4 (09.35~10.8) do NOT overlap -> stay separate!
+    assert len(parsed) == 3, f"Expected 3 rows, got {len(parsed)}: {parsed}"
+    assert parsed[0]["zh"] == "紧跟着我" and parsed[0]["en"] == "Stay close to me."
+    assert parsed[1]["en"] == "Why?" and parsed[1]["zh"] == ""
+    assert parsed[2]["zh"] == "别问那么多" and parsed[2]["en"] == ""
+
+    # 2) Same-line flattened bilingual splitting vs code-switching protection
+    assert split_bilingual_lines("别怕 我在这儿 Don't be afraid, I'm here.") == (
+        "别怕 我在这儿",
+        "Don't be afraid, I'm here.",
+    )
+    assert split_bilingual_lines("I'll be right back. 我马上回来") == (
+        "我马上回来",
+        "I'll be right back.",
+    )
+    assert split_bilingual_lines("晚上好 / Good evening") == ("晚上好", "Good evening")
+
+    # Code-switching lines that MUST stay intact in `zh`!
+    for code_switched in (
+        "你拿到 VIP 卡了吗？",
+        "发个 Email 给 Tom 吧",
+        "我刚去了 New York City",
+        "我最爱看 Lord of the Rings",
+        "这很 OK",
+        "请选 A / B",
+    ):
+        zh, en = split_bilingual_lines(code_switched)
+        assert zh == code_switched and en == "", f"Falsely split code-switched line {code_switched!r} -> {(zh, en)}"
+
+
+def check_large_movie_performance() -> None:
+    n = 2000
+    cn = [{"id": i + 1, "start_ms": i * 3000, "end_ms": i * 3000 + 2200, "zh": f"台词 {i}", "en": ""} for i in range(n)]
+    en = [{"id": i + 1, "start_ms": i * 3000 + 80, "end_ms": i * 3000 + 2150, "zh": "", "en": f"Line {i}"} for i in range(n)]
+    t0 = time.perf_counter()
+    merged = merge_two_subtitles(cn, en, align_mode="time", time_base="union")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(merged) == n
+    assert elapsed_ms < 400.0, f"2000-cue DP merge too slow: {elapsed_ms:.1f}ms"
+    print(f"2000-cue symmetric DP alignment completed in {elapsed_ms:.1f} ms")
+
+    internal_res = merge_internal_bilingual_lines(cn[:200] + en[:200], tolerance_ms=200, match_mode="tolerance")
+    assert internal_res["matched_count"] == 200
+
+
+def check_ready_made_bilingual_ass_upgrades() -> None:
+    # 1) Full-width Chinese ！？ + homophone typo fix + Scheme A dual-speaker split & orphan '-' removal
+    cues = [
+        # #622: full-width ！ projection (no ugly space after full-width ！) + typo fix
+        {"id": 1, "start_ms": 2580_010, "end_ms": 2582_760, "zh": "我说的算 跳 斯温", "en": "I do! Jump, Sven!"},
+        # Full-width ？ projection + typo fix
+        {"id": 2, "start_ms": 2583_000, "end_ms": 2585_000, "zh": "这真是莫明其妙", "en": "Why is this happening?"},
+        # #619: 2.38s (>=1.4s) dual-speaker cue with tight '-但我没有' -> splits into 2 dash-free single-speaker cues!
+        {
+            "id": 3,
+            "start_ms": 2567_500,
+            "end_ms": 2569_880,
+            "zh": "- 你差点把我点着! -但我没有",
+            "en": "- You almost set me on fire! - But I didn't.",
+        },
+        # <1.4s (950ms) rapid overlap dual-speaker -> kept on 1 cue with clean '- A - B' spacing & full-width ！/？
+        {"id": 4, "start_ms": 2571_000, "end_ms": 2571_950, "zh": "-准备好了吗 -迫不急待", "en": "- Ready? - Can't wait!"},
+        # Single-speaker orphan leading '-' with English hyphenated word 'well-known' -> strips leading '-', keeps 'well-known'!
+        {
+            "id": 5,
+            "start_ms": 2573_000,
+            "end_ms": 2575_200,
+            "zh": "- 这是个众所周知的事实。",
+            "en": "- It's a well-known fact.",
+        },
+    ]
+    res = format_us_drama_punctuation(cues)
+    out = res["subtitles"]
+    assert res["split_count"] == 1 and len(out) == 6, f"Expected 1 dual-speaker split -> 6 cues, got {len(out)}: {out}"
+    assert out[0]["zh"] == "我说了算！跳 斯温！", f"Got: {out[0]['zh']!r}"
+    assert out[1]["zh"] == "这真是莫名其妙？", f"Got: {out[1]['zh']!r}"
+    assert out[2]["zh"] == "你差点把我点着！" and out[2]["en"] == "You almost set me on fire!", f"Got: {out[2]}"
+    assert out[3]["zh"] == "但我没有" and out[3]["en"] == "But I didn't.", f"Got: {out[3]}"
+    assert out[4]["zh"] == "- 准备好了吗？ - 迫不及待！", f"Got: {out[4]['zh']!r}"
+    assert out[5]["zh"] == "这是个众所周知的事实" and out[5]["en"] == "It's a well-known fact.", f"Got: {out[5]}"
+
+    # Manual split button on short dual-speaker cue also strips leading '-' cleanly
+    ms1, ms2 = split_subtitle_cue_in_two(out[4])
+    assert ms1["zh"] == "准备好了吗？" and ms2["zh"] == "迫不及待！"
+    assert ms1["en"] == "Ready?" and ms2["en"] == "Can't wait!"
+
+    # 2) Tiered split priority + cross-lingual ratio sync + waveform breath-valley snapping
+    # Peaks @ 25Hz from 0ms..2000ms (50 bins): loud speech 0..680ms (bins 0..16), deep breath valley at 720..840ms (bins 18..20), loud speech 880..2000ms
+    peaks = [65] * 17 + [20, 4, 3, 5, 22] + [72] * 28
+    wf_hint = {"peaks_per_sec": 25, "slice_start_ms": 0, "peaks": peaks}
+    long_cue = {
+        "id": 1,
+        "start_ms": 0,
+        "end_ms": 2000,
+        "zh": "我说了算！斯温快准备好跳过去！",
+        "en": "I do! Get ready to jump right now, Sven!",
+    }
+    p1, p2 = split_subtitle_cue_in_two(long_cue, waveform_hint=wf_hint)
+    assert p1["en"] == "I do!" and p2["en"] == "Get ready to jump right now, Sven!", f"Bad EN split: {(p1['en'], p2['en'])}"
+    assert p1["zh"] == "我说了算！" and p2["zh"] == "斯温快准备好跳过去！", f"Bad ZH split: {(p1['zh'], p2['zh'])}"
+    # Must snap into the breath valley around 720~840ms instead of naive character ratio (~360ms)!
+    assert 680 <= p1["end_ms"] <= 840 and 720 <= p2["start_ms"] <= 880, f"Did not snap to waveform valley: {p1['end_ms']}..{p2['start_ms']}"
+
+    # 3) YYeTs-style 384x288 ASS with single-line '翻译：珞珞珞小娘', upper-screen \pos(192,50), and 'Style: Lyrics'
+    yyets_ass = "\n".join(
+        [
+            "[Script Info]",
+            "ScriptType: v4.00+",
+            "PlayResX: 384",
+            "PlayResY: 288",
+            "[V4+ Styles]",
+            "Format: Name, Fontname, Fontsize, Alignment, MarginV",
+            "Style: Default,微软雅黑,20,2,10",
+            "Style: Lyrics,微软雅黑,18,2,15",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+            r"Dialogue: 0,0:00:05.00,0:00:07.00,Default,,0,0,0,,翻译：珞珞珞小娘",
+            r"Dialogue: 0,0:00:07.00,0:00:09.00,Default,,0,0,0,,校对：somehacker",
+            r"Dialogue: 0,0:00:12.00,0:00:15.00,Default,,0,0,0,,{\pos(192,55)}阿伦黛尔王国",
+            r"Dialogue: 0,0:01:50.00,0:01:54.00,Lyrics,,0,0,0,,隆冬严寒 冰雪晶莹\N{\fnTahoma\fs14}Born of cold and winter air",
+        ]
+    )
+    parsed = parse_ass(yyets_ass)
+    assert len(parsed) == 4
+    assert parsed[0].get("credit") is True and parsed[1].get("credit") is True
+    assert parsed[2].get("pos") == "top" and parsed[2]["zh"] == "阿伦黛尔王国"
+    assert parsed[3].get("lyric") is True and parsed[3]["zh"] == "隆冬严寒 冰雪晶莹"
+
+    diag = diagnose_bilingual_issues(parsed)
+    assert diag["credit_row_count"] == 2 and diag["missing_trans_count"] == 0, f"Bad diag: {diag}"
+
+    cleaned, removed = clean_credits_and_watermarks(parsed)
+    assert removed == 2 and len(cleaned) == 2
+
+
+if __name__ == "__main__":
+    check_flaw1_symmetry_and_no_snowball()
+    check_flaw2_ass_vector_and_frame_dedup()
+    check_flaw3_top_plane_isolation()
+    check_flaw4_sdh_and_credits_isolation()
+    check_flaw5_dual_track_and_flattened_lines()
+    check_ready_made_bilingual_ass_upgrades()
+    check_large_movie_performance()
+    print("All bilingual merge & parsing checks passed.")

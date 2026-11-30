@@ -38,6 +38,7 @@ import webview
 from core.subtitles import (
     DEFAULT_PRESETS,
     _find_best_orphan_neighbor,
+    clean_credits_and_watermarks,
     clean_sdh_and_hearing_tags,
     diagnose_bilingual_issues,
     export_ass,
@@ -45,11 +46,13 @@ from core.subtitles import (
     fix_overlapping_timestamps,
     fix_split_orphan_lines,
     format_us_drama_punctuation,
+    is_credits_or_watermark,
     load_subtitle_file,
     merge_internal_bilingual_lines,
     merge_two_subtitles,
     parse_plain_text,
     read_text_auto_encoding,
+    split_dual_speaker_and_clean_dashes,
     split_subtitle_cue_in_two,
 )
 
@@ -89,6 +92,7 @@ class AppState:
         self.window: webview.Window | None = None
         self.video_path: Path | None = None
         self.playable_path: Path | None = None
+        self.waveform: dict[str, Any] | None = None
         self.draft_rotated: bool = False
         self.load_seq: int = 0  # newest load request
         self.media: dict[str, Path] = {}  # id in the /media URL → file
@@ -524,10 +528,12 @@ class DesktopBridgeApi:
     def clean_us_drama_punctuation(
         self, subtitles: list[dict[str, Any]]
     ) -> dict[str, Any]:
-        return format_us_drama_punctuation(subtitles)
+        return format_us_drama_punctuation(subtitles, waveform=STATE.waveform)
 
-    def split_cue_item(self, cue: dict[str, Any]) -> dict[str, Any]:
-        parts = split_subtitle_cue_in_two(cue)
+    def split_cue_item(
+        self, cue: dict[str, Any], waveform_hint: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        parts = split_subtitle_cue_in_two(cue, waveform_hint=waveform_hint or STATE.waveform)
         return {"ok": True, "parts": parts}
 
     def diagnose_subtitle_issues(
@@ -622,6 +628,12 @@ class DesktopBridgeApi:
                 settings = load_settings()
                 trans_cfg = _build_trans_cfg(settings, options.get("film_metadata"))
 
+                # 0. Optionally clean fansub staff credit / watermark rows
+                if options.get("clean_credits", False):
+                    work, cred_cnt = clean_credits_and_watermarks(work)
+                    if cred_cnt > 0:
+                        summary_parts.append(f"清理制作组署名水词 {cred_cnt} 条")
+
                 # 1. Clean SDH sound-effect tags first so '(grunts)' rows don't interfere with orphan pairing!
                 if options.get("clean_sdh", True):
                     STATE.set_task(True, "正在清理听障音效与括号噪音 (SDH)…", 25)
@@ -632,6 +644,16 @@ class DesktopBridgeApi:
                         summary_parts.append(
                             f"清理音效空行 {sdh_st['removed_rows']} 条、行内括号 {sdh_st['cleaned_inline']} 处"
                         )
+
+                # 1.5 Split >=1.4s dual-speaker cues ('- A - B') & strip single-speaker orphan '-'
+                if options.get("split_dual_speaker", True):
+                    work, dash_st = split_dual_speaker_and_clean_dashes(
+                        work, split_dual=True, waveform=STATE.waveform
+                    )
+                    if dash_st["split_count"] > 0:
+                        summary_parts.append(f"拆分双人同轴对话 {dash_st['split_count']} 处")
+                    if dash_st["orphan_dash_cleaned"] > 0:
+                        summary_parts.append(f"清除单句冗余破折号 {dash_st['orphan_dash_cleaned']} 处")
 
                 # 2. Fix 1-to-2 split-sentence orphans (merge or AI semantic split)
                 orphan_mode = options.get("orphan_mode", "merge")
@@ -663,9 +685,16 @@ class DesktopBridgeApi:
                 # 4. Optional AI batch fill for remaining missing translations
                 if options.get("fill_missing_ai", False):
                     skip_foreign = bool(options.get("skip_foreign_notes", True))
-                    before_missing = sum(
-                        1 for r in work if bool((r.get("zh") or "").strip()) ^ bool((r.get("en") or "").strip())
-                    )
+                    def _is_translatable_missing(r: dict[str, Any]) -> bool:
+                        if r.get("pos") == "top" or r.get("credit"):
+                            return False
+                        z = (r.get("zh") or "").strip()
+                        e = (r.get("en") or "").strip()
+                        if not (bool(z) ^ bool(e)):
+                            return False
+                        return not is_credits_or_watermark(z or e)
+
+                    before_missing = sum(1 for r in work if _is_translatable_missing(r))
                     STATE.set_task(True, "正在调用 AI 自动补全剩余缺失译文…", 72)
                     work = translate_subtitles(
                         work,
@@ -683,9 +712,7 @@ class DesktopBridgeApi:
                         progress=lambda msg, pct: STATE.set_task(True, msg, min(97, pct)),
                         skip_foreign_notes=skip_foreign,
                     )
-                    after_missing = sum(
-                        1 for r in work if bool((r.get("zh") or "").strip()) ^ bool((r.get("en") or "").strip())
-                    )
+                    after_missing = sum(1 for r in work if _is_translatable_missing(r))
                     filled = max(0, before_missing - after_missing)
                     if filled > 0:
                         summary_parts.append(f"AI 补全漏译 {filled} 句")
@@ -831,6 +858,7 @@ class DesktopBridgeApi:
                 return {"ok": False, "superseded": True}
             STATE.video_path = path
             STATE.playable_path = playable
+            STATE.waveform = None
             STATE.media[str(seq)] = playable
             for old in [k for k in STATE.media if int(k) < seq - 2]:
                 del STATE.media[old]
@@ -865,6 +893,7 @@ class DesktopBridgeApi:
             return {"ok": False, "peaks": []}
         wf = extract_waveform_peaks(target, peaks_per_sec=25)
         wf["ok"] = True
+        STATE.waveform = wf
         return wf
 
     def pick_subtitle_file(

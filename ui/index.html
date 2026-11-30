@@ -602,10 +602,12 @@
         <div class="fixes" id="fixForm">
           <div class="fix"><div class="fix-txt"><b>断句孤行</b><small id="fixOrphanNote"></small></div><div class="seg" id="fixOrphan" role="radiogroup" aria-label="断句孤行"><button type="button" role="radio" data-value="merge">合并成一句</button><button type="button" role="radio" data-value="ai_split">AI 切分</button><button type="button" role="radio" data-value="none">不处理</button></div></div>
           <label class="fix"><div class="fix-txt"><b>清除听障音效</b><small>去掉 (grunts)、[sighs]、♪ 等标注，纯音效的空行一并删除</small></div><span class="switch"><input type="checkbox" id="fixSdh" checked /></span></label>
+          <label class="fix"><div class="fix-txt"><b>拆分双人同轴对话</b><small id="fixDualNote">把“- 甲 - 乙”拆成前后两句并去掉“-”，单句孤立“-”一并清除</small></div><span class="switch"><input type="checkbox" id="fixDualSpeaker" checked /></span></label>
+          <label class="fix"><div class="fix-txt"><b>清除制作组署名</b><small id="fixCreditsNote">删除片头片尾“翻译/校对/时间轴/仅供交流”等单语署名行</small></div><span class="switch"><input type="checkbox" id="fixCredits" /></span></label>
           <label class="fix"><div class="fix-txt"><b>修平时间重叠</b><small>修剪前后打架的时间，播放时不再上下跳闪</small></div><span class="switch"><input type="checkbox" id="fixOverlap" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>AI 补全漏译</b><small>把仍缺中文或英文的对白自动翻译补齐，使用 AI 面板里的引擎</small></div><span class="switch"><input type="checkbox" id="fixFill" /></span></label>
           <label class="fix fix-sub" id="fixSkipRow" hidden><div class="fix-txt"><b>跳过外语标注行</b><small>例如“(哈克南语)”“(弗雷曼语)”</small></div><span class="switch"><input type="checkbox" id="fixSkipForeign" checked /></span></label>
-          <label class="fix"><div class="fix-txt"><b>顺带清洗标点</b><small>按美剧规范：逗号改空格，去句末句号</small></div><span class="switch"><input type="checkbox" id="fixPunct" /></span></label>
+          <label class="fix"><div class="fix-txt"><b>顺带清洗标点与笔误</b><small>逗号改空格、去句末句号、中文全角！？对齐英文语气并修常见笔误</small></div><span class="switch"><input type="checkbox" id="fixPunct" /></span></label>
         </div>
         <div class="progress" id="fixProgress" hidden><div id="fixDial"></div><p></p></div>
       </div>

@@ -6,7 +6,7 @@
 
 import { $, $$, byId, fmtDur, fmtTime, h, iconHtml, parseTime } from "./util.js";
 import {
-  LIMITS, capture, cueAt, cueIssues, emit, enLen, invalidate, isTop, on, overlapSet, pushHistory, registerDraw, state, trimmed, zhLen,
+  LIMITS, capture, cueAt, cueIssues, emit, enLen, invalidate, isCredit, isTop, on, overlapSet, pushHistory, registerDraw, state, trimmed, zhLen,
 } from "./store.js";
 import { toast } from "./feedback.js";
 import { bindSeg } from "./controls.js";
@@ -124,6 +124,9 @@ function bindMeta(row, cue, idx) {
   if (isTop(cue)) {
     r.flag.textContent = isMotion(cue) ? "跟随标注" : "顶部注释";
     r.flag.className = "flag top";
+  } else if (isCredit(cue)) {
+    r.flag.textContent = "制作署名";
+    r.flag.className = "flag top";
   } else if (first) {
     r.flag.textContent = FLAG_TEXT[first];
     r.flag.className = `flag ${first === "missing" ? "soft" : "warn"}`;
@@ -133,8 +136,8 @@ function bindMeta(row, cue, idx) {
     r.flag.className = "flag fx";
   } else {
     const cps = zhLen(cue) / Math.max(0.2, ms / 1000);
-    r.flag.textContent = `${cps.toFixed(1)} 字/秒`;
-    r.flag.className = "flag";
+    r.flag.textContent = cue.lyric ? `♪ ${cps.toFixed(1)} 字/秒` : `${cps.toFixed(1)} 字/秒`;
+    r.flag.className = cue.lyric ? "flag fx" : "flag";
   }
   const zl = zhLen(cue);
   const el = enLen(cue);
@@ -255,7 +258,7 @@ function paintStats() {
   let dialog = 0;
   for (const c of state.subtitles) {
     for (const k of cueIssues(c)) n[k]++;
-    if (!isTop(c)) {
+    if (!isTop(c) && !isCredit(c)) {
       dialog++;
       if (trimmed(c.zh) && trimmed(c.en)) both++;
     }

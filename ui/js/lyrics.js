@@ -75,7 +75,7 @@ let previewStartAt = 0;
 function musicCueIndices() {
   const out = [];
   state.subtitles.forEach((c, i) => {
-    if (!isMotion(c) && (MUSIC_RE.test(c.zh || "") || MUSIC_RE.test(c.en || ""))) out.push(i);
+    if (!isMotion(c) && (c.lyric || MUSIC_RE.test(c.zh || "") || MUSIC_RE.test(c.en || ""))) out.push(i);
   });
   return out;
 }
@@ -567,7 +567,7 @@ function applyLyricsEffects() {
   if (cfg.target === "music") {
     targets = musicCueIndices();
     if (!targets.length) {
-      toast("未扫描到带 ♪ ♫ 音符的歌词行；可改选「当前句」「句号区间」或「全片全局」");
+      toast("未扫描到原盘歌词样式或带 ♪ ♫ 音符的歌词行；可改选「当前句」「句号区间」或「全片全局」");
       return;
     }
   } else if (cfg.target === "cue") {

@@ -61,7 +61,25 @@ async function scan() {
   setTile("diagOrphan", d.split_orphan_count, "一句被拆成两行");
   setTile("diagSdh", d.pure_sdh_row_count + d.inline_sdh_count, `${d.pure_sdh_row_count} 行 + ${d.inline_sdh_count} 处`);
   setTile("diagOverlap", d.time_overlap_count, "上下句打架");
-  setTile("diagMissing", d.missing_trans_count, d.foreign_note_count ? `另有 ${d.foreign_note_count} 句外语标注` : "只有一种语言");
+  const missingNotes = [];
+  if (d.foreign_note_count) missingNotes.push(`${d.foreign_note_count} 句外语标注`);
+  if (d.credit_row_count) missingNotes.push(`${d.credit_row_count} 条署名已豁免`);
+  setTile("diagMissing", d.missing_trans_count, missingNotes.length ? `另有 ${missingNotes.join("、")}` : "只有一种语言");
+  const credNote = byId("fixCreditsNote");
+  if (credNote) {
+    credNote.textContent = d.credit_row_count
+      ? `检测到 ${d.credit_row_count} 条“翻译/校对/时间轴/仅供交流”署名水词，勾选即可一键清除`
+      : "删除片头片尾“翻译/校对/时间轴/仅供交流”等单语署名行";
+  }
+  const dualNote = byId("fixDualNote");
+  if (dualNote) {
+    const parts = [];
+    if (d.dual_speaker_count) parts.push(`${d.dual_speaker_count} 处双人同轴对话可拆开去“-”`);
+    if (d.orphan_dash_count) parts.push(`${d.orphan_dash_count} 处单句冗余“-”`);
+    dualNote.textContent = parts.length
+      ? `检测到 ${parts.join("、")}`
+      : "把“- 甲 - 乙”拆成前后两句并去掉“-”，单句孤立“-”一并清除";
+  }
 }
 
 export function openSmartFix() {
@@ -83,6 +101,8 @@ async function run(btn) {
     const options = {
       orphan_mode: orphanMode,
       clean_sdh: byId("fixSdh").checked,
+      split_dual_speaker: Boolean(byId("fixDualSpeaker")?.checked ?? true),
+      clean_credits: Boolean(byId("fixCredits")?.checked),
       fix_overlaps: byId("fixOverlap").checked,
       fill_missing_ai: byId("fixFill").checked,
       skip_foreign_notes: byId("fixSkipForeign").checked,
