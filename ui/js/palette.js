@@ -6,7 +6,7 @@ import { closeModal, onModalClose, openModal } from "./feedback.js";
 import { seekTo, togglePlay } from "./player.js";
 import {
   addCueAt, cleanPunctuation, clearAll, deleteCue, fixSwappedColumns, insertAfter, markEndNext, markStart, mergeNext,
-  selectCue, shiftAll, sortByTime, splitCue, togglePos, translateCue,
+  selectCue, shiftAll, sortByTime, splitCue, splitLongCues, togglePos, translateCue,
 } from "./cues.js";
 import { openImport } from "./importer.js";
 import { openSmartFix } from "./smartfix.js";
@@ -41,6 +41,7 @@ const COMMANDS = [
   ["新建一句", "xinjian new add xj", "plus", "Insert", () => addCueAt(state.currentTimeMs)],
   ["本句：智能补全", "fanyi huyi buquan translate hy bq", "translate", "", () => translateCue(state.selectedIdx)],
   ["本句：拆成两句", "chaifen split cf", "split", "", () => splitCue(state.selectedIdx)],
+  ["批量智能分割长句", "changju fenge chaifen split long zhineng fg", "split", "", splitLongCues],
   ["本句：与下一句合并", "hebing merge hb", "merge", "", () => mergeNext(state.selectedIdx)],
   ["本句：在下方插入一句", "charu insert cr", "plus", "", () => insertAfter(state.selectedIdx)],
   ["本句：切换顶部注释", "dingbu zhushi top note db", "pin", "", () => togglePos(state.selectedIdx)],
@@ -50,6 +51,7 @@ const COMMANDS = [
   ["查找替换", "chazhao tihuan find replace cz th", "replace", "Ctrl H", openFind],
   ["只看缺译的句子", "queyi missing shaixuan qy", "translate", "", () => filterTo("missing")],
   ["只看时间重叠的句子", "chongdie overlap shaixuan cd", "layers", "", () => filterTo("overlap")],
+  ["只看超长的句子", "guozhang chaochang long shaixuan gz", "split", "", () => filterTo("long")],
   ["显示全部句子", "quanbu all qb", "tidy", "", () => filterTo("")],
   ["智能精修", "zhineng jingxiu smart fix duanju sdh znjx", "spark", "", openSmartFix],
   ["歌词特效工坊 · 创作引导", "geci texiao yindao lyrics mv ost gctx", "music", "", () => openLyrics("guide")],

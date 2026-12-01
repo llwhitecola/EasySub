@@ -13,9 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from core.subtitles import (  # noqa: E402
+    DEFAULT_PRESETS,
     clean_credits_and_watermarks,
     clean_subtitle_tags,
     diagnose_bilingual_issues,
+    export_ass,
     format_us_drama_punctuation,
     is_ass_vector_drawing,
     is_credits_or_watermark,
@@ -25,7 +27,10 @@ from core.subtitles import (  # noqa: E402
     merge_two_subtitles,
     parse_ass,
     parse_srt_or_vtt,
+    smart_split_long_subtitles,
+    smart_wrap_subtitle_line,
     split_bilingual_lines,
+    split_dual_speaker_and_clean_dashes,
     split_subtitle_cue_in_two,
 )
 
@@ -352,6 +357,162 @@ def check_ready_made_bilingual_ass_upgrades() -> None:
     assert removed == 2 and len(cleaned) == 2
 
 
+def check_smart_long_split_and_balanced_wrap() -> None:
+    # 1) Exact user screenshot Case A: Preceding ZH-only orphan + asymmetric dual-speaker EN cue (with 150ms gap)
+    orphan_pair = [
+        {"id": 1, "start_ms": 1000, "end_ms": 2050, "zh": "她不能失去他", "en": ""},
+        {
+            "id": 2,
+            "start_ms": 2200,
+            "end_ms": 5400,
+            "zh": "对,我们约好下周要跟艾瑞克会面",
+            "en": "- She can't lose him. - Yeah. We, uh, we have a meeting with Eric on the books for next week,",
+        },
+    ]
+    repaired, st_a = split_dual_speaker_and_clean_dashes(orphan_pair)
+    assert len(repaired) == 2 and st_a["split_count"] == 1, f"Expected neighbor reunion, got: {repaired}"
+    assert repaired[0]["zh"] == "她不能失去他" and repaired[0]["en"] == "She can't lose him."
+    assert repaired[1]["zh"] == "对,我们约好下周要跟艾瑞克会面"
+    assert repaired[1]["en"] == "Yeah. We, uh, we have a meeting with Eric on the books for next week,"
+
+    # Row-level manual split with prev_cue context also reunites cleanly
+    parts_ctx, meta_ctx = split_subtitle_cue_in_two(
+        orphan_pair[1], prev_cue=orphan_pair[0], return_meta=True
+    )
+    assert meta_ctx.get("repaired_prev") and meta_ctx["repaired_prev"]["en"] == "She can't lose him."
+    assert parts_ctx[0]["en"] == "Yeah. We, uh, we have a meeting with Eric on the books for next week,"
+
+    # 2) Exact user screenshot Case B: No neighbor orphan (first speaker genuinely untranslated in ZH)
+    lone_asym = [
+        {
+            "id": 1,
+            "start_ms": 1000,
+            "end_ms": 4800,
+            "zh": "对,我们约好下周要跟艾瑞克会面",
+            "en": "- She can't lose him. - Yeah. We, uh, we have a meeting with Eric on the books for next week,",
+        }
+    ]
+    split_b, st_b = smart_split_long_subtitles(lone_asym, use_fast_anchor_hints=False)
+    assert len(split_b) == 2 and st_b["split_count"] == 1, f"Got: {split_b}"
+    # MUST NOT mangle '对,' onto 'She can't lose him.'!
+    assert split_b[0]["zh"] == "" and split_b[0]["en"] == "She can't lose him.", f"Bad part 1: {split_b[0]}"
+    assert split_b[1]["zh"] == "对,我们约好下周要跟艾瑞克会面"
+    assert split_b[1]["en"] == "Yeah. We, uh, we have a meeting with Eric on the books for next week,"
+
+    # 3) Exact user screenshot Case C: Un-dashed two-clause ZH + dashed dual-speaker EN
+    undashed_zh_asym = [
+        {
+            "id": 1,
+            "start_ms": 1000,
+            "end_ms": 4800,
+            "zh": "她不能失去他 对，我们约好下周要跟艾瑞克会面",
+            "en": "- She can't lose him. - Yeah. We, uh, we have a meeting with Eric on the books for next week,",
+        }
+    ]
+    split_c, _ = smart_split_long_subtitles(undashed_zh_asym, use_fast_anchor_hints=False)
+    assert len(split_c) == 2
+    assert split_c[0]["zh"] == "她不能失去他" and split_c[0]["en"] == "She can't lose him."
+    assert split_c[1]["zh"] == "对，我们约好下周要跟艾瑞克会面"
+
+    # 3b) Real Disney+ staggered [2:1] + [1:2] cross-row dual-speaker handoff (Reasonable Doubt S04E01)
+    staggered_dsnp = [
+        {
+            "id": 1,
+            "start_ms": 295_796,
+            "end_ms": 299_131,
+            "zh": "- 由于他是她最大的客户... - 她不能失去他",
+            "en": "and given that he is her biggest client--",
+        },
+        {
+            "id": 2,
+            "start_ms": 298_507,
+            "end_ms": 302_718,
+            "zh": "对,我们约好下周要跟艾瑞克会面",
+            "en": "- She can't lose him. - Yeah. We, uh, we have a meeting with Eric on the books for next week,",
+        },
+    ]
+    split_stag, st_stag = smart_split_long_subtitles(staggered_dsnp, use_fast_anchor_hints=False)
+    assert len(split_stag) == 3 and st_stag["split_count"] >= 2, f"Expected 3 clean turns, got: {split_stag}"
+    assert split_stag[0]["zh"] == "由于他是她最大的客户..." and split_stag[0]["en"] == "and given that he is her biggest client--"
+    assert split_stag[1]["zh"] == "她不能失去他" and split_stag[1]["en"] == "She can't lose him."
+    assert split_stag[2]["zh"] == "对,我们约好下周要跟艾瑞克会面"
+    assert split_stag[2]["en"] == "Yeah. We, uh, we have a meeting with Eric on the books for next week,"
+
+    # 4) Filler / stammer guard ('Yeah.', 'We, uh,') on long single-speaker cue
+    filler_long = [
+        {
+            "id": 1,
+            "start_ms": 0,
+            "end_ms": 4200,
+            "zh": "对，我们约好下周要跟艾瑞克会面，所以你完全不用担心这件事",
+            "en": "Yeah. We, uh, we have a meeting with Eric on the books for next week, so don't worry about it.",
+        }
+    ]
+    split_d, st_d = smart_split_long_subtitles(filler_long, use_fast_anchor_hints=False)
+    assert len(split_d) == 2 and st_d["split_count"] == 1, f"Got: {split_d}"
+    assert split_d[0]["en"].startswith("Yeah. We, uh, we have a meeting") and "Eric" in split_d[0]["en"]
+    assert split_d[1]["en"] == "so don't worry about it."
+    assert split_d[0]["zh"] == "对，我们约好下周要跟艾瑞克会面，" or split_d[0]["zh"] == "对，我们约好下周要跟艾瑞克会面"
+    assert "不用担心" in split_d[1]["zh"]
+
+    # Even without ', so...', syntactic split avoids 'Yeah.' / 'We, uh,' and breaks at prepositional boundary
+    wrapped_en, n_ln = smart_wrap_subtitle_line(
+        "Yeah. We, uh, we have a meeting with Eric on the books for next week, right before the board vote",
+        47,
+        95,
+        30,
+    )
+    assert n_ln == 2 and r"\N" in wrapped_en, f"Expected 2-line wrap, got: {(wrapped_en, n_ln)}"
+    w_left, w_right = wrapped_en.split(r"\N", 1)
+    assert len(w_left) >= 25 and len(w_right) >= 25, f"Unbalanced syntactic wrap: {(w_left, w_right)}"
+
+    # 5) Bidirectional waveform breath-valley resonance guides choice between two candidate commas
+    two_comma_cue = {
+        "id": 1,
+        "start_ms": 0,
+        "end_ms": 4000,
+        "zh": "当你走进那间办公室的时候，一定要保持冷静，千万别露出任何破绽",
+        "en": "When you walk into that office, stay completely calm, and never show any weakness at all.",
+    }
+    # Valley at ~34% (around 1360ms, bins 32..35 @ 25Hz) -> picks first comma!
+    peaks_early = [70] * 32 + [15, 3, 3, 14] + [72] * 64
+    wf_early = {"peaks_per_sec": 25, "slice_start_ms": 0, "peaks": peaks_early}
+    e_p1, e_p2 = split_subtitle_cue_in_two(two_comma_cue, waveform_hint=wf_early)
+    assert e_p1["en"] == "When you walk into that office,", f"Expected early comma cut, got: {e_p1['en']!r}"
+
+    # Valley at ~62% (around 2480ms, bins 60..63 @ 25Hz) -> picks second comma!
+    peaks_late = [70] * 60 + [14, 3, 3, 15] + [72] * 36
+    wf_late = {"peaks_per_sec": 25, "slice_start_ms": 0, "peaks": peaks_late}
+    l_p1, l_p2 = split_subtitle_cue_in_two(two_comma_cue, waveform_hint=wf_late)
+    assert l_p1["en"] == "When you walk into that office, stay completely calm,", f"Expected late comma cut, got: {l_p1['en']!r}"
+
+    # 6) Clause-inversion immunity + Spatial Balanced Wrap handoff (Solution 2 + Solution 4)
+    inverted_cues = [
+        {
+            "id": 1,
+            "start_ms": 0,
+            "end_ms": 3800,
+            "zh": "如果我知道你还在替他工作，我当初就绝不会回到这座城市来帮你",
+            "en": "I never would have come back to this city to help you if I knew you were still working for him.",
+        },
+        # Fast-speech overlong cue (< 1.8s) -> protected from creating <0.8s flash cues!
+        {
+            "id": 2,
+            "start_ms": 5000,
+            "end_ms": 6350,
+            "zh": "快把所有的紧急备用通道全部锁死千万不要让任何人溜进来",
+            "en": "Lock down every single emergency backup corridor right now and do not let anybody slip inside!",
+        },
+    ]
+    out_prot, st_prot = smart_split_long_subtitles(inverted_cues, use_fast_anchor_hints=False)
+    assert len(out_prot) == 2 and st_prot["split_count"] == 0, f"Should protect inverted & fast cues: {st_prot}"
+    assert st_prot["inverted_protected"] == 1 and st_prot["fast_protected"] == 1, f"Bad protection stats: {st_prot}"
+
+    # And `export_ass` wraps the protected inverted English cue cleanly right before 'if I knew...'!
+    ass_out = export_ass([out_prot[0]], DEFAULT_PRESETS[0], "bilingual")
+    assert r"to help you\Nif I knew you were still working for him." in ass_out, f"Expected syntactic \\N before 'if I knew':\n{ass_out}"
+
+
 if __name__ == "__main__":
     check_flaw1_symmetry_and_no_snowball()
     check_flaw2_ass_vector_and_frame_dedup()
@@ -359,5 +520,6 @@ if __name__ == "__main__":
     check_flaw4_sdh_and_credits_isolation()
     check_flaw5_dual_track_and_flattened_lines()
     check_ready_made_bilingual_ass_upgrades()
+    check_smart_long_split_and_balanced_wrap()
     check_large_movie_performance()
     print("All bilingual merge & parsing checks passed.")

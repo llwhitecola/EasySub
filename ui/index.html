@@ -225,7 +225,7 @@
             </div>
 
             <div class="oneclick" id="oneClick" role="toolbar" aria-label="一键整理">
-              <button class="magic" type="button" data-do="fix" data-tip="智能精修：断句孤行、听障音效、时间重叠、漏译，一次处理"><i class="orb-dot"><i class="orb"></i></i>智能精修</button>
+              <button class="magic" type="button" data-do="fix" data-tip="智能精修：长句分割、双人拆句、断句孤行、听障音效、时间重叠、漏译，一次处理"><i class="orb-dot"><i class="orb"></i></i>智能精修</button>
               <button type="button" data-do="lyrics" data-tip="歌词特效工坊：导演级四角渐变、叙事动效与 ♪ 音符插曲行批量打标"><svg class="i"><use href="#i-music"/></svg><span>歌词特效</span></button>
               <button type="button" data-do="punct" data-tip="美剧标点清洗：句中逗号改空格，去句末句号，问号叹号转半角"><svg class="i"><use href="#i-punct"/></svg><span>标点清洗</span></button>
               <button type="button" data-do="pair" data-tip="合并中英行：把分开的中文行、英文行按时间配成双语"><svg class="i"><use href="#i-pair"/></svg><span>合并中英</span></button>
@@ -603,6 +603,7 @@
           <div class="fix"><div class="fix-txt"><b>断句孤行</b><small id="fixOrphanNote"></small></div><div class="seg" id="fixOrphan" role="radiogroup" aria-label="断句孤行"><button type="button" role="radio" data-value="merge">合并成一句</button><button type="button" role="radio" data-value="ai_split">AI 切分</button><button type="button" role="radio" data-value="none">不处理</button></div></div>
           <label class="fix"><div class="fix-txt"><b>清除听障音效</b><small>去掉 (grunts)、[sighs]、♪ 等标注，纯音效的空行一并删除</small></div><span class="switch"><input type="checkbox" id="fixSdh" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>拆分双人同轴对话</b><small id="fixDualNote">把“- 甲 - 乙”拆成前后两句并去掉“-”，单句孤立“-”一并清除</small></div><span class="switch"><input type="checkbox" id="fixDualSpeaker" checked /></span></label>
+          <label class="fix"><div class="fix-txt"><b>智能分割长句</b><small id="fixLongNote">按语法意群、声波气口与词义锚点拆开超长句，倒装与快语速句自动转为平衡折行</small></div><span class="switch"><input type="checkbox" id="fixSplitLong" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>清除制作组署名</b><small id="fixCreditsNote">删除片头片尾“翻译/校对/时间轴/仅供交流”等单语署名行</small></div><span class="switch"><input type="checkbox" id="fixCredits" /></span></label>
           <label class="fix"><div class="fix-txt"><b>修平时间重叠</b><small>修剪前后打架的时间，播放时不再上下跳闪</small></div><span class="switch"><input type="checkbox" id="fixOverlap" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>AI 补全漏译</b><small>把仍缺中文或英文的对白自动翻译补齐，使用 AI 面板里的引擎</small></div><span class="switch"><input type="checkbox" id="fixFill" /></span></label>

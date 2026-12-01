@@ -52,6 +52,7 @@ from core.subtitles import (
     merge_two_subtitles,
     parse_plain_text,
     read_text_auto_encoding,
+    smart_split_long_subtitles,
     split_dual_speaker_and_clean_dashes,
     split_subtitle_cue_in_two,
 )
@@ -531,10 +532,28 @@ class DesktopBridgeApi:
         return format_us_drama_punctuation(subtitles, waveform=STATE.waveform)
 
     def split_cue_item(
-        self, cue: dict[str, Any], waveform_hint: dict[str, Any] | None = None
+        self,
+        cue: dict[str, Any],
+        waveform_hint: dict[str, Any] | None = None,
+        prev_cue: dict[str, Any] | None = None,
+        next_cue: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        parts = split_subtitle_cue_in_two(cue, waveform_hint=waveform_hint or STATE.waveform)
-        return {"ok": True, "parts": parts}
+        parts, meta = split_subtitle_cue_in_two(
+            cue,
+            waveform_hint=waveform_hint or STATE.waveform,
+            prev_cue=prev_cue,
+            next_cue=next_cue,
+            return_meta=True,
+        )
+        return {"ok": True, "parts": parts, **meta}
+
+    def split_long_cues_batch(
+        self, subtitles: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        out, stats = smart_split_long_subtitles(
+            subtitles, waveform=STATE.waveform, use_fast_anchor_hints=True
+        )
+        return {"ok": True, "subtitles": out, **stats}
 
     def diagnose_subtitle_issues(
         self, subtitles: list[dict[str, Any]]
@@ -675,6 +694,21 @@ class DesktopBridgeApi:
                     if fixed_orphans > 0:
                         action_lbl = "吸附合并断句孤行" if orphan_mode == "merge" else "AI 切分对齐断句孤行"
                         summary_parts.append(f"{action_lbl} {fixed_orphans} 处")
+
+                # 2.5 Intelligently split overlong sentences (linguistic + waveform + anchor + inversion protection)
+                if options.get("split_long_cues", True):
+                    STATE.set_task(True, "正在按语法意群、声波气口与词义锚点分割长句…", 62)
+                    work, long_st = smart_split_long_subtitles(
+                        work,
+                        split_dual=bool(options.get("split_dual_speaker", True)),
+                        waveform=STATE.waveform,
+                        use_fast_anchor_hints=True,
+                    )
+                    if long_st["split_count"] > 0:
+                        summary_parts.append(f"智能分割长句 {long_st['split_count']} 处")
+                    protected_cnt = long_st["inverted_protected"] + long_st["fast_protected"]
+                    if protected_cnt > 0:
+                        summary_parts.append(f"保护倒装/快语速长句 {protected_cnt} 句转平衡折行")
 
                 # 3. Repair remaining overlapping timestamps
                 if options.get("fix_overlaps", True):

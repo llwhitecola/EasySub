@@ -104,7 +104,44 @@ function metrics(stack, weight, italic) {
   return m;
 }
 
-/* ---------- line wrapping (ASS WrapStyle 0: evenly balanced) ---------- */
+/* ---------- line wrapping (syntactic balanced + ASS WrapStyle 0 fallback) ---------- */
+const CJK_TEST = /[\u3400-\u9fff\uf900-\ufaff]/;
+const EN_OPENERS = new Set([
+  "yeah", "yes", "yep", "no", "nope", "nah", "well", "oh", "ah", "uh", "um", "er",
+  "hm", "hmm", "hey", "hi", "okay", "ok", "alright", "right", "sure", "look", "listen", "wait",
+]);
+const EN_FILLERS = new Set(["uh", "um", "er", "ah", "hm", "hmm", "eh"]);
+const EN_TIGHT_LEFT = new Set([
+  "a", "an", "the", "this", "that", "these", "those", "my", "your", "his", "her", "its", "our", "their",
+  "some", "any", "every", "each", "another", "such",
+  "of", "in", "on", "at", "to", "for", "with", "from", "by", "about", "into", "onto", "through",
+  "between", "among", "without", "within", "during", "before", "after", "under", "over", "against",
+  "toward", "towards", "upon", "across", "behind", "beyond", "despite", "via", "per",
+  "am", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had", "having",
+  "do", "does", "did", "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+  "cannot", "can't", "won't", "don't", "doesn't", "didn't", "isn't", "aren't", "wasn't", "weren't",
+  "haven't", "hasn't", "hadn't", "couldn't", "wouldn't", "shouldn't", "let's", "not", "never",
+  "i", "he", "she", "we", "they", "there", "i'm", "you're", "we're", "they're",
+  "he's", "she's", "it's", "that's", "very", "too", "quite", "rather", "really", "just", "still", "even", "next", "last",
+]);
+const EN_CONJ = new Set([
+  "because", "although", "though", "while", "whereas", "since", "unless", "until", "till",
+  "before", "after", "when", "whenever", "where", "wherever", "if", "whether", "which", "who", "whom", "whose",
+  "and", "but", "or", "so", "yet", "nor",
+]);
+const EN_PREP = new Set([
+  "with", "without", "for", "from", "in", "on", "at", "by", "about", "into",
+  "through", "during", "despite", "to", "between", "against", "under", "over", "across", "toward", "towards",
+]);
+const ZH_CONN_RE = /^(?:但是|不过|可是|然而|所以|因此|于是|因为|由于|既然|如果|要是|假如|除非|虽然|尽管|哪怕|就算|而且|并且|或者|还是|然后|接着|结果|毕竟|其实|否则|不然|只要|只有|无论|不管)/;
+const ZH_OPENER_RE = /^(?:对|是|好|嗯|哦|噢|喂|嘿|嗨|行|没错|是的|好的|你看|听着|等等|其实|不过|但是|所以)[，,。！!？?\s]*$/;
+const ZH_ATTACHED_RE = /^[的了着过地得吗呢吧啊呀哇哦嘛啦呗们”）》】」』"')\]}.,，。？！?!；;、：:]/;
+const ABBREV_RE = /\b(?:mr|mrs|ms|dr|prof|st|capt|lt|gen|col|sgt|jr|sr|vs|etc)\.$/i;
+
+const cleanWord = (w) => w.replace(/^[^A-Za-z0-9']+|[^A-Za-z0-9']+$/g, "").toLowerCase();
+const comfortPlayWidth = (text, marginLR) =>
+  Math.min(Math.max(600, PLAY_W - marginLR), CJK_TEST.test(text) ? 1820 : 1600);
+
 function tokenize(text) {
   // Break at spaces, and between CJK ideographs.
   return text.match(/[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef][，。！？、；：,.!?…」』”’）]*|[^\s\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef]+|\s+/g) || [];
@@ -126,13 +163,94 @@ function greedy(ctx, tokens, maxW) {
   return lines;
 }
 
-function wrap(ctx, text, maxW) {
-  if (ctx.measureText(text).width <= maxW) return [text];
-  const tokens = tokenize(text);
-  const base = greedy(ctx, tokens, maxW);
+function syntacticTwoLineSplit(ctx, text, hardMaxW) {
+  const totalW = Math.max(1, ctx.measureText(text).width);
+  if (CJK_TEST.test(text)) {
+    const tokens = tokenize(text);
+    if (tokens.length < 2) return null;
+    let best = null;
+    let bestScore = -1e9;
+    let leftAcc = "";
+    for (let i = 0; i < tokens.length - 1; i++) {
+      leftAcc += tokens[i];
+      const left = leftAcc.trim();
+      const right = tokens.slice(i + 1).join("").trim();
+      if (!left || !right) continue;
+      const wL = ctx.measureText(left).width;
+      const wR = ctx.measureText(right).width;
+      if (wL > hardMaxW || wR > hardMaxW) continue;
+      let score = 20 - Math.abs(wL / totalW - 0.48) * 55;
+      if (ZH_OPENER_RE.test(left)) score -= 35;
+      else if (/[?!？！。…][”’』」）】]*$/.test(left)) score += 52;
+      else if (/[，、；,;:—]$/.test(left) || /\s+$/.test(leftAcc)) score += 34;
+      if (ZH_CONN_RE.test(right)) score += 18;
+      if (ZH_ATTACHED_RE.test(right)) score -= 35;
+      if (score > bestScore) {
+        bestScore = score;
+        best = [left, right];
+      }
+    }
+    return best;
+  }
+
+  const words = text.trim().split(/\s+/);
+  if (words.length < 2) return null;
+  const cleans = words.map(cleanWord);
+  const realFlags = cleans.map((c) => Boolean(c && !EN_FILLERS.has(c)));
+  const totalReal = realFlags.reduce((a, b) => a + (b ? 1 : 0), 0);
+  let best = null;
+  let bestScore = -1e9;
+  for (let k = 1; k < words.length; k++) {
+    const left = words.slice(0, k).join(" ");
+    const right = words.slice(k).join(" ");
+    const wL = ctx.measureText(left).width;
+    const wR = ctx.measureText(right).width;
+    if (wL > hardMaxW || wR > hardMaxW) continue;
+
+    const prevRaw = words[k - 1].replace(/["'”’)\]}]+$/, "");
+    const wPrev = cleans[k - 1];
+    const wNext = cleans[k];
+    const realLeft = realFlags.slice(0, k).reduce((a, b) => a + (b ? 1 : 0), 0);
+    const realRight = totalReal - realLeft;
+    const isOpener = realLeft <= 1 && EN_OPENERS.has(wPrev) && totalReal >= 5;
+    const isFiller =
+      EN_FILLERS.has(wPrev) ||
+      (EN_FILLERS.has(wNext) && realLeft <= 2) ||
+      (k >= 2 && EN_FILLERS.has(wPrev) && cleans[k - 2] === wNext);
+    const isTag = realRight <= 1 && totalReal >= 5 && /[,;—]$|--$/.test(prevRaw);
+
+    let base = 22;
+    if (/[.!?…]$/.test(prevRaw) && !ABBREV_RE.test(prevRaw)) {
+      base = isOpener || isFiller || isTag ? -14 : 76;
+    } else if (/[,;:—]$|--$/.test(prevRaw)) {
+      base = isOpener || isFiller || isTag ? -16 : EN_CONJ.has(wNext) ? 58 : 48;
+    } else if (isFiller || EN_TIGHT_LEFT.has(wPrev) || ((wPrev === "you" || wPrev === "it") && realLeft <= 1)) {
+      base = -12;
+    } else if ((wNext === "that" || EN_CONJ.has(wNext)) && realLeft >= 2 && realRight >= 2) {
+      base = 46;
+    } else if (EN_PREP.has(wNext) && realLeft >= 3 && realRight >= 2) {
+      base = 33;
+    }
+
+    const score = base - Math.abs(wL / totalW - 0.48) * 52;
+    if (score > bestScore) {
+      bestScore = score;
+      best = [left, right];
+    }
+  }
+  return best;
+}
+
+function wrap(ctx, text, comfortMaxW, hardMaxW = comfortMaxW) {
+  const clean = text.trim();
+  if (!clean || ctx.measureText(clean).width <= comfortMaxW) return [clean];
+  const syn2 = syntacticTwoLineSplit(ctx, clean, hardMaxW);
+  if (syn2) return syn2;
+  const tokens = tokenize(clean);
+  const base = greedy(ctx, tokens, hardMaxW);
   if (base.length < 2) return base;
-  let lo = maxW / base.length / 1.4;
-  let hi = maxW;
+  let lo = hardMaxW / base.length / 1.4;
+  let hi = hardMaxW;
   for (let i = 0; i < 9; i++) {
     const mid = (lo + hi) / 2;
     if (greedy(ctx, tokens, mid).length <= base.length) hi = mid;
@@ -144,12 +262,21 @@ function wrap(ctx, text, maxW) {
 /* ---------- export_ass() geometry, ported ---------- */
 const num = (v, d) => (Number.isFinite(Number(v)) && v !== null && v !== "" ? Number(v) : d);
 
-function estimateLines(text, size, scaleX, marginLR) {
-  const avail = Math.max(600, PLAY_W - marginLR);
-  const sx = Math.max(0.5, scaleX / 100);
-  let w = 0;
-  for (const ch of text) w += ch.codePointAt(0) > 0x2e7f ? size * sx : size * 0.52 * sx;
-  return Math.max(1, Math.ceil(w / avail));
+function countWrappedLines(text, cfg, defaultSize, defaultScaleX, lr) {
+  const clean = trimmed(text);
+  if (!clean) return 1;
+  const weight = cfg.bold ? 700 : 400;
+  const stack = fontStack(cfg.font || "Microsoft YaHei");
+  const size = num(cfg.size, defaultSize);
+  const sx = Math.max(0.3, num(cfg.scale_x, defaultScaleX) / 100);
+  const em = Math.max(0.01, size / metrics(stack, weight, cfg.italic).sum);
+  probe.font = `${cfg.italic ? "italic " : ""}${weight} ${em}px ${stack}`;
+  const hardMaxW = Math.max(20, Math.max(600, PLAY_W - lr) / sx);
+  const comfortMaxW = Math.max(20, comfortPlayWidth(clean, lr) / sx);
+  return clean
+    .split(/\n|\\[Nn]/)
+    .flatMap((t) => wrap(probe, t, comfortMaxW, hardMaxW))
+    .filter(Boolean).length || 1;
 }
 
 /** BorderStyle 3 pads the drawn box by the same value the exporter writes as Outline. */
@@ -269,7 +396,7 @@ function upperMargin(style, zhText, enText, lowerIsEn) {
     ? Math.trunc(num(lowerCfg.margin_l, 15)) + Math.trunc(num(lowerCfg.margin_r, 15))
     : Math.trunc(num(lowerCfg.margin_l, 10)) + Math.trunc(num(lowerCfg.margin_r, 11));
   const lowerText = lowerIsEn ? enText : zhText;
-  const n = estimateLines(lowerText, size, num(lowerCfg.scale_x, lowerIsEn ? 95 : 93), lr);
+  const n = countWrappedLines(lowerText, lowerCfg, lowerIsEn ? 47 : 70, lowerIsEn ? 95 : 93, lr);
   if (style.box_mode) {
     const pad = boxOutline(style.zh) + boxOutline(style.en);
     return Math.max(0, Math.round(mv + n * size + gap + pad));
@@ -281,7 +408,7 @@ function upperMargin(style, zhText, enText, lowerIsEn) {
   return Math.max(0, Math.round(mv + n * size - t - b + gap + 1));
 }
 
-/** How much of the frame's usable width this line takes (1 = exactly one full line). */
+/** How much of the comfortable single-line width this line takes (1 = wraps onto 2 lines). */
 export function lineRatio(text, cfg) {
   const t = trimmed(text);
   if (!t || !cfg) return 0;
@@ -290,7 +417,8 @@ export function lineRatio(text, cfg) {
   const em = num(cfg.size, 60) / metrics(stack, weight, cfg.italic).sum;
   probe.font = `${cfg.italic ? "italic " : ""}${weight} 100px ${stack}`;
   const w = (probe.measureText(t).width / 100) * em * (num(cfg.scale_x, 100) / 100);
-  return w / (PLAY_W - num(cfg.margin_l, 10) - num(cfg.margin_r, 11));
+  const lr = num(cfg.margin_l, 10) + num(cfg.margin_r, 11);
+  return w / comfortPlayWidth(t, lr);
 }
 
 /* ---------- drawing one event: returns its bounds ---------- */
@@ -304,6 +432,7 @@ function drawEvent(ctx, text, cfg, opt) {
   const sx = Math.max(0.3, num(cfg.scale_x, 100) / 100);
   const ml = num(cfg.margin_l, 10) * k;
   const mr = num(cfg.margin_r, 11) * k;
+  const lrScript = num(cfg.margin_l, 10) + num(cfg.margin_r, 11);
 
   ctx.save();
   ctx.globalAlpha *= opt.opacity;
@@ -313,7 +442,9 @@ function drawEvent(ctx, text, cfg, opt) {
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
 
-  const lines = text.split("\n").flatMap((t) => wrap(ctx, t, Math.max(20, (W - ml - mr) / sx)));
+  const hardMaxW = Math.max(20, (W - ml - mr) / sx);
+  const comfortMaxW = Math.max(20, Math.min(W - ml - mr, comfortPlayWidth(text, lrScript) * k) / sx);
+  const lines = text.split(/\n|\\[Nn]/).flatMap((t) => wrap(ctx, t, comfortMaxW, hardMaxW));
   const cx = opt.x ?? (ml + (W - mr)) / 2;
   const pivotY = top ? marginV * k : H - marginV * k;
   if (Math.abs(scale - 1) > 0.001) {

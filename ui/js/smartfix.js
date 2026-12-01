@@ -80,6 +80,12 @@ async function scan() {
       ? `检测到 ${parts.join("、")}`
       : "把“- 甲 - 乙”拆成前后两句并去掉“-”，单句孤立“-”一并清除";
   }
+  const longNote = byId("fixLongNote");
+  if (longNote) {
+    longNote.textContent = d.long_cue_count
+      ? `检测到 ${d.long_cue_count} 句超长台词，将按语法意群、声波气口与词义锚点切分（倒装与快语速句自动转为平衡折行）`
+      : "按语法意群、声波气口与词义锚点拆开超长句，倒装与快语速句自动转为平衡折行";
+  }
 }
 
 export function openSmartFix() {
@@ -102,6 +108,7 @@ async function run(btn) {
       orphan_mode: orphanMode,
       clean_sdh: byId("fixSdh").checked,
       split_dual_speaker: Boolean(byId("fixDualSpeaker")?.checked ?? true),
+      split_long_cues: Boolean(byId("fixSplitLong")?.checked ?? true),
       clean_credits: Boolean(byId("fixCredits")?.checked),
       fix_overlaps: byId("fixOverlap").checked,
       fill_missing_ai: byId("fixFill").checked,

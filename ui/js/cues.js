@@ -184,16 +184,35 @@ export async function splitCue(idx) {
       };
     }
   }
-  const res = await call("split_cue_item", cue, wfHint);
-  if (res.ok && res.parts?.length === 2) {
-    const at = state.subtitles.indexOf(cue); // rows may have moved while waiting
-    if (at < 0) return;
+  const prevRef = idx > 0 ? state.subtitles[idx - 1] : null;
+  const nextRef = idx + 1 < state.subtitles.length ? state.subtitles[idx + 1] : null;
+  const res = await call("split_cue_item", cue, wfHint, prevRef, nextRef);
+  if (!res.ok) {
+    if (res.error) toast(res.error, { type: "error" });
+    return;
+  }
+  const at = state.subtitles.indexOf(cue); // rows may have moved while waiting
+  if (at < 0) return;
+  if (res.repaired_prev && prevRef && state.subtitles[at - 1] === prevRef && res.parts?.length === 1) {
+    pushHistory("归位双人台词");
+    state.subtitles.splice(at - 1, 2, res.repaired_prev, res.parts[0]);
+    structureChanged(at - 1);
+    toast(`已将前半句英文归还至第 ${at} 句并消除破折号`, { key: "split", type: "success", action: undoAction() });
+    return;
+  }
+  if (res.repaired_next && nextRef && state.subtitles[at + 1] === nextRef && res.parts?.length === 1) {
+    pushHistory("归位双人台词");
+    state.subtitles.splice(at, 2, res.parts[0], res.repaired_next);
+    structureChanged(at);
+    toast(`已将后半句英文归还至第 ${at + 2} 句并消除破折号`, { key: "split", type: "success", action: undoAction() });
+    return;
+  }
+  if (res.parts?.length === 2) {
     pushHistory("拆成两句");
     state.subtitles.splice(at, 1, res.parts[0], res.parts[1]);
     structureChanged(at);
-    toast(`第 ${at + 1} 句已拆成两句`, { key: "split", action: undoAction() });
-  } else if (res.error) {
-    toast(res.error, { type: "error" });
+    const invMsg = res.inverted_warn ? "（注意该句中英从句语序可能相反，请顺手核对）" : "";
+    toast(`第 ${at + 1} 句已拆成两句${invMsg}`, { key: "split", action: undoAction() });
   }
 }
 
@@ -271,6 +290,27 @@ export async function cleanPunctuation({ quiet = false } = {}) {
   const splitMsg = res.split_count ? `，并拆开 ${res.split_count} 处双人对话` : "";
   toast(`已规范 ${res.changed_count} 处标点${splitMsg}`, { type: "success", action: undoAction() });
   return `改了 ${res.changed_count} 处`;
+}
+
+export async function splitLongCues({ quiet = false } = {}) {
+  if (!state.subtitles.length) return toast("还没有字幕");
+  const res = await call("split_long_cues_batch", state.subtitles);
+  if (!res.ok) return res.error && toast(res.error, { type: "error" });
+  const prot = (res.inverted_protected || 0) + (res.fast_protected || 0);
+  if (!res.split_count) {
+    if (!quiet) {
+      toast(
+        prot
+          ? `没有可安全切轴的超长句，${prot} 句倒装或快语速长句已自动转为平衡双行折行`
+          : "当前没有需要切分的超长句",
+      );
+    }
+    return "无需切分";
+  }
+  replaceCues(res.subtitles, "智能分割长句", { select: state.selectedIdx });
+  const protMsg = prot ? `（另有 ${prot} 句倒装/快语速句已保护为平衡折行）` : "";
+  toast(`已智能分割 ${res.split_count} 处长句${protMsg}`, { type: "success", action: undoAction() });
+  return `拆了 ${res.split_count} 处`;
 }
 
 const CJK = /[一-鿿]/;

@@ -1063,6 +1063,12 @@ def _score_pair_slice(
         subs = en_slice if len(cn_slice) == 1 else cn_slice
         b_s, b_e = int(big["start_ms"]), int(big["end_ms"])
 
+        # 0) Never stitch ♪/♫ background music cues together with non-music spoken dialogue cues!
+        sub_music = [bool(re.search(r"[♪♫♬]", f"{s.get('zh', '')} {s.get('en', '')}")) for s in subs]
+        big_music = bool(re.search(r"[♪♫♬]", f"{big.get('zh', '')} {big.get('en', '')}"))
+        if any(sub_music) and (not all(sub_music) or not big_music):
+            return 0
+
         # 1) Consecutive fragments must be temporally close
         for r in range(len(subs) - 1):
             if int(subs[r + 1]["start_ms"]) - int(subs[r]["end_ms"]) > max(800, tol):
@@ -1633,13 +1639,46 @@ def _find_best_orphan_neighbor(
             continue
         if en and not (o_zh and o_en):
             continue
+        # Never merge a ♪ music lyric row into an adjacent non-music spoken dialogue row
+        cur_music = bool(cur.get("lyric") or re.search(r"[♪♫♬]", single_txt))
+        oth_music = bool(other.get("lyric") or re.search(r"[♪♫♬]", f"{o_zh} {o_en}"))
+        if cur_music != oth_music:
+            continue
 
         ov = min(c_e, int(other["end_ms"])) - max(c_s, int(other["start_ms"]))
-        # Overlap >= 0 means overlapping in time
-        if ov >= 0 and ov > best_ov:
+        min_ov = 0
+        # When `other` carries dual-speaker turns on the language `cur` is missing while lacking
+        # dual turns on `cur`'s language (e.g. EN '- A - B' paired 1:1 with ZH 'B', leaving ZH 'A'
+        # right before it with a small timestamp gap), allow up to 700ms gap!
+        if zh and _extract_dual_speaker_turns(o_en) and not _extract_dual_speaker_turns(o_zh):
+            min_ov = -700
+        elif en and _extract_dual_speaker_turns(o_zh) and not _extract_dual_speaker_turns(o_en):
+            min_ov = -700
+        if ov >= min_ov and ov > best_ov:
             best_ov = ov
             best_nb = nb
     return best_nb, best_ov
+
+
+LONG_ZH_MAX_CHARS = 28
+LONG_EN_MAX_CHARS = 84
+
+
+def is_overlong_cue(
+    cue: dict[str, Any],
+    zh_max: int = LONG_ZH_MAX_CHARS,
+    en_max: int = LONG_EN_MAX_CHARS,
+) -> bool:
+    """Return True if a bottom dialogue cue exceeds comfortable single-line character limits."""
+    if cue.get("pos") == "top" or cue.get("motion") or cue.get("credit"):
+        return False
+    zh = (cue.get("zh") or "").strip()
+    en = (cue.get("en") or "").strip()
+    if (bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en):
+        return False
+    zh_len = len(re.sub(r"\s+", "", zh))
+    en_len = len(en)
+    return zh_len > zh_max or en_len > en_max
 
 
 def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1651,6 +1690,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
       - foreign_note_count: foreign-language annotated ZH-only rows like '(哈克南语)...'
       - missing_trans_count: genuine untranslated single-language dialogue rows
       - time_overlap_count: adjacent bottom dialogue rows with overlapping timestamps
+      - long_cue_count: overlong bottom dialogue rows (>28 ZH chars or >84 EN chars)
     """
     split_orphan_count = 0
     pure_sdh_row_count = 0
@@ -1661,6 +1701,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
     orphan_dash_count = 0
     missing_trans_count = 0
     time_overlap_count = 0
+    long_cue_count = 0
 
     prev_bot_end = -1
     for i, s in enumerate(subtitles):
@@ -1684,6 +1725,8 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
             continue
 
         if not is_top and not s.get("motion"):
+            if is_overlong_cue(s):
+                long_cue_count += 1
             zt = _extract_dual_speaker_turns(zh) if zh else None
             et = _extract_dual_speaker_turns(en) if en else None
             if (zt and len(zt) == 2) or (et and len(et) == 2):
@@ -1718,6 +1761,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
         "orphan_dash_count": orphan_dash_count,
         "missing_trans_count": missing_trans_count,
         "time_overlap_count": time_overlap_count,
+        "long_cue_count": long_cue_count,
     }
 
 
@@ -1762,6 +1806,7 @@ def clean_sdh_and_hearing_tags(
             if is_pure_sdh_noise(en):
                 en = ""
             elif clean_inline:
+                was_full_lyric = bool(re.match(r"^[\s\-–—]*[♪♫♬]", en) and re.search(r"[♪♫♬][\s\"'”’)]*$", en))
                 new_en = _SDH_INLINE_TAG_RE.sub(" ", en)
                 new_en = re.sub(r"[♪♫♬]+", " ", new_en)
                 new_en = re.sub(r"\s+", " ", new_en).strip()
@@ -1770,6 +1815,8 @@ def clean_sdh_and_hearing_tags(
                     new_en = re.sub(r"^-\s*", "", new_en).strip()
                 if is_pure_sdh_noise(new_en):
                     new_en = ""
+                elif was_full_lyric:
+                    row["lyric"] = True
                 if new_en != en:
                     cleaned_inline += 1
                     en = new_en
@@ -1801,11 +1848,15 @@ def _smart_split_long_sentence_by_hint(
     if not txt:
         return "", ""
 
-    # Priority 0: explicit dual-speaker dialogue '- Speaker A - Speaker B'
+    # Priority 0: explicit dual-speaker dialogue ('- Speaker A - Speaker B'), stripping '-' cleanly
+    turns = _extract_dual_speaker_turns(txt)
+    if turns and len(turns) == 2:
+        return turns[0], turns[1]
     dash_m = list(re.finditer(r"\s+-\s+", txt))
     if len(dash_m) == 1:
         idx = dash_m[0].start()
-        p1, p2 = txt[:idx].strip(), txt[idx:].strip()
+        p1 = _strip_leading_speaker_dash(txt[:idx])
+        p2 = _strip_leading_speaker_dash(txt[idx:])
         if p1 and p2:
             return p1, p2
 
@@ -2036,10 +2087,16 @@ def fix_overlapping_timestamps(subtitles: list[dict[str, Any]]) -> tuple[list[di
             continue
         if prev_idx >= 0:
             prev = out[prev_idx]
-            if int(prev["end_ms"]) > int(row["start_ms"]):
-                new_prev_end = max(int(prev["start_ms"]) + 250, int(row["start_ms"]) - 20)
-                if new_prev_end < int(row["end_ms"]):
-                    prev["end_ms"] = new_prev_end
+            p_s, p_e = int(prev["start_ms"]), int(prev["end_ms"])
+            r_s, r_e = int(row["start_ms"]), int(row["end_ms"])
+            if p_e > r_s:
+                if r_s - p_s >= 270:
+                    prev["end_ms"] = r_s - 20
+                    fixed += 1
+                elif r_e - p_s >= 540:
+                    mid = max(p_s + 250, min(r_e - 250, p_e))
+                    prev["end_ms"] = mid
+                    row["start_ms"] = min(r_e - 250, mid + 15)
                     fixed += 1
         prev_idx = i
     return out, fixed
@@ -2234,258 +2291,669 @@ def _slice_waveform_for_cue(
     }
 
 
-def split_dual_speaker_and_clean_dashes(
-    subtitles: list[dict[str, Any]],
-    *,
-    split_dual: bool = True,
-    min_split_dur_ms: int = 1400,
-    waveform: dict[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """
-    Scheme A for dialogue hyphens ('-'):
-      1) Single-speaker orphan leading '-' (e.g. '- 快跑！', '- Run!') -> stripped unconditionally.
-      2) Dual-speaker cues ('- 甲 - 乙', e.g. '- 你差点把我点着! -但我没有'):
-         - If `split_dual` is True and cue duration >= `min_split_dur_ms` (default 1.4s):
-           split into 2 sequential single-speaker cues with '-' cleanly removed!
-         - Otherwise (< 1.4s rapid simultaneous overlap): keep on 1 cue with clean '- 甲 - 乙' spacing.
-    """
-    out: list[dict[str, Any]] = []
-    split_count = 0
-    orphan_dash_cleaned = 0
-
-    for item in subtitles:
-        row = dict(item)
-        if row.get("motion") or row.get("credit"):
-            out.append(row)
-            continue
-
-        zh = (row.get("zh") or "").strip()
-        en = (row.get("en") or "").strip()
-        zh_turns = _extract_dual_speaker_turns(zh) if zh else None
-        en_turns = _extract_dual_speaker_turns(en) if en else None
-
-        is_dual = False
-        if zh and en:
-            is_dual = bool(zh_turns and en_turns and len(zh_turns) == 2 and len(en_turns) == 2)
-        elif zh:
-            is_dual = bool(zh_turns and len(zh_turns) == 2)
-        elif en:
-            is_dual = bool(en_turns and len(en_turns) == 2)
-
-        if is_dual:
-            start_ms = int(row.get("start_ms", 0))
-            end_ms = int(row.get("end_ms", start_ms + 1500))
-            dur = end_ms - start_ms
-            if split_dual and row.get("pos") != "top" and dur >= min_split_dur_ms:
-                zt1, zt2 = zh_turns if zh_turns else ("", "")
-                et1, et2 = en_turns if en_turns else ("", "")
-                w1 = max(1, len(zt1) * 2 + len(et1))
-                w2 = max(1, len(zt2) * 2 + len(et2))
-                ratio = max(0.22, min(0.78, w1 / (w1 + w2)))
-                est_mid = start_ms + int(round(dur * ratio))
-                wf_slice = _slice_waveform_for_cue(waveform, start_ms, end_ms)
-                e1, s2 = _snap_split_ms_to_waveform_valley(start_ms, end_ms, est_mid, wf_slice)
-
-                c1 = dict(row)
-                c1["start_ms"], c1["end_ms"] = start_ms, e1
-                c1["zh"], c1["en"] = zt1, et1
-
-                c2 = dict(row)
-                c2["start_ms"], c2["end_ms"] = s2, max(s2 + 250, end_ms)
-                c2["zh"], c2["en"] = zt2, et2
-
-                out.extend([c1, c2])
-                split_count += 1
-                continue
-            else:
-                # Rapid overlap (< min_split_dur_ms) or top cue: normalize clean '- Turn 1 - Turn 2' spacing
-                if zh_turns:
-                    row["zh"] = "- " + " - ".join(zh_turns)
-                if en_turns:
-                    row["en"] = "- " + " - ".join(en_turns)
-                out.append(row)
-                continue
-
-        # Not a consistent bilingual dual-speaker cue: check if ONLY one side had dual turns
-        if (zh_turns and len(zh_turns) >= 2) or (en_turns and len(en_turns) >= 2):
-            if zh_turns and len(zh_turns) >= 2:
-                row["zh"] = "- " + " - ".join(zh_turns)
-            if en_turns and len(en_turns) >= 2:
-                row["en"] = "- " + " - ".join(en_turns)
-            out.append(row)
-            continue
-
-        # Single-speaker cue: strip any orphan leading '-'!
-        new_zh = _strip_leading_speaker_dash(zh) if zh else ""
-        new_en = _strip_leading_speaker_dash(en) if en else ""
-        if new_zh != zh or new_en != en:
-            orphan_dash_cleaned += 1
-            row["zh"] = new_zh
-            row["en"] = new_en
-        out.append(row)
-
-    return reindex_subtitles(out), {
-        "split_count": split_count,
-        "orphan_dash_cleaned": orphan_dash_cleaned,
-    }
-
-
-def format_us_drama_punctuation(
-    subtitles: list[dict[str, Any]],
-    *,
-    split_dual_speaker: bool = True,
-    min_split_dur_ms: int = 1400,
-    waveform: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """
-    Clean and normalize subtitle punctuation & dialogue dashes:
-      - Full-width Chinese ！ / ？ / …… on Chinese lines; half-width ! / ? on English lines
-      - Chinese internal commas/enumeration commas/semicolons -> single space (no space after full-width ！/？)
-      - Strip trailing periods/commas/semicolons on Chinese lines
-      - Project missing ！ / ？ pause hierarchy from paired English lines (e.g. '我说了算！跳 斯温！')
-      - Fix unambiguous homophone typos (e.g. '我说的算' -> '我说了算')
-      - Scheme A for '-': delete single-speaker orphan '-', auto-split >=1.4s dual-speaker '- A - B' cues
-        into 2 dash-free single-speaker cues (and normalize spacing on <1.4s rapid overlaps)
-    """
-    work, dash_stats = split_dual_speaker_and_clean_dashes(
-        subtitles,
-        split_dual=split_dual_speaker,
-        min_split_dur_ms=min_split_dur_ms,
-        waveform=waveform,
+_OFFLINE_EN_ZH_ANCHORS: tuple[tuple[re.Pattern[str], tuple[str, ...], float], ...] = tuple(
+    (re.compile(pat, re.IGNORECASE), zh_kws, w)
+    for pat, zh_kws, w in (
+        (r"\b(?:yeah|yep|yes|uh-huh|sure|alright|exactly)\b", ("对", "是", "没错", "嗯", "好", "行", "当然"), 2.4),
+        (r"\b(?:we|us|our|ours|ourselves|let's|we're|we've|we'll|we'd)\b", ("我们", "咱们"), 2.2),
+        (r"\b(?:she|her|hers|herself|she's|she'll|she'd)\b", ("她",), 2.6),
+        (r"\b(?:he|him|his|himself|he's|he'll|he'd)\b", ("他",), 2.2),
+        (r"\b(?:they|them|their|theirs|themselves|they're|they've|they'll)\b", ("他们", "她们", "它们"), 2.4),
+        (r"\b(?:i|me|my|mine|myself|i'm|i'll|i've|i'd)\b", ("我",), 1.6),
+        (r"\b(?:you|your|yours|yourself|you're|you'll|you've|you'd)\b", ("你", "您", "你们"), 1.6),
+        (
+            r"\b(?:not|never|no|nothing|nobody|nowhere|neither|without|none|"
+            r"can't|cannot|won't|don't|doesn't|didn't|isn't|aren't|wasn't|weren't|"
+            r"haven't|hasn't|hadn't|couldn't|wouldn't|shouldn't)\b",
+            ("不", "没", "别", "未", "无", "非", "莫", "勿"),
+            2.2,
+        ),
+        (r"\b(?:if|unless|whether|suppose|assuming)\b", ("如果", "要是", "假如", "倘若", "除非", "是否", "万一", "若"), 2.8),
+        (r"\b(?:because|since|'cause)\b", ("因为", "由于", "既然"), 2.8),
+        (r"\b(?:although|though|even\s+though|despite)\b", ("虽然", "尽管", "哪怕", "就算", "即使"), 2.8),
+        (r"\b(?:but|however|yet)\b", ("但", "不过", "可是", "然而", "却"), 2.3),
+        (r"\b(?:so|therefore|thus)\b", ("所以", "因此", "于是"), 2.2),
+        (r"\b(?:before|until|till)\b", ("之前", "以前", "先", "直到", "才"), 2.4),
+        (r"\b(?:after|once)\b", ("之后", "以后", "一旦"), 2.2),
+        (r"next\s+week", ("下周", "下星期", "下礼拜"), 3.2),
+        (r"last\s+week", ("上周", "上星期", "上礼拜"), 3.2),
+        (r"next\s+(?:month|year)", ("下个月", "明年", "下年"), 3.0),
+        (r"last\s+night", ("昨晚", "昨天晚上"), 3.0),
+        (r"\btomorrow\b", ("明天", "明日"), 2.8),
+        (r"\byesterday\b", ("昨天", "昨日"), 2.8),
+        (r"\btonight\b", ("今晚", "今夜"), 2.8),
+        (r"\btoday\b", ("今天", "今日"), 2.6),
+        (r"\bnow\b", ("现在", "如今", "立刻", "马上"), 2.0),
+        (r"\bagain\b", ("又", "再", "重新"), 2.0),
+        (r"\balready\b", ("已经", "已", "早"), 2.2),
+        (r"\bstill\b", ("还", "仍然", "依然"), 2.0),
+        (r"\bwhy\b", ("为什么", "干嘛", "凭什么", "怎么"), 2.8),
+        (r"\b(?:who|whom|whose)\b", ("谁",), 2.6),
+        (r"\bwhere\b", ("哪", "何处"), 2.4),
+        (r"\b(?:sorry|apolog\w*)\b", ("对不起", "抱歉", "不好意思"), 2.8),
+        (r"\b(?:thank\w*|appreciate)\b", ("谢", "感激"), 2.8),
+        (r"\bplease\b", ("请", "求", "拜托"), 2.4),
+        (r"\b(?:wait|hold\s+on)\b", ("等", "慢着"), 2.4),
+        (r"\b(?:lose|lost|losing)\b", ("失去", "丢", "输"), 2.8),
+        (r"\b(?:meet|meeting|appointment)\b", ("见", "会面", "开会", "约", "会议"), 2.8),
+        (r"\b(?:know|knew|known)\b", ("知道", "认识", "了解", "清楚"), 2.2),
+        (r"\b(?:think|thought)\b", ("觉得", "认为", "想", "以为"), 2.0),
+        (r"\b(?:want\w*|wanna)\b", ("想", "要", "希望"), 1.8),
+        (r"\b(?:need\w*|gotta|must)\b", ("需要", "必须", "得", "非得"), 2.0),
+        (r"\blove\w*\b", ("爱", "喜欢"), 2.6),
+        (r"\b(?:kill\w*|murder\w*|dead|die\w*|dying)\b", ("杀", "死", "命"), 2.6),
+        (r"\bhelp\w*\b", ("帮", "救"), 2.4),
+        (r"\b(?:believe|trust)\b", ("相信", "信"), 2.6),
+        (r"\b(?:remember|forget|forgot)\b", ("记得", "记住", "忘"), 2.6),
+        (r"\b(?:tell|told|say|said|talk\w*|speak\w*)\b", ("说", "告诉", "讲", "谈"), 2.0),
+        (r"\b(?:worry|worried|afraid|scared)\b", ("担心", "怕", "害怕", "恐惧"), 2.6),
     )
-    updated: list[dict[str, Any]] = []
-    changed_count = dash_stats["split_count"] + dash_stats["orphan_dash_cleaned"]
+)
 
-    for item in work:
-        row = dict(item)
-        orig_zh = row.get("zh") or ""
-        orig_en = row.get("en") or ""
+_CJK_HINT_STOP_CHARS = set("的了在是和有这那着个之与及而也都就把被让给向往从到对去来上下里外")
 
-        zh_turns = _extract_dual_speaker_turns(orig_zh) if orig_zh else None
-        en_turns = _extract_dual_speaker_turns(orig_en) if orig_en else None
+_EN_DISCOURSE_OPENERS = {
+    "yeah", "yes", "yep", "no", "nope", "nah", "well", "oh", "ah", "uh", "um",
+    "er", "hm", "hmm", "hey", "hi", "okay", "ok", "alright", "right", "sure",
+    "look", "listen", "wait", "boy", "man", "god", "gosh", "jeez", "please",
+}
+_EN_HESITATION_FILLERS = {"uh", "um", "er", "ah", "hm", "hmm", "eh"}
+_EN_TIGHT_LEFT_WORDS = {
+    # Determiners / articles / possessives
+    "a", "an", "the", "this", "that", "these", "those", "my", "your", "his",
+    "her", "its", "our", "their", "some", "any", "every", "each", "another", "such",
+    # Prepositions (never leave trailing at end of line 1)
+    "of", "in", "on", "at", "to", "for", "with", "from", "by", "about", "into",
+    "onto", "through", "between", "among", "without", "within", "during", "before",
+    "after", "under", "over", "against", "toward", "towards", "upon", "across",
+    "behind", "beyond", "despite", "via", "per",
+    # Auxiliaries / modals / copulas / negations
+    "am", "is", "are", "was", "were", "be", "been", "being", "have", "has", "had",
+    "having", "do", "does", "did", "can", "could", "will", "would", "shall", "should",
+    "may", "might", "must", "cannot", "can't", "won't", "don't", "doesn't", "didn't",
+    "isn't", "aren't", "wasn't", "weren't", "haven't", "hasn't", "hadn't", "couldn't",
+    "wouldn't", "shouldn't", "let's", "not", "never",
+    # Nominative subject pronouns & tight modifiers ('you'/'it' excluded as they frequently end object VPs!)
+    "i", "he", "she", "we", "they", "there",
+    "i'm", "you're", "we're", "they're", "he's", "she's", "it's", "that's",
+    "i've", "we've", "you've", "they've", "i'll", "we'll", "you'll", "he'll", "she'll",
+    "i'd", "we'd", "you'd", "very", "too", "quite", "rather", "really", "just",
+    "still", "even", "almost", "only", "next", "last",
+}
+_EN_CLAUSE_CONJ = {
+    "because", "although", "though", "while", "whereas", "since", "unless",
+    "until", "till", "before", "after", "when", "whenever", "where", "wherever",
+    "if", "whether", "which", "who", "whom", "whose", "and", "but", "or", "so", "yet", "nor",
+}
+_EN_PREP_BREAK = {
+    "with", "without", "for", "from", "in", "on", "at", "by", "about", "into",
+    "through", "during", "despite", "to", "between", "against", "under", "over",
+    "across", "toward", "towards",
+}
+_EN_VERB_PREP_TIGHT = {
+    ("look", "at"), ("looked", "at"), ("looking", "at"),
+    ("listen", "to"), ("listened", "to"), ("listening", "to"),
+    ("wait", "for"), ("waited", "for"), ("waiting", "for"),
+    ("talk", "to"), ("talked", "to"), ("talking", "to"),
+    ("depend", "on"), ("depends", "on"), ("deal", "with"),
+    ("belong", "to"), ("care", "about"), ("rely", "on"),
+}
 
-        if zh_turns and len(zh_turns) >= 2:
-            norm_zt = [_normalize_zh_single_turn_punct(t) for t in zh_turns]
-            if en_turns and len(en_turns) == len(norm_zt):
-                norm_et = [_normalize_en_single_turn_punct(t) for t in en_turns]
-                norm_zt = [_project_en_emotion_single_turn(zt, et) for zt, et in zip(norm_zt, norm_et)]
-                en = "- " + " - ".join(norm_et)
-            else:
-                en = _normalize_en_single_turn_punct(orig_en)
-            zh = "- " + " - ".join(norm_zt)
-        else:
-            en = _normalize_en_single_turn_punct(orig_en)
-            if orig_zh.strip() and not row.get("credit") and not is_credits_or_watermark(orig_zh):
-                zh = _normalize_zh_single_turn_punct(orig_zh)
-                if en:
-                    zh = _project_en_emotion_single_turn(zh, en)
-            else:
-                zh = re.sub(r"\s+", " ", orig_zh).strip()
-
-        if zh != orig_zh or en != orig_en:
-            changed_count += 1
-        row["zh"] = zh
-        row["en"] = en
-        updated.append(row)
-
-    return {
-        "ok": True,
-        "subtitles": reindex_subtitles(updated),
-        "changed_count": changed_count,
-        "split_count": dash_stats["split_count"],
-    }
+_ZH_OPENER_INTERJ_RE = re.compile(
+    r"^(?:对|是|好|嗯|哦|噢|喂|嘿|嗨|行|没错|是的|好的|你看|听着|等等|等一下|其实|不过|但是|所以|那么|反正)[，,。！!？?\s]*$"
+)
+_ZH_CONNECTIVES = (
+    "但是", "不过", "可是", "然而", "所以", "因此", "于是", "因为", "由于", "既然",
+    "如果", "要是", "假如", "倘若", "除非", "虽然", "尽管", "哪怕", "就算", "即使",
+    "而且", "并且", "或者", "还是", "然后", "接着", "结果", "毕竟", "其实", "否则",
+    "不然", "只要", "只有", "无论", "不管",
+)
+_ZH_ATTACHED_RIGHT_CHARS = set("的了着过地得吗呢吧啊呀哇哦嘛啦呗们”）》】」』\"')]}.,，。？！?!；;、：:")
+_EN_POSTPOSED_SUBORD_RE = re.compile(
+    r"^(?:if|unless|because|since|although|though|even\s+though|before|after|until|till)\b",
+    re.IGNORECASE,
+)
+_ZH_PREPOSED_SUBORD_RE = re.compile(
+    r"^(?:如果|要是|假如|倘若|万一|除非|因为|由于|既然|虽然|尽管|哪怕|就算|即使|直到|在.{1,14}(?:之前|以前|之后|以后))"
+)
 
 
-def _find_tiered_split_point(
-    text: str, target_ratio: float = 0.5
-) -> tuple[str, str, int, float]:
+def _bilingual_clause_affinity(
+    zh_seg: str,
+    en_seg: str,
+    zh_hint_for_en: str = "",
+) -> tuple[float, float]:
     """
-    Split `text` into (left, right, boundary_tier, actual_ratio) respecting syntactic hierarchy:
-      Tier 3: Dual-speaker dash ('- A - B' or '-A -B'), stripping leading '-' on both output turns!
-      Tier 2: Strong sentence end ('!', '?', '！', '？', '。', '.')
-      Tier 1: Clause comma / semicolon / em-dash (',', '，', ';', '；', '—')
-      Tier 0: Plain whitespace or CJK character cut
+    Compute `(matched_weight, expected_en_weight)` measuring semantic anchor overlap
+    between `zh_seg` and `en_seg` using both our instant offline lexicon and optional
+    neural projection hint `zh_hint_for_en`.
+    """
+    zh_s = (zh_seg or "").strip()
+    en_s = (en_seg or "").strip()
+    if not zh_s or not en_s:
+        return 0.0, 0.0
+
+    matched = 0.0
+    possible = 0.0
+    for pat, zh_kws, w in _OFFLINE_EN_ZH_ANCHORS:
+        if pat.search(en_s):
+            possible += w
+            if any(kw in zh_s for kw in zh_kws):
+                matched += w
+
+    en_nums = set(re.findall(r"\d+", en_s))
+    for num_tok in en_nums:
+        possible += 3.0
+        if num_tok in zh_s:
+            matched += 3.0
+
+    zh_lats = {w.lower() for w in re.findall(r"[A-Za-z]{2,}", zh_s)}
+    if zh_lats:
+        en_lats = {w.lower() for w in re.findall(r"[A-Za-z]{2,}", en_s)}
+        for common_lat in zh_lats & en_lats:
+            if len(common_lat) >= 2:
+                possible += 3.0
+                matched += 3.0
+
+    if "?" in en_s:
+        possible += 2.0
+        if re.search(r"[？?吗呢吧谁哪怎何几]", zh_s):
+            matched += 2.0
+    if "!" in en_s:
+        possible += 1.4
+        if re.search(r"[！!]", zh_s):
+            matched += 1.4
+
+    hint = (zh_hint_for_en or "").strip()
+    if hint:
+        hint_cjk = [c for c in CJK_RE.findall(hint) if c not in _CJK_HINT_STOP_CHARS]
+        zh_cjk_set = set(CJK_RE.findall(zh_s))
+        seen_chars: set[str] = set()
+        for ch in hint_cjk:
+            if ch in seen_chars:
+                continue
+            seen_chars.add(ch)
+            possible += 1.1
+            if ch in zh_cjk_set:
+                matched += 1.1
+        hint_clean = "".join(CJK_RE.findall(hint))
+        zh_clean = "".join(CJK_RE.findall(zh_s))
+        seen_bg: set[str] = set()
+        for i in range(len(hint_clean) - 1):
+            bg = hint_clean[i : i + 2]
+            if bg in seen_bg or (bg[0] in _CJK_HINT_STOP_CHARS and bg[1] in _CJK_HINT_STOP_CHARS):
+                continue
+            seen_bg.add(bg)
+            possible += 1.7
+            if bg in zh_clean:
+                matched += 1.7
+
+    return matched, possible
+
+
+def _fetch_fast_zh_anchor_hints(en_segments: list[str]) -> list[str]:
+    """
+    Lightweight zero-config batch projection of English candidate clauses into Chinese
+    for cross-lingual anchor alignment & inversion detection. Gracefully returns empty
+    strings on offline/timeout without raising errors.
+    """
+    if not en_segments:
+        return []
+    unique_non_empty: list[str] = []
+    idx_map: dict[str, int] = {}
+    for seg in en_segments:
+        s = (seg or "").strip()
+        if s and s not in idx_map:
+            idx_map[s] = len(unique_non_empty)
+            unique_non_empty.append(s)
+    if not unique_non_empty:
+        return [""] * len(en_segments)
+
+    try:
+        import httpx
+
+        headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+            )
+        }
+        timeout = httpx.Timeout(connect=2.0, read=3.2, write=2.5, pool=2.0)
+        translated: list[str] = []
+        with httpx.Client(timeout=timeout, headers=headers) as client:
+            chunk_size = 25
+            for i in range(0, len(unique_non_empty), chunk_size):
+                chunk = unique_non_empty[i : i + chunk_size]
+                params: list[tuple[str, str]] = [
+                    ("client", "dict-chrome-ex"),
+                    ("sl", "en"),
+                    ("tl", "zh-CN"),
+                ]
+                for line in chunk:
+                    params.append(("q", line))
+                resp = client.post("https://clients5.google.com/translate_a/t", data=params)
+                resp.raise_for_status()
+                data = resp.json()
+                if len(chunk) == 1:
+                    if isinstance(data, list) and data:
+                        first = data[0]
+                        translated.append((first[0] if isinstance(first, list) else str(first)).strip())
+                    else:
+                        translated.append("")
+                else:
+                    for item in data:
+                        if isinstance(item, list) and item:
+                            translated.append(str(item[0]).strip())
+                        else:
+                            translated.append(str(item).strip())
+        if len(translated) != len(unique_non_empty):
+            return [""] * len(en_segments)
+        return [translated[idx_map[seg.strip()]] if (seg or "").strip() in idx_map else "" for seg in en_segments]
+    except Exception:
+        return [""] * len(en_segments)
+
+
+def _extract_waveform_pause_valleys(
+    start_ms: int,
+    end_ms: int,
+    waveform_hint: dict[str, Any] | None,
+) -> list[tuple[float, float]]:
+    """
+    Scan `waveform_hint` within [18%, 82%] of `(start_ms, end_ms)` and return up to 3
+    prominent speaker breath pauses as `(relative_ratio_0_to_1, strength_0_to_1)`.
+    """
+    total_dur = end_ms - start_ms
+    if total_dur < 1100 or not isinstance(waveform_hint, dict):
+        return []
+    wf_slice = _slice_waveform_for_cue(waveform_hint, start_ms, end_ms)
+    if not wf_slice:
+        return []
+    try:
+        pps = float(wf_slice.get("peaks_per_sec") or 0)
+        slice_start_ms = float(wf_slice.get("slice_start_ms") or 0)
+        peaks = [float(x) for x in (wf_slice.get("peaks") or [])]
+    except (TypeError, ValueError):
+        return []
+    if pps <= 0 or len(peaks) < 6:
+        return []
+
+    step_ms = 1000.0 / pps
+    cue_i0 = max(0, int((start_ms - slice_start_ms) / step_ms))
+    cue_i1 = min(len(peaks), int(math.ceil((end_ms - slice_start_ms) / step_ms)) + 1)
+    cue_peaks = peaks[cue_i0:cue_i1]
+    if len(cue_peaks) < 6 or max(cue_peaks) < 15.0:
+        return []
+
+    mean_energy = sum(cue_peaks) / len(cue_peaks)
+    lo_ms = start_ms + max(260, int(total_dur * 0.18))
+    hi_ms = end_ms - max(260, int(total_dur * 0.18))
+    if hi_ms <= lo_ms:
+        return []
+
+    k_lo = max(1, int(math.floor((lo_ms - slice_start_ms) / step_ms)))
+    k_hi = min(len(peaks) - 2, int(math.ceil((hi_ms - slice_start_ms) / step_ms)))
+    if k_hi <= k_lo:
+        return []
+
+    smoothed = [
+        0.25 * (peaks[k - 1] if k > 0 else peaks[k])
+        + 0.50 * peaks[k]
+        + 0.25 * (peaks[k + 1] if k + 1 < len(peaks) else peaks[k])
+        for k in range(len(peaks))
+    ]
+    thresh = max(12.0, mean_energy * 0.62)
+    raw_valleys: list[tuple[float, float]] = []
+    for k in range(k_lo, k_hi + 1):
+        val = smoothed[k]
+        if val <= thresh and val <= smoothed[k - 1] and val <= smoothed[k + 1]:
+            t_ms = slice_start_ms + (k + 0.5) * step_ms
+            if lo_ms <= t_ms <= hi_ms:
+                rel = (t_ms - start_ms) / float(total_dur)
+                strength = max(0.05, min(1.0, 1.0 - val / max(15.0, mean_energy * 0.75)))
+                raw_valleys.append((strength, rel))
+
+    raw_valleys.sort(key=lambda x: x[0], reverse=True)
+    chosen: list[tuple[float, float]] = []
+    for strength, rel in raw_valleys:
+        if all(abs(rel - prev_rel) >= 0.12 for prev_rel, _ in chosen):
+            chosen.append((rel, strength))
+            if len(chosen) >= 3:
+                break
+    return chosen
+
+
+def _clean_en_word_token(word: str) -> str:
+    return re.sub(r"^[^A-Za-z0-9']+|[^A-Za-z0-9']+$", "", word).lower()
+
+
+def _rank_en_split_points(
+    text: str,
+    target_ratio: float = 0.5,
+    pause_valleys: list[tuple[float, float]] | None = None,
+    top_k: int = 5,
+) -> list[tuple[float, int, str, str, float]]:
+    """
+    Rank top syntactic split candidates `(score, tier, left, right, char_ratio)` for English text.
+    Protects discourse openers ('Yeah.'), mid-clause hesitation fillers ('We, uh, we...'),
+    and tight determiner/preposition/auxiliary bonds while rewarding genuine clause boundaries
+    and acoustic breath pauses.
     """
     text = text.strip()
     if not text:
-        return "", "", 0, 0.5
+        return [(0.0, 0, "", "", 0.5)]
     n = len(text)
     if n <= 2:
-        return text, "", 0, 1.0
+        return [(0.0, 0, text, "", 1.0)]
 
-    target_ratio = max(0.15, min(0.85, target_ratio))
-    target_pos = n * target_ratio
+    target_ratio = max(0.14, min(0.86, target_ratio))
 
-    # Tier 3: Dual-speaker turns (handles both '- A - B' and tight '- A -B', stripping '-' cleanly!)
     turns = _extract_dual_speaker_turns(text)
     if turns and len(turns) >= 2:
         if len(turns) == 2:
             left, right = turns[0], turns[1]
         else:
-            best_k = 1
+            best_idx = 1
             best_diff = 1e9
             total_t = sum(len(t) for t in turns)
             acc = 0
-            for k in range(1, len(turns)):
-                acc += len(turns[k - 1])
+            for idx in range(1, len(turns)):
+                acc += len(turns[idx - 1])
                 diff = abs((acc / max(1.0, float(total_t))) - target_ratio)
                 if diff < best_diff:
                     best_diff = diff
-                    best_k = k
-            left = "- " + " - ".join(turns[:best_k]) if best_k > 1 else turns[0]
-            right = "- " + " - ".join(turns[best_k:]) if len(turns) - best_k > 1 else turns[best_k]
+                    best_idx = idx
+            left = "- " + " - ".join(turns[:best_idx]) if best_idx > 1 else turns[0]
+            right = "- " + " - ".join(turns[best_idx:]) if len(turns) - best_idx > 1 else turns[best_idx]
         if left and right:
-            return left, right, 3, len(left) / max(1.0, float(len(left) + len(right)))
+            r = len(left) / max(1.0, float(len(left) + len(right)))
+            return [(200.0, 3, left, right, r)]
 
-    lo = max(1, int(n * 0.12))
-    hi = min(n - 1, max(lo + 1, int(math.ceil(n * 0.88))))
-    candidates: list[tuple[float, int, int]] = []
+    words = text.split()
+    if len(words) < 2:
+        cut = max(1, min(n - 1, int(round(n * target_ratio))))
+        return [(0.0, 0, text[:cut].strip(), text[cut:].strip(), cut / float(n))]
 
-    for m in re.finditer(r"([?!？！。.]+\s*|[，、；,;:]+\s*|\s*(?:--|—)\s*|\s+)", text):
-        tok = m.group(0)
-        split_at = m.end()
-        if not (lo <= split_at <= hi):
+    clean_words = [_clean_en_word_token(w) for w in words]
+    real_flags = [bool(cw and cw not in _EN_HESITATION_FILLERS) for cw in clean_words]
+    total_real = sum(real_flags)
+
+    scored: list[tuple[float, int, str, str, float]] = []
+    for k in range(1, len(words)):
+        left = " ".join(words[:k]).strip()
+        right = " ".join(words[k:]).strip()
+        if not left or not right:
             continue
-
-        char_ratio = split_at / float(n)
+        char_ratio = len(left) / float(n)
         dist = abs(char_ratio - target_ratio)
 
-        if re.search(r"[?!？！。.]", tok):
-            # Ignore abbreviations like 'Mr. ' or 'Dr. ' and internal '...' unless followed by sentence start
-            prefix = text[: m.end()].rstrip()
-            if tok.lstrip().startswith(".") and (
-                _ABBREV_DOT_RE.search(prefix) or ("..." in tok and len(tok.strip()) >= 3 and dist > 0.28)
-            ):
+        prev_raw = words[k - 1]
+        prev_stripped = prev_raw.rstrip("\"'”’)]}")
+        w_prev = clean_words[k - 1]
+        w_next = clean_words[k]
+        real_left = sum(real_flags[:k])
+        real_right = total_real - real_left
+
+        # Guard 1: Single-word discourse opener ('Yeah.', 'Well,', 'Look,')
+        is_opener_interj = (
+            real_left <= 1
+            and w_prev in _EN_DISCOURSE_OPENERS
+            and total_real >= 5
+        )
+        # Guard 2: Hesitation filler or stammer restart ('We, | uh, we' or 'We, uh, | we')
+        is_stammer_or_filler = (
+            w_prev in _EN_HESITATION_FILLERS
+            or (w_next in _EN_HESITATION_FILLERS and real_left <= 2)
+            or (real_left <= 2 and w_prev and w_prev == w_next)
+            or (
+                k >= 2
+                and w_prev in _EN_HESITATION_FILLERS
+                and clean_words[k - 2]
+                and clean_words[k - 2] == w_next
+            )
+        )
+        # Guard 3: Short trailing vocative or tag question (', Eric.', ', right?')
+        is_trailing_tag = (
+            real_right <= 1
+            and total_real >= 5
+            and prev_stripped.endswith((",", ";", "—", "--"))
+        )
+
+        ends_strong = prev_stripped.endswith((".", "!", "?", "…"))
+        ends_clause = prev_stripped.endswith((",", ";", ":", "—", "--"))
+
+        if ends_strong:
+            is_abbrev = prev_stripped.endswith(".") and (
+                bool(_ABBREV_DOT_RE.search(prev_stripped))
+                or (prev_stripped.endswith("...") and w_next[:1].islower() and dist > 0.28)
+            )
+            if is_abbrev:
                 tier = 0
-                score = 18.0 - dist * 35.0
+                base = 16.0
+            elif is_opener_interj or is_stammer_or_filler or is_trailing_tag:
+                tier = 0
+                base = -14.0
             else:
                 tier = 2
-                score = 100.0 - dist * 25.0
-        elif re.search(r"[，、；,;:]|--|—", tok):
-            tier = 1
-            score = 55.0 - dist * 30.0
+                base = 92.0
+        elif ends_clause:
+            if is_opener_interj or is_stammer_or_filler or is_trailing_tag:
+                tier = 0
+                base = -16.0
+            elif w_next in _EN_CLAUSE_CONJ:
+                tier = 1
+                base = 64.0
+            else:
+                tier = 1
+                base = 52.0
         else:
             tier = 0
-            score = 20.0 - dist * 35.0
+            base = 22.0
+            if is_stammer_or_filler:
+                base -= 26.0
+            elif w_prev in _EN_TIGHT_LEFT_WORDS or (w_prev in {"you", "it"} and real_left <= 1):
+                base -= 32.0
+            elif w_next == "that" and real_left >= 3 and real_right >= 2:
+                base += 21.0
+            elif w_next in _EN_CLAUSE_CONJ and real_left >= 2 and real_right >= 2:
+                base += 24.0
+            elif (
+                w_next in _EN_PREP_BREAK
+                and real_left >= 3
+                and real_right >= 2
+                and (w_prev, w_next) not in _EN_VERB_PREP_TIGHT
+            ):
+                base += 12.0
 
-        candidates.append((score, tier, split_at))
+        score = base - dist * 32.0
+        if total_real >= 6 and (real_left < 2 or real_right < 2) and tier < 2:
+            score -= 26.0
+        if char_ratio < 0.12 or char_ratio > 0.88:
+            score -= 28.0
 
-    if candidates:
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        _, best_tier, split_at = candidates[0]
-        left, right = text[:split_at].strip(), text[split_at:].strip()
+        if pause_valleys:
+            best_v = max(
+                (s * (1.0 - abs(char_ratio - vr) / 0.16) for vr, s in pause_valleys if abs(char_ratio - vr) <= 0.16),
+                default=0.0,
+            )
+            score += best_v * 16.0
+
+        scored.append((score, tier, left, right, char_ratio))
+
+    if not scored:
+        cut = max(1, min(n - 1, int(round(n * target_ratio))))
+        return [(0.0, 0, text[:cut].strip(), text[cut:].strip(), cut / float(n))]
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored[: max(1, top_k)]
+
+
+def _rank_zh_split_points(
+    text: str,
+    target_ratio: float = 0.5,
+    pause_valleys: list[tuple[float, float]] | None = None,
+    top_k: int = 5,
+) -> list[tuple[float, int, str, str, float]]:
+    """
+    Rank top syntactic split candidates `(score, tier, left, right, char_ratio)` for Chinese text.
+    Handles punctuated, space-separated (US-drama cleaned), and unpunctuated CJK sentences,
+    while guarding against short interjection cuts like '对, | 我们约好...'.
+    """
+    text = text.strip()
+    if not text:
+        return [(0.0, 0, "", "", 0.5)]
+    n = len(text)
+    if n <= 2:
+        return [(0.0, 0, text, "", 1.0)]
+
+    target_ratio = max(0.14, min(0.86, target_ratio))
+
+    turns = _extract_dual_speaker_turns(text)
+    if turns and len(turns) >= 2:
+        if len(turns) == 2:
+            left, right = turns[0], turns[1]
+        else:
+            best_idx = 1
+            best_diff = 1e9
+            total_t = sum(len(t) for t in turns)
+            acc = 0
+            for idx in range(1, len(turns)):
+                acc += len(turns[idx - 1])
+                diff = abs((acc / max(1.0, float(total_t))) - target_ratio)
+                if diff < best_diff:
+                    best_diff = diff
+                    best_idx = idx
+            left = "- " + " - ".join(turns[:best_idx]) if best_idx > 1 else turns[0]
+            right = "- " + " - ".join(turns[best_idx:]) if len(turns) - best_idx > 1 else turns[best_idx]
         if left and right:
-            return left, right, best_tier, len(left) / float(n)
+            r = len(left) / max(1.0, float(len(left) + len(right)))
+            return [(200.0, 3, left, right, r)]
 
-    all_spaces = [m.start() for m in re.finditer(r"\s+", text)]
-    if all_spaces:
-        sp = min(all_spaces, key=lambda idx: abs(idx - target_pos))
-        left, right = text[:sp].strip(), text[sp:].strip()
-        if left and right:
-            return left, right, 0, len(left) / float(n)
+    total_cjk = len(CJK_RE.findall(text))
+    punct_cuts: dict[int, tuple[int, float]] = {}
 
-    cut = max(1, min(n - 1, int(round(target_pos))))
-    return text[:cut].strip(), text[cut:].strip(), 0, cut / float(n)
+    for m in re.finditer(r"([?!？！。…]+[\"'”’』」）】]*\s*|[，、；,;:]+\s*|\s*(?:--|—)\s*|\s+)", text):
+        tok = m.group(0)
+        cut = m.end()
+        if not (1 <= cut <= n - 1):
+            continue
+        left_s = text[:cut].strip()
+        right_s = text[cut:].strip()
+        if not left_s or not right_s:
+            continue
+        cjk_l = len(CJK_RE.findall(left_s))
+        cjk_r = len(CJK_RE.findall(right_s))
+
+        is_opener = bool(_ZH_OPENER_INTERJ_RE.match(left_s)) and total_cjk >= 7
+        is_tiny_tail = cjk_r <= 1 and total_cjk >= 6
+
+        if re.search(r"[?!？！。]|……|\.{3,}", tok):
+            if is_opener or is_tiny_tail:
+                punct_cuts[cut] = (0, -14.0)
+            else:
+                punct_cuts[cut] = (2, 92.0)
+        elif re.search(r"[，、；,;:]|--|—", tok):
+            if is_opener or is_tiny_tail:
+                punct_cuts[cut] = (0, -16.0)
+            else:
+                bonus = 12.0 if right_s.startswith(_ZH_CONNECTIVES) else 0.0
+                punct_cuts[cut] = (1, 54.0 + bonus)
+        else:
+            # Space separator (standard clause break after US-drama punctuation cleaning)
+            if is_opener or is_tiny_tail:
+                punct_cuts[cut] = (0, -14.0)
+            elif (
+                left_s[-1].isascii()
+                and left_s[-1].isalnum()
+                and right_s[0].isascii()
+                and right_s[0].isalnum()
+            ):
+                # Space between embedded English words like 'New York' inside Chinese line
+                punct_cuts[cut] = (0, 12.0)
+            else:
+                bonus = 12.0 if right_s.startswith(_ZH_CONNECTIVES) else 0.0
+                punct_cuts[cut] = (1, 46.0 + bonus)
+
+    scored: list[tuple[float, int, str, str, float]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for cut in range(1, n):
+        if cut in punct_cuts:
+            tier, base = punct_cuts[cut]
+        else:
+            # Avoid splitting right before punctuation/whitespace that already has a clean cut at m.end()
+            if text[cut - 1].isspace() or text[cut].isspace():
+                continue
+            if text[cut] in _ZH_ATTACHED_RIGHT_CHARS or text[cut - 1] in "（《【「『“‘\"'([{":
+                continue
+            if text[cut - 1].isascii() and text[cut - 1].isalnum() and text[cut].isascii() and text[cut].isalnum():
+                continue
+            right_raw = text[cut:].lstrip()
+            left_raw = text[:cut].rstrip()
+            tier = 0
+            base = 18.0
+            if right_raw.startswith(_ZH_CONNECTIVES):
+                base += 20.0
+            elif (
+                right_raw.startswith(("我们", "你们", "他们", "她们", "我", "你", "他", "她", "这", "那"))
+                and left_raw[-1:] not in "和与跟同对把被给让向往在"
+            ):
+                base += 7.0
+            elif left_raw[-1:] in "了的着过":
+                base += 4.0
+
+        left_s = text[:cut].strip()
+        right_s = text[cut:].strip()
+        if not left_s or not right_s or (left_s, right_s) in seen_pairs:
+            continue
+        seen_pairs.add((left_s, right_s))
+
+        char_ratio = len(left_s) / float(n)
+        dist = abs(char_ratio - target_ratio)
+        cjk_l = len(CJK_RE.findall(left_s))
+        cjk_r = len(CJK_RE.findall(right_s))
+
+        score = base - dist * 32.0
+        if total_cjk >= 8 and (cjk_l < 3 or cjk_r < 3) and tier < 2:
+            score -= 26.0
+        if char_ratio < 0.12 or char_ratio > 0.88:
+            score -= 28.0
+
+        if pause_valleys:
+            best_v = max(
+                (s * (1.0 - abs(char_ratio - vr) / 0.16) for vr, s in pause_valleys if abs(char_ratio - vr) <= 0.16),
+                default=0.0,
+            )
+            score += best_v * 16.0
+
+        scored.append((score, tier, left_s, right_s, char_ratio))
+
+    if not scored:
+        cut = max(1, min(n - 1, int(round(n * target_ratio))))
+        return [(0.0, 0, text[:cut].strip(), text[cut:].strip(), cut / float(n))]
+
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored[: max(1, top_k)]
+
+
+def _find_tiered_split_point(
+    text: str,
+    target_ratio: float = 0.5,
+    pause_valleys: list[tuple[float, float]] | None = None,
+) -> tuple[str, str, int, float]:
+    """
+    Split `text` into `(left, right, boundary_tier, actual_ratio)` using our linguistic
+    chunker + optional acoustic pause valleys.
+    """
+    t = (text or "").strip()
+    if not t:
+        return "", "", 0, 0.5
+    ranked = (
+        _rank_zh_split_points(t, target_ratio=target_ratio, pause_valleys=pause_valleys, top_k=1)
+        if has_cjk(t)
+        else _rank_en_split_points(t, target_ratio=target_ratio, pause_valleys=pause_valleys, top_k=1)
+    )
+    _, tier, left, right, ratio = ranked[0]
+    return left, right, tier, ratio
 
 
 def _snap_split_ms_to_waveform_valley(
@@ -2504,10 +2972,14 @@ def _snap_split_ms_to_waveform_valley(
     if not isinstance(waveform_hint, dict) or total_dur < 700:
         return fallback
 
+    wf_slice = _slice_waveform_for_cue(waveform_hint, start_ms, end_ms)
+    if not wf_slice:
+        return fallback
+
     try:
-        pps = float(waveform_hint.get("peaks_per_sec") or 0)
-        slice_start_ms = float(waveform_hint.get("slice_start_ms") or 0)
-        peaks = [float(x) for x in (waveform_hint.get("peaks") or [])]
+        pps = float(wf_slice.get("peaks_per_sec") or 0)
+        slice_start_ms = float(wf_slice.get("slice_start_ms") or 0)
+        peaks = [float(x) for x in (wf_slice.get("peaks") or [])]
     except (TypeError, ValueError):
         return fallback
 
@@ -2576,6 +3048,676 @@ def _snap_split_ms_to_waveform_valley(
     return e1, s2
 
 
+def _repair_adjacent_cue_boundary(first: dict[str, Any], second: dict[str, Any]) -> None:
+    """Resolve any timestamp overlap between two sequential cues after donating a speaker turn."""
+    s1, e1 = int(first.get("start_ms", 0)), int(first.get("end_ms", 0))
+    s2, e2 = int(second.get("start_ms", 0)), int(second.get("end_ms", 0))
+    if e1 <= s2:
+        return
+    if s1 + 250 < e1 < e2 - 250:
+        second["start_ms"] = e1 + 20
+    elif s1 + 250 < s2 < e2 - 250:
+        first["end_ms"] = s2 - 20
+    else:
+        mid = (max(s1, s2) + min(e1, e2)) // 2
+        first["end_ms"] = max(s1 + 250, mid - 10)
+        second["start_ms"] = min(e2 - 250, mid + 10)
+
+
+def _resolve_asymmetric_dual_turns(
+    single_txt: str,
+    dual_turns: list[str],
+    *,
+    is_en_dual: bool,
+    zh_hint_1: str = "",
+    zh_hint_2: str = "",
+) -> tuple[str, str, str, str]:
+    """
+    Resolve a cue where one language has 2 explicit `-` speaker turns `dual_turns = [t1, t2]`
+    while the other language `single_txt` has no `-` marker:
+      - If `single_txt` semantically covers ONLY `t2` (e.g. '对,我们约好下周要跟艾瑞克会面' vs
+        ['She can't lose him.', 'Yeah. We, uh, we have a meeting with Eric...']), keep `single_txt`
+        intact on turn 2 and leave turn 1 empty for translation rather than mangling `single_txt`!
+      - Mirror if `single_txt` covers ONLY `t1`.
+      - Otherwise split `single_txt` into 2 clean clauses aligned with `(t1, t2)`.
+    Returns `(zh1, zh2, en1, en2)`.
+    """
+    t1, t2 = dual_turns[0], dual_turns[1]
+    clean_single = _strip_leading_speaker_dash(single_txt)
+
+    if is_en_dual:
+        m1, p1 = _bilingual_clause_affinity(clean_single, t1, zh_hint_1)
+        m2, p2 = _bilingual_clause_affinity(clean_single, t2, zh_hint_2)
+        cjk_n = len(CJK_RE.findall(clean_single))
+        # Check if Chinese clearly translates ONLY turn 2 (missing turn 1)
+        if (m2 >= 2.0 and m1 < 0.8 and (p1 >= 1.8 or m2 >= m1 + 2.5)) or (
+            p1 >= 2.6 and m1 == 0.0 and m2 >= 1.4 and cjk_n <= max(18, int(len(t2) * 0.36))
+        ):
+            return "", clean_single, t1, t2
+        # Check if Chinese clearly translates ONLY turn 1 (missing turn 2)
+        if (m1 >= 2.0 and m2 < 0.8 and (p2 >= 1.8 or m1 >= m2 + 2.5)) or (
+            p2 >= 2.6 and m2 == 0.0 and m1 >= 1.4 and cjk_n <= max(18, int(len(t1) * 0.36))
+        ):
+            return clean_single, "", t1, t2
+
+        target_r = max(0.18, min(0.82, len(t1) / max(1.0, float(len(t1) + len(t2)))))
+        cands = _rank_zh_split_points(clean_single, target_ratio=target_r, top_k=6)
+        best_pair = (cands[0][2], cands[0][3])
+        best_sc = -1e9
+        for sc, _, z1, z2, _ in cands:
+            a11, _ = _bilingual_clause_affinity(z1, t1, zh_hint_1)
+            a22, _ = _bilingual_clause_affinity(z2, t2, zh_hint_2)
+            a12, _ = _bilingual_clause_affinity(z1, t2, zh_hint_2)
+            a21, _ = _bilingual_clause_affinity(z2, t1, zh_hint_1)
+            tot = sc * 0.45 + (a11 + a22 - a12 - a21) * 5.0
+            if tot > best_sc and z1 and z2:
+                best_sc = tot
+                best_pair = (z1, z2)
+        if best_pair[0] and best_pair[1]:
+            return best_pair[0], best_pair[1], t1, t2
+        return "", clean_single, t1, t2
+
+    # Mirror: ZH has 2 `-` speaker turns `[t1, t2]`, EN is single un-dashed string
+    m1, _ = _bilingual_clause_affinity(t1, clean_single)
+    m2, _ = _bilingual_clause_affinity(t2, clean_single)
+    # A single uninterrupted English clause cannot belong to two separate speakers simultaneously!
+    if not _has_multiple_en_utterances(clean_single):
+        if m2 >= m1 + 1.5:
+            return t1, t2, "", clean_single
+        return t1, t2, clean_single, ""
+
+    en_words = len(clean_single.split())
+    if m2 >= 2.0 and m1 < 0.8 and en_words <= max(14, len(t2) * 2):
+        return t1, t2, "", clean_single
+    if m1 >= 2.0 and m2 < 0.8 and en_words <= max(14, len(t1) * 2):
+        return t1, t2, clean_single, ""
+
+    target_r = max(0.18, min(0.82, len(t1) / max(1.0, float(len(t1) + len(t2)))))
+    cands = _rank_en_split_points(clean_single, target_ratio=target_r, top_k=6)
+    best_pair = (cands[0][2], cands[0][3])
+    best_sc = -1e9
+    for sc, _, e1, e2, _ in cands:
+        a11, _ = _bilingual_clause_affinity(t1, e1)
+        a22, _ = _bilingual_clause_affinity(t2, e2)
+        a12, _ = _bilingual_clause_affinity(t1, e2)
+        a21, _ = _bilingual_clause_affinity(t2, e1)
+        tot = sc * 0.45 + (a11 + a22 - a12 - a21) * 5.0
+        if tot > best_sc and e1 and e2:
+            best_sc = tot
+            best_pair = (e1, e2)
+    if best_pair[0] and best_pair[1]:
+        return t1, t2, best_pair[0], best_pair[1]
+    return t1, t2, "", clean_single
+
+
+def _has_multiple_en_utterances(en_txt: str) -> bool:
+    """Return True iff `en_txt` contains at least two distinct sentences or dash-interrupted clauses."""
+    s = (en_txt or "").strip()
+    if not s:
+        return False
+    if re.search(r"\S\s*(?:--|—)\s+[A-Za-z\"']", s):
+        return True
+    cands = _rank_en_split_points(s, target_ratio=0.5, top_k=4)
+    return any(tier >= 2 for _, tier, lft, rgt, _ in cands if lft and rgt)
+
+
+def _has_multiple_zh_clauses(zh_txt: str) -> bool:
+    """Return True iff `zh_txt` has internal clause punctuation or US-drama space breaks."""
+    core = (zh_txt or "").strip().strip("，,。？！?!；;、…—\"'”’』」）】 \t")
+    return bool(re.search(r"[，,。？！?!；;、…—\s]", core))
+
+
+def _emit_three_staggered_cues(
+    row1: dict[str, Any],
+    row2: dict[str, Any],
+    zh1: str,
+    en1: str,
+    zh2: str,
+    en2: str,
+    zh3: str,
+    en3: str,
+) -> list[dict[str, Any]]:
+    """
+    Build 3 chronological, non-overlapping bilingual cues from a staggered 2-row handoff
+    `(row1, row2)` where Turn 2 straddles the boundary between `row1` and `row2`!
+    """
+    s1, e1 = int(row1.get("start_ms", 0)), int(row1.get("end_ms", 0))
+    s2, e2 = int(row2.get("start_ms", 0)), int(row2.get("end_ms", 0))
+    span_s = min(s1, s2)
+    span_e = max(e1, e2, span_s + 1200)
+    total = span_e - span_s
+
+    w1 = max(1, len(zh1) * 2 + len(en1))
+    w2 = max(1, len(zh2) * 2 + len(en2))
+    w3 = max(1, len(zh3) * 2 + len(en3))
+    w_sum = float(w1 + w2 + w3)
+
+    # Anchor Turn 2 around the real overlap/boundary between row1 and row2 when available
+    if span_s + 300 <= s2 < e1 <= span_e - 300:
+        t1_end = max(span_s + 300, s2 - 20)
+        min_t2_dur = max(750, min(1600, int(round(total * (w2 / w_sum)))))
+        t2_start = s2
+        t2_end = min(span_e - 350, max(e1, t2_start + min_t2_dur))
+        t3_start = t2_end + 20
+    else:
+        cut1 = span_s + max(300, int(round(total * (w1 / w_sum))))
+        cut2 = min(span_e - 300, cut1 + max(350, int(round(total * (w2 / w_sum)))))
+        t1_end, t2_start, t2_end, t3_start = cut1 - 15, cut1, cut2 - 15, cut2
+
+    c1 = dict(row1)
+    c1["start_ms"], c1["end_ms"] = span_s, max(span_s + 250, t1_end)
+    c1["zh"], c1["en"] = zh1, en1
+
+    c2 = dict(row1)
+    c2["start_ms"], c2["end_ms"] = t2_start, max(t2_start + 250, t2_end)
+    c2["zh"], c2["en"] = zh2, en2
+
+    c3 = dict(row2)
+    c3["start_ms"], c3["end_ms"] = t3_start, max(t3_start + 250, span_e)
+    c3["zh"], c3["en"] = zh3, en3
+    return [c1, c2, c3]
+
+
+def _is_clean_single_lang_orphan(row: dict[str, Any], lang: str) -> bool:
+    if row.get("pos") == "top" or row.get("motion") or row.get("credit"):
+        return False
+    zh = (row.get("zh") or "").strip()
+    en = (row.get("en") or "").strip()
+    if lang == "zh":
+        return bool(zh and not en and not is_pure_sdh_noise(zh) and not is_credits_or_watermark(zh))
+    return bool(en and not zh and not is_pure_sdh_noise(en) and not is_credits_or_watermark(en))
+
+
+def split_dual_speaker_and_clean_dashes(
+    subtitles: list[dict[str, Any]],
+    *,
+    split_dual: bool = True,
+    min_split_dur_ms: int = 1400,
+    waveform: dict[str, Any] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """
+    Scheme A+ for dialogue hyphens ('-') and asymmetric dual-speaker cues:
+      1) Single-speaker orphan leading '-' (e.g. '- 快跑！', '- Run!') -> stripped unconditionally.
+      2) Symmetric dual-speaker cues ('- 甲 - 乙' on both sides, >= `min_split_dur_ms`):
+         split into 2 sequential single-speaker cues with '-' cleanly removed!
+      3) Asymmetric dual-speaker cues (e.g. EN '- She can't lose him. - Yeah. We...' + single ZH):
+         - First checks adjacent ±900ms single-language orphan rows (`i-1` or `i+1`) to reunite
+           the missing turn without creating duplicate rows!
+         - Otherwise splits >= `min_split_dur_ms` cues via semantic anchor matching (separating
+           an untranslated turn cleanly as missing rather than corrupting the existing translation).
+    """
+    out: list[dict[str, Any]] = []
+    split_count = 0
+    orphan_dash_cleaned = 0
+    n_total = len(subtitles)
+    i = 0
+
+    while i < n_total:
+        row = dict(subtitles[i])
+        if row.get("motion") or row.get("credit"):
+            out.append(row)
+            i += 1
+            continue
+
+        zh = (row.get("zh") or "").strip()
+        en = (row.get("en") or "").strip()
+        zh_turns = _extract_dual_speaker_turns(zh) if zh else None
+        en_turns = _extract_dual_speaker_turns(en) if en else None
+
+        is_sym_dual = False
+        if zh and en:
+            is_sym_dual = bool(zh_turns and en_turns and len(zh_turns) == 2 and len(en_turns) == 2)
+        elif zh:
+            is_sym_dual = bool(zh_turns and len(zh_turns) == 2)
+        elif en:
+            is_sym_dual = bool(en_turns and len(en_turns) == 2)
+
+        start_ms = int(row.get("start_ms", 0))
+        end_ms = int(row.get("end_ms", start_ms + 1500))
+        dur = end_ms - start_ms
+
+        if is_sym_dual:
+            if split_dual and row.get("pos") != "top" and dur >= min_split_dur_ms:
+                zt1, zt2 = zh_turns if zh_turns else ("", "")
+                et1, et2 = en_turns if en_turns else ("", "")
+                w1 = max(1, len(zt1) * 2 + len(et1))
+                w2 = max(1, len(zt2) * 2 + len(et2))
+                ratio = max(0.20, min(0.80, w1 / (w1 + w2)))
+                est_mid = start_ms + int(round(dur * ratio))
+                e1, s2 = _snap_split_ms_to_waveform_valley(start_ms, end_ms, est_mid, waveform)
+
+                c1 = dict(row)
+                c1["start_ms"], c1["end_ms"] = start_ms, e1
+                c1["zh"], c1["en"] = zt1, et1
+
+                c2 = dict(row)
+                c2["start_ms"], c2["end_ms"] = s2, max(s2 + 250, end_ms)
+                c2["zh"], c2["en"] = zt2, et2
+
+                out.extend([c1, c2])
+                split_count += 1
+                i += 1
+                continue
+
+            if zh_turns:
+                row["zh"] = "- " + " - ".join(zh_turns)
+            if en_turns:
+                row["en"] = "- " + " - ".join(en_turns)
+            out.append(row)
+            i += 1
+            continue
+
+        # Asymmetric dual-speaker: EN has 2 turns ['- A', '- B'], ZH is single-turn non-empty
+        if split_dual and row.get("pos") != "top" and zh and en_turns and len(en_turns) == 2 and not zh_turns:
+            et1, et2 = en_turns
+            clean_zh = _strip_leading_speaker_dash(zh)
+            # 0) Staggered [1:2] + [2:1] or [1:2] + [1:1 multi-clause ZH] handoff with next row!
+            if i + 1 < n_total:
+                nxt = subtitles[i + 1]
+                nxt_s = int(nxt.get("start_ms", 0))
+                if (
+                    nxt.get("pos") != "top"
+                    and not nxt.get("motion")
+                    and not nxt.get("credit")
+                    and nxt_s - end_ms <= 900
+                    and int(nxt.get("end_ms", 0)) >= start_ms
+                ):
+                    nxt_zh = (nxt.get("zh") or "").strip()
+                    nxt_en = (nxt.get("en") or "").strip()
+                    nxt_zt = _extract_dual_speaker_turns(nxt_zh) if nxt_zh else None
+                    nxt_et = _extract_dual_speaker_turns(nxt_en) if nxt_en else None
+                    if nxt_zt and len(nxt_zt) == 2 and nxt_en and not nxt_et:
+                        clean_nxt_en = _strip_leading_speaker_dash(nxt_en)
+                        out.extend(
+                            _emit_three_staggered_cues(
+                                row, nxt, clean_zh, et1, nxt_zt[0], et2, nxt_zt[1], clean_nxt_en
+                            )
+                        )
+                        split_count += 2
+                        i += 2
+                        continue
+                    if (
+                        nxt_zh
+                        and nxt_en
+                        and not nxt_zt
+                        and not nxt_et
+                        and not _has_multiple_zh_clauses(clean_zh)
+                        and _has_multiple_zh_clauses(nxt_zh)
+                    ):
+                        clean_nxt_en = _strip_leading_speaker_dash(nxt_en)
+                        nz_r = max(0.18, min(0.82, len(et2) / max(1.0, float(len(et2) + len(clean_nxt_en)))))
+                        nz1, nz2, nz_tier, _ = _find_tiered_split_point(nxt_zh, nz_r)
+                        if nz_tier >= 1 and nz1 and nz2:
+                            out.extend(
+                                _emit_three_staggered_cues(
+                                    row, nxt, clean_zh, et1, nz1, et2, nz2, clean_nxt_en
+                                )
+                            )
+                            split_count += 1
+                            i += 2
+                            continue
+
+            # 1) Reunite with preceding ZH-only orphan within 900ms
+            if out and _is_clean_single_lang_orphan(out[-1], "zh"):
+                prev = out[-1]
+                gap_prev = start_ms - int(prev.get("end_ms", 0))
+                if gap_prev <= 900 and int(prev.get("start_ms", 0)) <= end_ms:
+                    prev["en"] = et1
+                    row["zh"] = clean_zh
+                    row["en"] = et2
+                    _repair_adjacent_cue_boundary(prev, row)
+                    out.append(row)
+                    split_count += 1
+                    i += 1
+                    continue
+            # 2) Reunite with following ZH-only orphan within 900ms
+            if i + 1 < n_total and _is_clean_single_lang_orphan(subtitles[i + 1], "zh"):
+                nxt = dict(subtitles[i + 1])
+                gap_nxt = int(nxt.get("start_ms", 0)) - end_ms
+                if gap_nxt <= 900 and int(nxt.get("end_ms", 0)) >= start_ms:
+                    row["zh"] = clean_zh
+                    row["en"] = et1
+                    nxt["en"] = et2
+                    _repair_adjacent_cue_boundary(row, nxt)
+                    out.extend([row, nxt])
+                    split_count += 1
+                    i += 2
+                    continue
+            # 3) Split in-place if duration >= min_split_dur_ms
+            if dur >= min_split_dur_ms:
+                zt1, zt2, s_et1, s_et2 = _resolve_asymmetric_dual_turns(
+                    clean_zh, [et1, et2], is_en_dual=True
+                )
+                w1 = max(1, len(s_et1) + len(zt1))
+                w2 = max(1, len(s_et2) + len(zt2))
+                ratio = max(0.18, min(0.82, w1 / (w1 + w2)))
+                est_mid = start_ms + int(round(dur * ratio))
+                e1, s2 = _snap_split_ms_to_waveform_valley(start_ms, end_ms, est_mid, waveform)
+
+                c1 = dict(row)
+                c1["start_ms"], c1["end_ms"] = start_ms, e1
+                c1["zh"], c1["en"] = zt1, s_et1
+
+                c2 = dict(row)
+                c2["start_ms"], c2["end_ms"] = s2, max(s2 + 250, end_ms)
+                c2["zh"], c2["en"] = zt2, s_et2
+
+                out.extend([c1, c2])
+                split_count += 1
+                i += 1
+                continue
+
+        # Mirror asymmetric dual-speaker: ZH has 2 turns, EN is single-turn non-empty
+        if split_dual and row.get("pos") != "top" and en and zh_turns and len(zh_turns) == 2 and not en_turns:
+            zt1, zt2 = zh_turns
+            clean_en = _strip_leading_speaker_dash(en)
+            # 0) Staggered [2:1] + [1:2] (EXACT SCREENSHOT PATTERN!) or [2:1] + [1:1 multi-sentence EN] handoff!
+            if i + 1 < n_total:
+                nxt = subtitles[i + 1]
+                nxt_s = int(nxt.get("start_ms", 0))
+                if (
+                    nxt.get("pos") != "top"
+                    and not nxt.get("motion")
+                    and not nxt.get("credit")
+                    and nxt_s - end_ms <= 900
+                    and int(nxt.get("end_ms", 0)) >= start_ms
+                ):
+                    nxt_zh = (nxt.get("zh") or "").strip()
+                    nxt_en = (nxt.get("en") or "").strip()
+                    nxt_zt = _extract_dual_speaker_turns(nxt_zh) if nxt_zh else None
+                    nxt_et = _extract_dual_speaker_turns(nxt_en) if nxt_en else None
+                    if nxt_et and len(nxt_et) == 2 and nxt_zh and not nxt_zt:
+                        clean_nxt_zh = _strip_leading_speaker_dash(nxt_zh)
+                        out.extend(
+                            _emit_three_staggered_cues(
+                                row, nxt, zt1, clean_en, zt2, nxt_et[0], clean_nxt_zh, nxt_et[1]
+                            )
+                        )
+                        split_count += 2
+                        i += 2
+                        continue
+                    if (
+                        nxt_zh
+                        and nxt_en
+                        and not nxt_zt
+                        and not nxt_et
+                        and not _has_multiple_en_utterances(clean_en)
+                        and _has_multiple_en_utterances(nxt_en)
+                    ):
+                        clean_nxt_zh = _strip_leading_speaker_dash(nxt_zh)
+                        ne_r = max(0.18, min(0.82, len(zt2) / max(1.0, float(len(zt2) + len(clean_nxt_zh)))))
+                        ne1, ne2, ne_tier, _ = _find_tiered_split_point(nxt_en, ne_r)
+                        if ne_tier >= 2 and ne1 and ne2:
+                            out.extend(
+                                _emit_three_staggered_cues(
+                                    row, nxt, zt1, clean_en, zt2, ne1, clean_nxt_zh, ne2
+                                )
+                            )
+                            split_count += 1
+                            i += 2
+                            continue
+
+            if out and _is_clean_single_lang_orphan(out[-1], "en"):
+                prev = out[-1]
+                gap_prev = start_ms - int(prev.get("end_ms", 0))
+                if gap_prev <= 900 and int(prev.get("start_ms", 0)) <= end_ms:
+                    prev["zh"] = zt1
+                    row["zh"] = zt2
+                    row["en"] = clean_en
+                    _repair_adjacent_cue_boundary(prev, row)
+                    out.append(row)
+                    split_count += 1
+                    i += 1
+                    continue
+            if i + 1 < n_total and _is_clean_single_lang_orphan(subtitles[i + 1], "en"):
+                nxt = dict(subtitles[i + 1])
+                gap_nxt = int(nxt.get("start_ms", 0)) - end_ms
+                if gap_nxt <= 900 and int(nxt.get("end_ms", 0)) >= start_ms:
+                    row["zh"] = zt1
+                    row["en"] = clean_en
+                    nxt["zh"] = zt2
+                    _repair_adjacent_cue_boundary(row, nxt)
+                    out.extend([row, nxt])
+                    split_count += 1
+                    i += 2
+                    continue
+            if dur >= min_split_dur_ms:
+                s_zt1, s_zt2, et1, et2 = _resolve_asymmetric_dual_turns(
+                    clean_en, [zt1, zt2], is_en_dual=False
+                )
+                w1 = max(1, len(s_zt1) * 2 + len(et1))
+                w2 = max(1, len(s_zt2) * 2 + len(et2))
+                ratio = max(0.18, min(0.82, w1 / (w1 + w2)))
+                est_mid = start_ms + int(round(dur * ratio))
+                e1, s2 = _snap_split_ms_to_waveform_valley(start_ms, end_ms, est_mid, waveform)
+
+                c1 = dict(row)
+                c1["start_ms"], c1["end_ms"] = start_ms, e1
+                c1["zh"], c1["en"] = s_zt1, et1
+
+                c2 = dict(row)
+                c2["start_ms"], c2["end_ms"] = s2, max(s2 + 250, end_ms)
+                c2["zh"], c2["en"] = s_zt2, et2
+
+                out.extend([c1, c2])
+                split_count += 1
+                i += 1
+                continue
+
+        if (zh_turns and len(zh_turns) >= 2) or (en_turns and len(en_turns) >= 2):
+            if zh_turns and len(zh_turns) >= 2:
+                row["zh"] = "- " + " - ".join(zh_turns)
+            if en_turns and len(en_turns) >= 2:
+                row["en"] = "- " + " - ".join(en_turns)
+            out.append(row)
+            i += 1
+            continue
+
+        # Single-speaker cue: strip any orphan leading '-'!
+        new_zh = _strip_leading_speaker_dash(zh) if zh else ""
+        new_en = _strip_leading_speaker_dash(en) if en else ""
+        if new_zh != zh or new_en != en:
+            orphan_dash_cleaned += 1
+            row["zh"] = new_zh
+            row["en"] = new_en
+        out.append(row)
+        i += 1
+
+    return reindex_subtitles(out), {
+        "split_count": split_count,
+        "orphan_dash_cleaned": orphan_dash_cleaned,
+    }
+
+
+def format_us_drama_punctuation(
+    subtitles: list[dict[str, Any]],
+    *,
+    split_dual_speaker: bool = True,
+    min_split_dur_ms: int = 1400,
+    waveform: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Clean and normalize subtitle punctuation & dialogue dashes:
+      - Full-width Chinese ！ / ？ / …… on Chinese lines; half-width ! / ? on English lines
+      - Chinese internal commas/enumeration commas/semicolons -> single space (no space after full-width ！/？)
+      - Strip trailing periods/commas/semicolons on Chinese lines
+      - Project missing ！ / ？ pause hierarchy from paired English lines (e.g. '我说了算！跳 斯温！')
+      - Fix unambiguous homophone typos (e.g. '我说的算' -> '我说了算')
+      - Scheme A+ for '-': delete single-speaker orphan '-', auto-split >=1.4s symmetric & asymmetric
+        dual-speaker '- A - B' cues into dash-free single-speaker cues (and normalize <1.4s overlaps)
+    """
+    work, dash_stats = split_dual_speaker_and_clean_dashes(
+        subtitles,
+        split_dual=split_dual_speaker,
+        min_split_dur_ms=min_split_dur_ms,
+        waveform=waveform,
+    )
+    updated: list[dict[str, Any]] = []
+    changed_count = dash_stats["split_count"] + dash_stats["orphan_dash_cleaned"]
+
+    for item in work:
+        row = dict(item)
+        orig_zh = row.get("zh") or ""
+        orig_en = row.get("en") or ""
+
+        zh_turns = _extract_dual_speaker_turns(orig_zh) if orig_zh else None
+        en_turns = _extract_dual_speaker_turns(orig_en) if orig_en else None
+
+        if zh_turns and len(zh_turns) >= 2:
+            norm_zt = [_normalize_zh_single_turn_punct(t) for t in zh_turns]
+            if en_turns and len(en_turns) == len(norm_zt):
+                norm_et = [_normalize_en_single_turn_punct(t) for t in en_turns]
+                norm_zt = [_project_en_emotion_single_turn(zt, et) for zt, et in zip(norm_zt, norm_et)]
+                en = "- " + " - ".join(norm_et)
+            else:
+                en = _normalize_en_single_turn_punct(orig_en)
+            zh = "- " + " - ".join(norm_zt)
+        else:
+            en = _normalize_en_single_turn_punct(orig_en)
+            if orig_zh.strip() and not row.get("credit") and not is_credits_or_watermark(orig_zh):
+                zh = _normalize_zh_single_turn_punct(orig_zh)
+                if en:
+                    zh = _project_en_emotion_single_turn(zh, en)
+            else:
+                zh = re.sub(r"\s+", " ", orig_zh).strip()
+
+        if zh != orig_zh or en != orig_en:
+            changed_count += 1
+        row["zh"] = zh
+        row["en"] = en
+        updated.append(row)
+
+    return {
+        "ok": True,
+        "subtitles": reindex_subtitles(updated),
+        "changed_count": changed_count,
+        "split_count": dash_stats["split_count"],
+    }
+
+
+def _select_best_bilingual_split(
+    raw_zh: str,
+    raw_en: str,
+    *,
+    pause_valleys: list[tuple[float, float]] | None = None,
+    zh_hint_1: str = "",
+    zh_hint_2: str = "",
+) -> tuple[str, str, str, str, bool]:
+    """
+    Jointly select `(zh1, zh2, en1, en2, is_inverted)` across linguistic, acoustic, and
+    cross-lingual semantic anchor candidates!
+    """
+    zh_s = (raw_zh or "").strip()
+    en_s = (raw_en or "").strip()
+
+    if not zh_s and not en_s:
+        return "", "", "", "", False
+    if zh_s and not en_s:
+        z1, z2, _, _ = _find_tiered_split_point(zh_s, 0.5, pause_valleys=pause_valleys)
+        return z1, z2, "", "", False
+    if en_s and not zh_s:
+        e1, e2, _, _ = _find_tiered_split_point(en_s, 0.5, pause_valleys=pause_valleys)
+        return "", "", e1, e2, False
+
+    zh_turns = _extract_dual_speaker_turns(zh_s)
+    en_turns = _extract_dual_speaker_turns(en_s)
+    if zh_turns and len(zh_turns) == 2 and en_turns and len(en_turns) == 2:
+        return zh_turns[0], zh_turns[1], en_turns[0], en_turns[1], False
+    if en_turns and len(en_turns) == 2 and not zh_turns:
+        z1, z2, e1, e2 = _resolve_asymmetric_dual_turns(
+            zh_s, en_turns, is_en_dual=True, zh_hint_1=zh_hint_1, zh_hint_2=zh_hint_2
+        )
+        return z1, z2, e1, e2, False
+    if zh_turns and len(zh_turns) == 2 and not en_turns:
+        z1, z2, e1, e2 = _resolve_asymmetric_dual_turns(
+            en_s, zh_turns, is_en_dual=False
+        )
+        return z1, z2, e1, e2, False
+
+    en_cands = _rank_en_split_points(en_s, target_ratio=0.5, pause_valleys=pause_valleys, top_k=5)
+    zh_cands = _rank_zh_split_points(zh_s, target_ratio=0.5, pause_valleys=pause_valleys, top_k=5)
+
+    # Also seed guided candidates around the opposite language's strongest punctuation cut!
+    if en_cands[0][1] > zh_cands[0][1]:
+        guided_zh = _rank_zh_split_points(zh_s, target_ratio=en_cands[0][4], pause_valleys=pause_valleys, top_k=3)
+        seen_z = {(c[2], c[3]) for c in zh_cands}
+        for gz in guided_zh:
+            if (gz[2], gz[3]) not in seen_z:
+                zh_cands.append(gz)
+                seen_z.add((gz[2], gz[3]))
+    elif zh_cands[0][1] > en_cands[0][1]:
+        guided_en = _rank_en_split_points(en_s, target_ratio=zh_cands[0][4], pause_valleys=pause_valleys, top_k=3)
+        seen_e = {(c[2], c[3]) for c in en_cands}
+        for ge in guided_en:
+            if (ge[2], ge[3]) not in seen_e:
+                en_cands.append(ge)
+                seen_e.add((ge[2], ge[3]))
+
+    # Check if the primary syntactic clause break itself is cross-lingually inverted
+    # BEFORE anchor penalties tempt the loop into picking an unnatural mid-phrase dodge cut!
+    pz1, pz2 = zh_cands[0][2], zh_cands[0][3]
+    pe1, pe2 = en_cands[0][2], en_cands[0][3]
+    pa11, _ = _bilingual_clause_affinity(pz1, pe1, zh_hint_1)
+    pa22, _ = _bilingual_clause_affinity(pz2, pe2, zh_hint_2)
+    pa12, _ = _bilingual_clause_affinity(pz1, pe2, zh_hint_2)
+    pa21, _ = _bilingual_clause_affinity(pz2, pe1, zh_hint_1)
+    pri_direct = pa11 + pa22
+    pri_cross = pa12 + pa21
+    pri_inverted = bool(
+        (
+            _EN_POSTPOSED_SUBORD_RE.search(pe2)
+            and _ZH_PREPOSED_SUBORD_RE.search(pz1)
+            and pri_cross >= pri_direct + 0.8
+        )
+        or (pri_cross >= pri_direct + 3.4 and pri_cross >= 4.0)
+    )
+
+    best_tuple = (pz1, pz2, pe1, pe2)
+    best_pair_score = -1e12
+    best_direct = pri_direct
+    best_cross = pri_cross
+    has_strong_same_order_clause = False
+
+    for idx_e, (e_sc, e_tier, e1, e2, e_rat) in enumerate(en_cands):
+        # Neural hints zh_hint_1/zh_hint_2 correspond specifically to the primary EN cut (idx_e == 0)
+        h1 = zh_hint_1 if idx_e == 0 else ""
+        h2 = zh_hint_2 if idx_e == 0 else ""
+        # Recover unbiased syntactic tier quality before applying joint cross-lingual ratio alignment
+        e_syn = e_sc + abs(e_rat - 0.5) * 32.0
+        for z_sc, z_tier, z1, z2, z_rat in zh_cands:
+            if not (z1 and z2 and e1 and e2):
+                continue
+            z_syn = z_sc + abs(z_rat - 0.5) * 32.0
+            a11, _ = _bilingual_clause_affinity(z1, e1, h1)
+            a22, _ = _bilingual_clause_affinity(z2, e2, h2)
+            a12, _ = _bilingual_clause_affinity(z1, e2, h2)
+            a21, _ = _bilingual_clause_affinity(z2, e1, h1)
+            direct = a11 + a22
+            cross = a12 + a21
+            if e_tier >= 1 and z_tier >= 1 and direct >= cross + 2.2:
+                has_strong_same_order_clause = True
+            ratio_pen = abs(e_rat - z_rat) * 30.0 + abs((e_rat + z_rat) * 0.5 - 0.5) * 16.0
+            pair_sc = e_syn * 0.52 + z_syn * 0.52 - ratio_pen + (direct - cross) * 4.6
+            if pair_sc > best_pair_score:
+                best_pair_score = pair_sc
+                best_tuple = (z1, z2, e1, e2)
+                best_direct = direct
+                best_cross = cross
+
+    if pri_inverted and not has_strong_same_order_clause:
+        return pz1, pz2, pe1, pe2, True
+
+    bz1, bz2, be1, be2 = best_tuple
+    subord_inverted = bool(
+        _EN_POSTPOSED_SUBORD_RE.search(be2)
+        and _ZH_PREPOSED_SUBORD_RE.search(bz1)
+        and best_cross >= best_direct + 0.8
+    )
+    anchor_inverted = best_cross >= best_direct + 3.4 and best_cross >= 4.0
+    is_inverted = subord_inverted or anchor_inverted
+    return bz1, bz2, be1, be2, is_inverted
+
+
 def _split_single_sentence_near_mid(text: str) -> tuple[str, str]:
     left, right, _, _ = _find_tiered_split_point(text, 0.5)
     return left, right
@@ -2584,31 +3726,58 @@ def _split_single_sentence_near_mid(text: str) -> tuple[str, str]:
 def split_subtitle_cue_in_two(
     cue: dict[str, Any],
     waveform_hint: dict[str, Any] | None = None,
-) -> list[dict[str, Any]]:
+    *,
+    prev_cue: dict[str, Any] | None = None,
+    next_cue: dict[str, Any] | None = None,
+    return_meta: bool = False,
+) -> Any:
     """
     Intelligently split one composite subtitle cue into two sequential cues:
-      1) Prioritizes strong sentence punctuation (! ? .) > clause commas > spaces
-      2) Synchronizes split ratio across CN & EN when one side has stronger punctuation (e.g. 'I do! Jump, Sven!')
+      1) Recovers asymmetric dual-speaker cues (donating extra turn to adjacent single-lang orphan
+         when `prev_cue`/`next_cue` matches, or cleanly separating untranslated half).
+      2) Jointly scores syntactic boundaries + acoustic breath pauses + cross-lingual semantic anchors,
+         guarding against filler/opener cuts ('Yeah.', 'We, uh,').
       3) Snaps split timestamp to the actual audio waveform breath pause when waveform data is available!
     """
-    raw_zh = cue.get("zh") or ""
-    raw_en = cue.get("en") or ""
-    zh1, zh2, zh_tier, zh_ratio = _find_tiered_split_point(raw_zh, 0.5)
-    en1, en2, en_tier, en_ratio = _find_tiered_split_point(raw_en, 0.5)
-
-    # Guide the less-punctuated language using the stronger-punctuated language's split ratio!
-    if en_tier > zh_tier and raw_zh.strip():
-        zh1, zh2, _, zh_ratio = _find_tiered_split_point(raw_zh, en_ratio)
-    elif zh_tier > en_tier and raw_en.strip():
-        en1, en2, _, en_ratio = _find_tiered_split_point(raw_en, zh_ratio)
-
+    raw_zh = (cue.get("zh") or "").strip()
+    raw_en = (cue.get("en") or "").strip()
     start_ms = int(cue.get("start_ms", 0))
     end_ms = max(start_ms + 600, int(cue.get("end_ms", start_ms + 2000)))
     total_dur = end_ms - start_ms
 
+    # Optional neighbor-orphan reunion when invoked from row action with prev_cue / next_cue
+    en_turns = _extract_dual_speaker_turns(raw_en) if raw_en else None
+    zh_turns = _extract_dual_speaker_turns(raw_zh) if raw_zh else None
+    if return_meta and raw_zh and en_turns and len(en_turns) == 2 and not zh_turns:
+        et1, et2 = en_turns
+        clean_zh = _strip_leading_speaker_dash(raw_zh)
+        if isinstance(prev_cue, dict) and _is_clean_single_lang_orphan(prev_cue, "zh"):
+            if start_ms - int(prev_cue.get("end_ms", 0)) <= 900:
+                p_fixed = dict(prev_cue)
+                c_fixed = dict(cue)
+                p_fixed["en"] = et1
+                c_fixed["zh"] = clean_zh
+                c_fixed["en"] = et2
+                _repair_adjacent_cue_boundary(p_fixed, c_fixed)
+                return [c_fixed], {"repaired_prev": p_fixed, "inverted_warn": False}
+        if isinstance(next_cue, dict) and _is_clean_single_lang_orphan(next_cue, "zh"):
+            if int(next_cue.get("start_ms", 0)) - end_ms <= 900:
+                c_fixed = dict(cue)
+                n_fixed = dict(next_cue)
+                c_fixed["zh"] = clean_zh
+                c_fixed["en"] = et1
+                n_fixed["en"] = et2
+                _repair_adjacent_cue_boundary(c_fixed, n_fixed)
+                return [c_fixed], {"repaired_next": n_fixed, "inverted_warn": False}
+
+    pause_valleys = _extract_waveform_pause_valleys(start_ms, end_ms, waveform_hint)
+    zh1, zh2, en1, en2, is_inverted = _select_best_bilingual_split(
+        raw_zh, raw_en, pause_valleys=pause_valleys
+    )
+
     len1 = max(1, len(zh1) * 2 + len(en1))
     len2 = max(1, len(zh2) * 2 + len(en2))
-    ratio = max(0.20, min(0.80, len1 / (len1 + len2)))
+    ratio = max(0.18, min(0.82, len1 / (len1 + len2)))
 
     est_mid_ms = start_ms + int(round(total_dur * ratio))
     first_end_ms, second_start_ms = _snap_split_ms_to_waveform_valley(
@@ -2627,7 +3796,174 @@ def split_subtitle_cue_in_two(
     second["zh"] = zh2
     second["en"] = en2
 
+    if return_meta:
+        return [first, second], {"inverted_warn": is_inverted}
     return [first, second]
+
+
+def smart_split_long_subtitles(
+    subtitles: list[dict[str, Any]],
+    *,
+    zh_max: int = LONG_ZH_MAX_CHARS,
+    en_max: int = LONG_EN_MAX_CHARS,
+    min_cue_dur_ms: int = 1800,
+    min_part_dur_ms: int = 800,
+    split_dual: bool = True,
+    waveform: dict[str, Any] | None = None,
+    use_fast_anchor_hints: bool = True,
+    max_passes: int = 2,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """
+    Batch intelligent long-sentence splitter combining:
+      1) Asymmetric dual-speaker & neighbor-orphan self-healing
+      2) Linguistic chunking + bidirectional waveform breath-valley resonance
+      3) Cross-lingual semantic anchor alignment + clause-inversion immunity
+      4) Fast-speech & inverted-clause protection (leaving protected cues intact for
+         Spatial Syntactic Balanced Wrapping rather than creating flash/inverted cues)
+    """
+    if split_dual:
+        work, dual_st = split_dual_speaker_and_clean_dashes(
+            [dict(x) for x in subtitles],
+            split_dual=True,
+            min_split_dur_ms=1400,
+            waveform=waveform,
+        )
+    else:
+        work = [dict(x) for x in subtitles]
+        dual_st = {"split_count": 0, "orphan_dash_cleaned": 0}
+    split_count = dual_st["split_count"]
+    inverted_protected = 0
+    fast_protected = 0
+    already_protected_ids: set[int] = set()
+
+    for _pass in range(max(1, max_passes)):
+        cand_indices: list[int] = []
+        primary_en_halves: list[str] = []
+        cand_has_bi: list[bool] = []
+        cand_valleys: dict[int, list[tuple[float, float]]] = {}
+
+        for idx, row in enumerate(work):
+            if id(row) in already_protected_ids:
+                continue
+            if not is_overlong_cue(row, zh_max=zh_max, en_max=en_max):
+                continue
+            s_ms = int(row.get("start_ms", 0))
+            e_ms = int(row.get("end_ms", s_ms))
+            if e_ms - s_ms < min_cue_dur_ms:
+                fast_protected += 1
+                already_protected_ids.add(id(row))
+                continue
+
+            valleys = _extract_waveform_pause_valleys(s_ms, e_ms, waveform)
+            cand_valleys[idx] = valleys
+            cand_indices.append(idx)
+
+            zh_txt = (row.get("zh") or "").strip()
+            en_txt = (row.get("en") or "").strip()
+            if zh_txt and en_txt:
+                en_top = _rank_en_split_points(en_txt, target_ratio=0.5, pause_valleys=valleys, top_k=1)[0]
+                primary_en_halves.extend([en_top[2], en_top[3]])
+                cand_has_bi.append(True)
+            else:
+                cand_has_bi.append(False)
+
+        if not cand_indices:
+            break
+
+        hint_pairs: dict[int, tuple[str, str]] = {}
+        if use_fast_anchor_hints and primary_en_halves:
+            hints = _fetch_fast_zh_anchor_hints(primary_en_halves)
+            ptr = 0
+            for idx, is_bi in zip(cand_indices, cand_has_bi):
+                if is_bi:
+                    h1 = hints[ptr] if ptr < len(hints) else ""
+                    h2 = hints[ptr + 1] if ptr + 1 < len(hints) else ""
+                    hint_pairs[idx] = (h1, h2)
+                    ptr += 2
+
+        split_map: dict[int, tuple[dict[str, Any], dict[str, Any]]] = {}
+        for idx in cand_indices:
+            row = work[idx]
+            zh_txt = (row.get("zh") or "").strip()
+            en_txt = (row.get("en") or "").strip()
+            s_ms = int(row.get("start_ms", 0))
+            e_ms = int(row.get("end_ms", s_ms))
+            dur = e_ms - s_ms
+            valleys = cand_valleys.get(idx) or []
+            h1, h2 = hint_pairs.get(idx, ("", ""))
+
+            zh1, zh2, en1, en2, is_inverted = _select_best_bilingual_split(
+                zh_txt,
+                en_txt,
+                pause_valleys=valleys,
+                zh_hint_1=h1,
+                zh_hint_2=h2,
+            )
+
+            if is_inverted:
+                inverted_protected += 1
+                already_protected_ids.add(id(row))
+                continue
+
+            # Validate both resulting segments are substantial and genuinely shorten the long line
+            if en_txt and (len(en1.split()) < 2 or len(en2.split()) < 2):
+                fast_protected += 1
+                already_protected_ids.add(id(row))
+                continue
+            if zh_txt and not _extract_dual_speaker_turns(en_txt):
+                cjk_total = len(CJK_RE.findall(zh_txt))
+                # Never slice mid-word inside a compact <=16-char Chinese clause lacking any comma/space break!
+                if cjk_total <= 16 and not _has_multiple_zh_clauses(zh_txt):
+                    fast_protected += 1
+                    already_protected_ids.add(id(row))
+                    continue
+                if len(CJK_RE.findall(zh1)) < 2 or len(CJK_RE.findall(zh2)) < 2:
+                    fast_protected += 1
+                    already_protected_ids.add(id(row))
+                    continue
+
+            len1 = max(1, len(zh1) * 2 + len(en1))
+            len2 = max(1, len(zh2) * 2 + len(en2))
+            ratio = max(0.20, min(0.80, len1 / (len1 + len2)))
+            est_mid = s_ms + int(round(dur * ratio))
+            first_end, second_start = _snap_split_ms_to_waveform_valley(
+                s_ms, e_ms, est_mid, waveform
+            )
+
+            if first_end - s_ms < min_part_dur_ms or e_ms - second_start < min_part_dur_ms:
+                fast_protected += 1
+                already_protected_ids.add(id(row))
+                continue
+
+            c1 = dict(row)
+            c1["start_ms"], c1["end_ms"] = s_ms, first_end
+            c1["zh"], c1["en"] = zh1, en1
+
+            c2 = dict(row)
+            c2["start_ms"], c2["end_ms"] = second_start, e_ms
+            c2["zh"], c2["en"] = zh2, en2
+
+            split_map[idx] = (c1, c2)
+
+        if not split_map:
+            break
+
+        next_work: list[dict[str, Any]] = []
+        for idx, row in enumerate(work):
+            if idx in split_map:
+                next_work.extend(split_map[idx])
+                split_count += 1
+            else:
+                next_work.append(row)
+        work = next_work
+
+    return reindex_subtitles(work), {
+        "split_count": split_count,
+        "dual_split_count": dual_st["split_count"],
+        "orphan_dash_cleaned": dual_st["orphan_dash_cleaned"],
+        "inverted_protected": inverted_protected,
+        "fast_protected": fast_protected,
+    }
 
 
 def reindex_subtitles(subs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2817,6 +4153,80 @@ def _ass_fade(
     return f"\\fade({a1},{a2},{a3},0,{hold_start - start},{hold_end - start},{end - start})"
 
 
+def _estimate_text_px_width(txt: str, fsize: float, sx: float) -> float:
+    """Character-class aware pixel width estimate on a 1920x1080 ASS canvas."""
+    sx_factor = max(0.5, sx / 100.0)
+    w = 0.0
+    for ch in txt:
+        cp = ord(ch)
+        if cp > 0x2E7F:
+            w += fsize * sx_factor
+        elif ch in "ijlI1|.,:;!'` ":
+            w += fsize * 0.28 * sx_factor
+        elif ch in "mwMW@%&":
+            w += fsize * 0.72 * sx_factor
+        elif "A" <= ch <= "Z":
+            w += fsize * 0.58 * sx_factor
+        else:
+            w += fsize * 0.48 * sx_factor
+    return w
+
+
+def smart_wrap_subtitle_line(
+    txt: str,
+    fsize: float,
+    sx: float,
+    margin_lr: int,
+) -> tuple[str, int]:
+    """
+    Spatial Syntactic Balanced Wrapper for ASS / SUP export:
+      - Keeps normal lines on 1 crisp single line.
+      - When a line exceeds comfortable reading width (~1600px for Latin, ~1820px for CJK),
+        inserts explicit `\\N` at the optimal syntactic midpoint so libass / VSFilterMod
+        never stretches 90+ chars edge-to-edge or breaks inside 'with / Eric' or 'the / books',
+        and returns the exact visual line count so `top_mv` never has a phantom line gap!
+    """
+    clean = (txt or "").strip()
+    if not clean:
+        return "", 1
+
+    hard_avail_w = max(600.0, 1920.0 - margin_lr)
+    if "\\N" in clean or "\\n" in clean:
+        segs = [s.strip() for s in re.split(r"\\[Nn]", clean) if s.strip()]
+        if not segs:
+            return "", 1
+        total_ln = sum(
+            max(1, int(math.ceil(_estimate_text_px_width(seg, fsize, sx) / hard_avail_w)))
+            for seg in segs
+        )
+        return "\\N".join(segs), total_ln
+
+    is_cjk = has_cjk(clean)
+    comfort_w = min(hard_avail_w, 1820.0 if is_cjk else 1600.0)
+    est_w = _estimate_text_px_width(clean, fsize, sx)
+    if est_w <= comfort_w:
+        return clean, 1
+
+    l1, l2, _, _ = _find_tiered_split_point(clean, target_ratio=0.48)
+    if not l1 or not l2:
+        return clean, max(1, int(math.ceil(est_w / hard_avail_w)))
+
+    lines: list[str] = []
+    for half in (l1, l2):
+        if _estimate_text_px_width(half, fsize, sx) > hard_avail_w * 0.96:
+            sub1, sub2, _, _ = _find_tiered_split_point(half, target_ratio=0.5)
+            if sub1 and sub2:
+                lines.extend([sub1, sub2])
+                continue
+        lines.append(half)
+
+    total_ln = sum(
+        max(1, int(math.ceil(_estimate_text_px_width(seg, fsize, sx) / hard_avail_w)))
+        for seg in lines
+    )
+    return "\\N".join(lines), max(len(lines), total_ln)
+
+
 def export_ass(
     subtitles: list[dict[str, Any]],
     style: dict[str, Any],
@@ -2849,17 +4259,6 @@ def export_ass(
     def fmt_num(val: float) -> str:
         rounded = round(val, 2)
         return str(int(rounded)) if rounded == int(rounded) else f"{rounded:g}"
-
-    def estimate_wrapped_lines(txt: str, fsize: float, sx: float, margin_lr: int) -> int:
-        avail_w = max(600.0, 1920.0 - margin_lr)
-        width_est = 0.0
-        sx_factor = max(0.5, sx / 100.0)
-        for ch in txt:
-            if ord(ch) > 0x2E7F:
-                width_est += fsize * sx_factor
-            else:
-                width_est += fsize * 0.52 * sx_factor
-        return max(1, int(math.ceil(width_est / avail_w)))
 
     def box_outline(cfg: dict[str, Any]) -> float:
         """BorderStyle 3 draws the box padding-sized border around each text line."""
@@ -3005,42 +4404,45 @@ def export_ass(
         zh_grad_tag = "" if box_mode else build_ass_gradient_tag(zh_cfg.get("gradient"))
         en_grad_tag = "" if box_mode else build_ass_gradient_tag(en_cfg.get("gradient"))
 
+        zh_size_val = float(zh_cfg.get("size", 70))
+        en_size_val = float(en_cfg.get("size", 47))
+        zh_scale_x = float(zh_cfg.get("scale_x", 93))
+        en_scale_x = float(en_cfg.get("scale_x", 95))
+        zh_margin_lr = int(zh_cfg.get("margin_l", 10)) + int(zh_cfg.get("margin_r", 11))
+        en_margin_lr = int(en_cfg.get("margin_l", 15)) + int(en_cfg.get("margin_r", 15))
+
+        zh_wrapped, zh_lines = smart_wrap_subtitle_line(zh, zh_size_val, zh_scale_x, zh_margin_lr) if zh else ("", 1)
+        en_wrapped, en_lines = smart_wrap_subtitle_line(en, en_size_val, en_scale_x, en_margin_lr) if en else ("", 1)
+
         if lang_mode == "zh_only":
-            if not zh:
+            if not zh_wrapped:
                 continue
             zh_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, zh_grad_tag)
-            events.append(f"Dialogue: 0,{start_str},{end_str},{zh_style_name},,0,0,{zh_mv},,{zh_prefix}{zh}")
+            events.append(f"Dialogue: 0,{start_str},{end_str},{zh_style_name},,0,0,{zh_mv},,{zh_prefix}{zh_wrapped}")
         elif lang_mode == "en_only":
-            if not en:
+            if not en_wrapped:
                 continue
             en_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, en_grad_tag)
-            events.append(f"Dialogue: 0,{start_str},{end_str},{en_style_name},,0,0,{en_mv},,{en_prefix}{en}")
+            events.append(f"Dialogue: 0,{start_str},{end_str},{en_style_name},,0,0,{en_mv},,{en_prefix}{en_wrapped}")
         else:
-            if zh and en:
-                zh_size_val = float(zh_cfg.get("size", 70))
-                en_size_val = float(en_cfg.get("size", 47))
-                zh_scale_x = float(zh_cfg.get("scale_x", 93))
-                en_scale_x = float(en_cfg.get("scale_x", 95))
-                zh_margin_lr = int(zh_cfg.get("margin_l", 10)) + int(zh_cfg.get("margin_r", 11))
-                en_margin_lr = int(en_cfg.get("margin_l", 15)) + int(en_cfg.get("margin_r", 15))
+            if zh_wrapped and en_wrapped:
                 # Aegisub has no vertical line-spacing parameter (its “Spacing” is
                 # horizontal letter spacing), so `line_gap` is the visible gap between the
                 # two lines' ink.  The preview measures each line's ink padding for the
                 # fonts it draws with and passes it in; without that hint fall back to the
                 # old 0.75/0.86 font-ratio approximation, which targets the same distance.
                 if order == "zh_top":
-                    upper_text, lower_body = zh, en
+                    upper_text, lower_body = zh_wrapped, en_wrapped
                     upper_cfg, lower_cfg = zh_cfg, en_cfg
                     upper_grad, lower_grad = zh_grad_tag, en_grad_tag
                     upper_name, lower_name = zh_style_name, en_style_name
-                    lower_size, lower_scale_x, lower_margin_lr = en_size_val, en_scale_x, en_margin_lr
+                    lower_size, lower_lines = en_size_val, en_lines
                 else:
-                    upper_text, lower_body = en, zh
+                    upper_text, lower_body = en_wrapped, zh_wrapped
                     upper_cfg, lower_cfg = en_cfg, zh_cfg
                     upper_grad, lower_grad = en_grad_tag, zh_grad_tag
                     upper_name, lower_name = en_style_name, zh_style_name
-                    lower_size, lower_scale_x, lower_margin_lr = zh_size_val, zh_scale_x, zh_margin_lr
-                lower_lines = estimate_wrapped_lines(lower_body, lower_size, lower_scale_x, lower_margin_lr)
+                    lower_size, lower_lines = zh_size_val, zh_lines
                 if layout.get("line_gap_mode") == "ass_margin":
                     top_mv = zh_mv if order == "zh_top" else en_mv
                 elif box_mode:
@@ -3071,12 +4473,12 @@ def export_ass(
                 events.append(
                     f"Dialogue: 0,{start_str},{end_str},{lower_name},,0,0,{bot_mv},,{lower_prefix}{lower_body}"
                 )
-            elif zh:
+            elif zh_wrapped:
                 zh_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, zh_grad_tag)
-                events.append(f"Dialogue: 0,{start_str},{end_str},{zh_style_name},,0,0,{zh_mv},,{zh_prefix}{zh}")
-            elif en:
+                events.append(f"Dialogue: 0,{start_str},{end_str},{zh_style_name},,0,0,{zh_mv},,{zh_prefix}{zh_wrapped}")
+            elif en_wrapped:
                 en_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, en_grad_tag)
-                events.append(f"Dialogue: 0,{start_str},{end_str},{en_style_name},,0,0,{en_mv},,{en_prefix}{en}")
+                events.append(f"Dialogue: 0,{start_str},{end_str},{en_style_name},,0,0,{en_mv},,{en_prefix}{en_wrapped}")
 
     styles_text = "\n".join(style_lines)
     header = f"""[Script Info]

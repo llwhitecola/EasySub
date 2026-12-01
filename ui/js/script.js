@@ -54,7 +54,7 @@ function makeRow() {
     <div class="row-ops">
       <button type="button" tabindex="-1" data-act="pos" data-tip="切换：底部对白 / 顶部注释">${iconHtml("pin")}</button>
       <button type="button" tabindex="-1" data-act="trans" data-tip="智能补全：结合上下文翻译；断句孤行会和相邻句一起修复">${iconHtml("translate")}</button>
-      <button type="button" tabindex="-1" data-act="split" data-tip="按标点拆成两句">${iconHtml("split")}</button>
+      <button type="button" tabindex="-1" data-act="split" data-tip="智能拆成两句（对齐语法意群与声波气口）">${iconHtml("split")}</button>
       <button type="button" tabindex="-1" data-act="insert" data-tip="在下方插入一句">${iconHtml("plus")}</button>
       <button type="button" tabindex="-1" data-act="merge" data-tip="与下一句合并">${iconHtml("merge")}</button>
       <button type="button" tabindex="-1" data-act="del" data-tip="删除本句" class="danger">${iconHtml("trash")}</button>
