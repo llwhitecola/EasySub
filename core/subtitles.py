@@ -1524,6 +1524,86 @@ def merge_two_subtitles(
             cn_s, cn_e = int(cn_slice[0]["start_ms"]), int(cn_slice[-1]["end_ms"])
             en_s, en_e = int(en_slice[0]["start_ms"]), int(en_slice[-1]["end_ms"])
             pri_slice = cn_slice if cn_slice[0]["_origin"] == "pri" else en_slice
+
+            # Direct 1:2 / 2:1 speaker-turn pairing: when 1 cue has 2 `-` turns and the other track
+            # already split those exact 2 turns into 2 separate cues, pair them 1-to-1 preserving
+            # the 2-cue track's exact original frame timestamps!
+            if not is_top_plane and len(cn_slice) == 1 and len(en_slice) == 2:
+                zt_pair = _extract_dual_speaker_turns(cn_slice[0]["zh"])
+                if (
+                    zt_pair
+                    and len(zt_pair) == 2
+                    and not _extract_dual_speaker_turns(en_slice[0]["en"])
+                    and not _extract_dual_speaker_turns(en_slice[1]["en"])
+                ):
+                    e0, e1 = en_slice[0], en_slice[1]
+                    e0_s, e0_e = int(e0["start_ms"]), int(e0["end_ms"])
+                    e1_s, e1_e = int(e1["start_ms"]), int(e1["end_ms"])
+                    if time_base == "union":
+                        r0_s = min(cn_s, e0_s)
+                        r0_e = max(e0_e, r0_s + 200)
+                        r1_s = e1_s
+                        r1_e = max(cn_e, e1_e, r1_s + 200)
+                    elif time_base == "zh":
+                        r0_s = cn_s
+                        r0_e = max(cn_s + 200, min(cn_e - 200, e0_e))
+                        r1_s = max(r0_e + 1, e1_s)
+                        r1_e = max(cn_e, r1_s + 200)
+                    else:
+                        r0_s, r0_e = e0_s, max(e0_e, e0_s + 200)
+                        r1_s, r1_e = e1_s, max(e1_e, e1_s + 200)
+
+                    for (rs, re_ms, z_part, e_item) in (
+                        (r0_s, r0_e, zt_pair[0], e0),
+                        (r1_s, r1_e, zt_pair[1], e1),
+                    ):
+                        row_out = dict(pri_slice[0])
+                        row_out.pop("_origin", None)
+                        row_out["start_ms"] = rs
+                        row_out["end_ms"] = re_ms
+                        row_out["zh"] = z_part
+                        row_out["en"] = _strip_leading_speaker_dash(e_item["en"])
+                        plane_out.append(row_out)
+                    continue
+
+            if not is_top_plane and len(cn_slice) == 2 and len(en_slice) == 1:
+                et_pair = _extract_dual_speaker_turns(en_slice[0]["en"])
+                if (
+                    et_pair
+                    and len(et_pair) == 2
+                    and not _extract_dual_speaker_turns(cn_slice[0]["zh"])
+                    and not _extract_dual_speaker_turns(cn_slice[1]["zh"])
+                ):
+                    c0, c1 = cn_slice[0], cn_slice[1]
+                    c0_s, c0_e = int(c0["start_ms"]), int(c0["end_ms"])
+                    c1_s, c1_e = int(c1["start_ms"]), int(c1["end_ms"])
+                    if time_base == "union":
+                        r0_s = min(c0_s, en_s)
+                        r0_e = max(c0_e, r0_s + 200)
+                        r1_s = c1_s
+                        r1_e = max(c1_e, en_e, r1_s + 200)
+                    elif time_base == "en":
+                        r0_s = en_s
+                        r0_e = max(en_s + 200, min(en_e - 200, c0_e))
+                        r1_s = max(r0_e + 1, c1_s)
+                        r1_e = max(en_e, r1_s + 200)
+                    else:
+                        r0_s, r0_e = c0_s, max(c0_e, c0_s + 200)
+                        r1_s, r1_e = c1_s, max(c1_e, c1_s + 200)
+
+                    for (rs, re_ms, c_item, e_part) in (
+                        (r0_s, r0_e, c0, et_pair[0]),
+                        (r1_s, r1_e, c1, et_pair[1]),
+                    ):
+                        row_out = dict(pri_slice[0])
+                        row_out.pop("_origin", None)
+                        row_out["start_ms"] = rs
+                        row_out["end_ms"] = re_ms
+                        row_out["zh"] = _strip_leading_speaker_dash(c_item["zh"])
+                        row_out["en"] = e_part
+                        plane_out.append(row_out)
+                    continue
+
             pri_s, pri_e = int(pri_slice[0]["start_ms"]), int(pri_slice[-1]["end_ms"])
             ns, ne = _resolve_merged_times(cn_s, cn_e, en_s, en_e, time_base, pri_s, pri_e)
 
@@ -1810,7 +1890,8 @@ def clean_sdh_and_hearing_tags(
                 new_en = _SDH_INLINE_TAG_RE.sub(" ", en)
                 new_en = re.sub(r"[♪♫♬]+", " ", new_en)
                 new_en = re.sub(r"\s+", " ", new_en).strip()
-                # Clean orphan speaker hyphen if one half was an SDH tag like '- (gasps) - Run!' -> 'Run!'
+                # Clean orphan speaker hyphen if one half was an SDH tag like '- (gasps) - Run!' -> 'Run!' or 'No! - (grunts)' -> 'No!'
+                new_en = re.sub(r"\s+-(?![-\d])\s*$", "", new_en).strip()
                 if new_en.startswith("-") and " - " not in new_en[1:]:
                     new_en = re.sub(r"^-\s*", "", new_en).strip()
                 if is_pure_sdh_noise(new_en):
@@ -2294,7 +2375,7 @@ def _slice_waveform_for_cue(
 _OFFLINE_EN_ZH_ANCHORS: tuple[tuple[re.Pattern[str], tuple[str, ...], float], ...] = tuple(
     (re.compile(pat, re.IGNORECASE), zh_kws, w)
     for pat, zh_kws, w in (
-        (r"\b(?:yeah|yep|yes|uh-huh|sure|alright|exactly)\b", ("对", "是", "没错", "嗯", "好", "行", "当然"), 2.4),
+        (r"\b(?:yeah|yep|yes|uh-huh|sure|alright|right|exactly)\b", ("对", "是", "没错", "嗯", "好", "行", "当然"), 2.4),
         (r"\b(?:we|us|our|ours|ourselves|let's|we're|we've|we'll|we'd)\b", ("我们", "咱们"), 2.2),
         (r"\b(?:she|her|hers|herself|she's|she'll|she'd)\b", ("她",), 2.6),
         (r"\b(?:he|him|his|himself|he's|he'll|he'd)\b", ("他",), 2.2),
@@ -3089,16 +3170,26 @@ def _resolve_asymmetric_dual_turns(
         m1, p1 = _bilingual_clause_affinity(clean_single, t1, zh_hint_1)
         m2, p2 = _bilingual_clause_affinity(clean_single, t2, zh_hint_2)
         cjk_n = len(CJK_RE.findall(clean_single))
-        # Check if Chinese clearly translates ONLY turn 2 (missing turn 1)
-        if (m2 >= 2.0 and m1 < 0.8 and (p1 >= 1.8 or m2 >= m1 + 2.5)) or (
-            p1 >= 2.6 and m1 == 0.0 and m2 >= 1.4 and cjk_n <= max(18, int(len(t2) * 0.36))
-        ):
-            return "", clean_single, t1, t2
-        # Check if Chinese clearly translates ONLY turn 1 (missing turn 2)
-        if (m1 >= 2.0 and m2 < 0.8 and (p2 >= 1.8 or m1 >= m2 + 2.5)) or (
-            p2 >= 2.6 and m2 == 0.0 and m1 >= 1.4 and cjk_n <= max(18, int(len(t1) * 0.36))
-        ):
-            return clean_single, "", t1, t2
+        zh_cands_probe = _rank_zh_split_points(clean_single, target_ratio=0.5, top_k=3)
+        zh_has_two_clauses = any(
+            tier >= 1 and len(CJK_RE.findall(zl)) >= 3 and len(CJK_RE.findall(zr)) >= 3
+            for _, tier, zl, zr, _ in zh_cands_probe
+        )
+        # Only leave a turn empty if ZH lacks two substantial clauses OR explicitly contradicts one turn!
+        if not zh_has_two_clauses:
+            if (m2 >= 1.8 and m1 < 0.8) or (
+                p1 >= 2.2 and m1 == 0.0 and m2 >= 1.2 and cjk_n <= max(18, int(len(t2) * 0.36))
+            ):
+                return "", clean_single, t1, t2
+            if (m1 >= 1.8 and m2 < 0.8) or (
+                p2 >= 2.2 and m2 == 0.0 and m1 >= 1.2 and cjk_n <= max(18, int(len(t1) * 0.36))
+            ):
+                return clean_single, "", t1, t2
+        else:
+            if p1 >= 2.6 and m1 == 0.0 and m2 >= 3.2 and cjk_n <= 12:
+                return "", clean_single, t1, t2
+            if p2 >= 2.6 and m2 == 0.0 and m1 >= 3.2 and cjk_n <= 12:
+                return clean_single, "", t1, t2
 
         target_r = max(0.18, min(0.82, len(t1) / max(1.0, float(len(t1) + len(t2)))))
         cands = _rank_zh_split_points(clean_single, target_ratio=target_r, top_k=6)
@@ -3120,16 +3211,12 @@ def _resolve_asymmetric_dual_turns(
     # Mirror: ZH has 2 `-` speaker turns `[t1, t2]`, EN is single un-dashed string
     m1, _ = _bilingual_clause_affinity(t1, clean_single)
     m2, _ = _bilingual_clause_affinity(t2, clean_single)
-    # A single uninterrupted English clause cannot belong to two separate speakers simultaneously!
+    # Only leave one English side empty when `clean_single` is a SINGLE uninterrupted utterance!
+    # When `_has_multiple_en_utterances(clean_single)` is True (e.g. 'Just closed on a place with Brandy. As in Dr. Brandy?'),
+    # `clean_single` ALREADY contains both speakers' utterances and MUST be split across `(t1, t2)`!
     if not _has_multiple_en_utterances(clean_single):
         if m2 >= m1 + 1.5:
             return t1, t2, "", clean_single
-        return t1, t2, clean_single, ""
-
-    en_words = len(clean_single.split())
-    if m2 >= 2.0 and m1 < 0.8 and en_words <= max(14, len(t2) * 2):
-        return t1, t2, "", clean_single
-    if m1 >= 2.0 and m2 < 0.8 and en_words <= max(14, len(t1) * 2):
         return t1, t2, clean_single, ""
 
     target_r = max(0.18, min(0.82, len(t1) / max(1.0, float(len(t1) + len(t2)))))

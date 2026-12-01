@@ -438,6 +438,46 @@ def check_smart_long_split_and_balanced_wrap() -> None:
     assert split_stag[2]["zh"] == "对,我们约好下周要跟艾瑞克会面"
     assert split_stag[2]["en"] == "Yeah. We, uh, we have a meeting with Eric on the books for next week,"
 
+    # 3c) 00:13.26 regression: 1 dual-speaker ZH cue <-> 2 separate EN cues (both at merge & post-merge split!)
+    cn_dual_1 = [{"id": 1, "start_ms": 13_263, "end_ms": 16_432, "zh": "- 跟布兰蒂看好房子了 - 布兰蒂医师吗?", "en": ""}]
+    en_sep_2 = [
+        {"id": 1, "start_ms": 13_263, "end_ms": 15_097, "zh": "", "en": "Just closed on a place with Brandy."},
+        {"id": 2, "start_ms": 15_098, "end_ms": 16_432, "zh": "", "en": "As in Dr. Brandy?"},
+    ]
+    for tb in ("union", "zh", "en"):
+        m_a = merge_two_subtitles(cn_dual_1, en_sep_2, align_mode="time", time_base=tb)
+        m_b = merge_two_subtitles(en_sep_2, cn_dual_1, align_mode="time", time_base=tb)
+        assert m_a == m_b and len(m_a) == 2, f"Expected symmetric 2-cue direct pair for tb={tb}, got: {m_a} vs {m_b}"
+        assert m_a[0]["zh"] == "跟布兰蒂看好房子了" and m_a[0]["en"] == "Just closed on a place with Brandy."
+        assert m_a[1]["zh"] == "布兰蒂医师吗?" and m_a[1]["en"] == "As in Dr. Brandy?"
+    m_union = merge_two_subtitles(cn_dual_1, en_sep_2, align_mode="time", time_base="union")
+    assert m_union[0]["start_ms"] == 13_263 and m_union[0]["end_ms"] == 15_097
+    assert m_union[1]["start_ms"] == 15_098 and m_union[1]["end_ms"] == 16_432
+
+    # Even if already flattened onto 1 row before SmartFix, must NEVER blank out Turn 1's English!
+    pre_merged_21 = [
+        {
+            "id": 1,
+            "start_ms": 13_263,
+            "end_ms": 16_432,
+            "zh": "- 跟布兰蒂看好房子了 - 布兰蒂医师吗?",
+            "en": "Just closed on a place with Brandy. As in Dr. Brandy?",
+        },
+        {
+            "id": 2,
+            "start_ms": 515_473,
+            "end_ms": 518_100,
+            "zh": "- 放手,贱人 - 晚餐是我规划的,我们要留下来",
+            "en": "Let go, bitch. I planned this dinner. We are staying.",
+        },
+    ]
+    split_21, _ = split_dual_speaker_and_clean_dashes(pre_merged_21)
+    assert len(split_21) == 4, f"Expected 4 clean cues, got: {split_21}"
+    assert split_21[0]["zh"] == "跟布兰蒂看好房子了" and split_21[0]["en"] == "Just closed on a place with Brandy."
+    assert split_21[1]["zh"] == "布兰蒂医师吗?" and split_21[1]["en"] == "As in Dr. Brandy?"
+    assert split_21[2]["zh"] == "放手,贱人" and split_21[2]["en"] == "Let go, bitch."
+    assert split_21[3]["zh"] == "晚餐是我规划的,我们要留下来" and split_21[3]["en"] == "I planned this dinner. We are staying."
+
     # 4) Filler / stammer guard ('Yeah.', 'We, uh,') on long single-speaker cue
     filler_long = [
         {
