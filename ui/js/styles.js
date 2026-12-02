@@ -13,6 +13,8 @@ import { pause, seekTo } from "./player.js";
 
 const ZH_FONTS = [
   ["WenQuanYi Micro Hei", "文泉驿微米黑（美剧默认）"],
+  ["华文楷体", "华文楷体（CMCT 电影）"],
+  ["方正黑体简体", "方正黑体简体（人人经典）"],
   ["【嵐】蜘蛛体", "【嵐】蜘蛛体（歌词）"],
   ["Microsoft YaHei", "微软雅黑（清晰百搭）"],
   ["ZhunYuan", "准圆"],

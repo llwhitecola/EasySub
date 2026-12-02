@@ -146,16 +146,21 @@ def main() -> int:
 
     for preset in DEFAULT_PRESETS:
         style = copy.deepcopy(preset)
-        if style["id"] == "cinema_classic":
-            results.append(check_classic_bluray(style))
-        elif style.get("box_mode"):
+        if style.get("box_mode"):
             results.append(check_box(preset["name"] + " · 黑底盒", style, cue()))
         else:
             results.append(check_hint(preset["name"], style, cue(), HINT))
 
+    box_style = copy.deepcopy(DEFAULT_PRESETS[0])
+    box_style["box_mode"] = True
+    results.append(check_box("黑底盒模式", box_style, cue()))
+
     results.append(check_hint("默认模板 · 英文折行", copy.deepcopy(DEFAULT_PRESETS[0]), cue(en=LONG_EN), HINT))
     results.append(check_hint("默认模板 · 中文折行", copy.deepcopy(DEFAULT_PRESETS[0]), cue(zh=LONG_ZH), HINT))
-    results.append(check_hint("英语学习 · 英文在上", copy.deepcopy(DEFAULT_PRESETS[5]), cue(), HINT))
+
+    en_top_style = copy.deepcopy(DEFAULT_PRESETS[0])
+    en_top_style["order"] = "en_top"
+    results.append(check_hint("英文在上布局", copy.deepcopy(en_top_style), cue(), HINT))
 
     override = copy.deepcopy(DEFAULT_PRESETS[0])
     results.append(
@@ -173,9 +178,7 @@ def main() -> int:
     results.append(check_hint("负间距（-6）", negative, cue(), HINT))
 
     results.append(check_fallback("无预览提示 · 中文在上", copy.deepcopy(DEFAULT_PRESETS[0]), cue("你好", "Hi"), "zh_top"))
-
-    learner = copy.deepcopy(DEFAULT_PRESETS[5])
-    results.append(check_fallback("无预览提示 · 英文在上", learner, cue("你好", "Hi"), "en_top"))
+    results.append(check_fallback("无预览提示 · 英文在上", copy.deepcopy(en_top_style), cue("你好", "Hi"), "en_top"))
 
     ok = sum(results)
     print(f"\n{ok}/{len(results)} 项通过")
