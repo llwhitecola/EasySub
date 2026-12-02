@@ -1,87 +1,170 @@
-# EasySub · 傻瓜双语字幕工坊 (EasySub Studio)
+<div align="center">
 
-一款像 Aegisub 一样专业、但真正零门槛**“傻瓜式”**的中英双语字幕桌面客户端软件。无需背诵任何 `\fn`、`\3c`、`\blur`、`\r` 复杂特效代码，点点鼠标即可完成双语打轴、AI 听写翻译、美剧原盘级 `.ASS` 排版以及蓝光原盘 PGS (`.SUP`) 图形字幕压制。
+# EasySub Studio · 傻瓜双语字幕工坊
 
-## 核心特性
+**像 Aegisub 一样专业，真正零门槛的 Windows 中英双语字幕桌面工坊**
 
-- **🎨 一键影视级双语样式模板 & 歌词特效工坊（所见即所得）**
-  - 默认内置 **美剧双语原盘风**（`WenQuanYi Micro Hei` 银灰白 `#B7B7B7` 93% 窄字宽 + `ITCAvantGardePro-Demi` 暖沙金 `#C0A783` 95% 字宽 + `\blur2` 柔边羽化 + `YCbCr Matrix: None` 防 HDR/杜比视界偏色），另含经典蓝光、纪录片黑底沉浸盒、英语学习主英辅中、经典亮黄歌词与新海诚黄昏渐变歌词等 6 套快捷模板。「经典蓝光」沿用默认模板的中英间距，英文距底 20 px。行距按两行文字之间的可见空隙测量，以 1920×1080 脚本像素计。
-  - **歌词特效工坊（叙事中心制 v4.2）**：内置「创作引导（3问智能推荐）」「精细调节（5大母题 16 套电影导演美学包 + 22 款 MV 四角渐变色板 + 8 种节奏联动 `\t()` 动效 + 副字幕自动降亮 20% + HDR 压暗 + 审美冲突提醒）」与「字幕叙事美学手册」；支持一键扫描 `♪` 音符插曲行、指定句号区间、当前句或全片应用，ASS 原生输出 `\1vc` 四角渐变 + `\1c` 兜底，画布预览与蓝光 SUP 压制均完整渲染真渐变。
-  - 支持可视化独立微调中英文各自的字体、字号、颜色、描边、阴影、字宽比例与柔边强度，16:9 画面实时 1:1 预览。
-- **🖥️ 所见即所得的画面**
-  - 预览按 libass 的字体度量排版，位置与大小和导出文件一致；可直接在画面上拖动字幕调高度、双击改词。
-  - 跟随标注可为移动的路牌、招牌等添加中文。打开视频并暂停，在画面右上角点「跟随标注」，框选目标，输入文字和追踪时长。选中标注行，暂停在跑偏处，即可点「校正跟随位置」。追踪在本机运行，需要 FFmpeg。工程 JSON 保留可编辑的轨迹，ASS 保留播放时的动态位置。
-  - 选中一条对白或标注，再在「样式」面板切到「本句样式」，可套用模板或单独调整字体、颜色、字号等属性。清除本句样式即可恢复全局设置。工程 JSON 可继续编辑，ASS 保留播放时的字形、排版和歌词模板的淡入淡出。
-  - `Ctrl+K` 命令面板：搜功能、`#12` 跳句号、`1:30` 跳时间、搜台词。3000 句字幕也能满帧滚动与播放。
-- **⚡ 声波时间轴 + 边打字边打轴快捷键**
-  - 拖入音视频（`.mp4` / `.mkv` / `.mov` / `.avi` / `.mp3` / `.wav` 等）自动通过 FFmpeg 提取音频波形。
-  - 光标在文本框内打字时依然可直接按：`F2` 播放/暂停、`F3` 设为本句开始、`F4` 设为本句结束并自动跳下一句、`F5` 单句重播；也可直接在声波条上用鼠标拖拽字幕块微调时间。
-- **✨ AI 自动语音听写 + 双语互译**
-  - **语音识别**：内置免费离线 `Faster-Whisper` 模型（自动适配显卡/CPU 与国内镜像下载），同时支持 OpenAI 兼容语音转写接口。
-  - **双语翻译**：内置**免配置极速批量神经网络翻译**（无需 API Key 开箱即用），也支持配置 DeepSeek / OpenAI 等大模型结合上下文进行影视级精翻。
-- **🩺 一键智能精修**
-  - 先体检再修复：智能分割超长句（语法意群 + 声波气口 + 跨语锚点防倒装）、双人同轴与跨行错位对话拆句、断句孤行合并或 AI 切分、清除听障音效 (SDH) 与制作组署名、修平时间重叠、AI 补全漏译，一次完成且可整体撤销。
-- **🧠 AI 影视精翻 Agent**
-  - 六种内置人设与可微调提示词，三阶段全片术语自学习 + 上下文精翻；一键填入 DeepSeek / 硅基流动 / 通义千问 / OpenAI / Kimi / Ollama，可测试连接，配置自动保存在本机。
-  - 在「AI 听写与翻译 → TMDB 影视背景」填写 TMDB 读取令牌或 API Key，即可按视频文件名或单独导入的字幕文件名匹配电影和分集。匹配不明确时可选候选或手动搜索。剧情梗概、角色和 Wikidata 影片别名可作为精翻参考，你填写的术语仍优先。凭据保存在本机。
-- **🧲 智能双语合并与纯文本成轴**
-  - 导入已有双语 `.srt` / `.ass` 自动拆分中英两栏；支持将两份独立的单语字幕**按时间轴重叠智能对齐合并**；支持直接粘贴纯文本台词一键生成字幕行。
-- **💿 专业级 `.ASS` / `.SRT` 导出与蓝光原盘 `.SUP` (PGS) 压制**
-  - 导出 `1920x1080` 标准 `.ass`（采用主副样式 `{\r}` 内联重置，长句多行绝不发生中英文重叠）。
-  - 内置 **ASS 转蓝光 PGS (`.sup`) 图形字幕引擎**（支持 `1080p` / `4K UHD` / `720p` 与 `23.976`–`59.94 fps`、支持同屏顶部注释+底部双语双窗口 PGS 编码、支持本地 `.ass` 多选整季批量直转 `.sup`），让芝杜、Infuse、Plex、Jellyfin 与蓝光碟机无需安装字体也能 100% 还原字幕特效。
-  - 「蓝光 SUP 压制」默认使用 libass。歌词等带 `\1vc` 的 ASS 可改选 **VSFilterMod · AviSynth+**，并在同一窗口选择 `VSFilterMod.dll`。当前字幕与批量 ASS 转换都支持切换。Windows 需安装 [AviSynth+](https://github.com/AviSynth/AviSynthPlus/releases)，并准备支持 AviSynth 输入的 FFmpeg 和 [VSFilterMod 插件](https://github.com/Selur/VSFilterMod/releases/tag/v5.4.0)（可从 Windows x64 wheel 中解压 DLL）。三者须使用相同位数。SUP 每个字幕区间输出一张静态图，保留逐帧位移、淡入淡出等动效时请使用 ASS。
+[![Latest Release](https://img.shields.io/github/v/release/llwhitecola/EasySub?style=flat-square&color=blue)](https://github.com/llwhitecola/EasySub/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=flat-square&logo=windows)](https://github.com/llwhitecola/EasySub/releases/latest)
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](requirements.txt)
+[![Build & Release](https://img.shields.io/github/actions/workflow/status/llwhitecola/EasySub/release.yml?style=flat-square&label=Release%20CI)](https://github.com/llwhitecola/EasySub/actions)
+
+无需背诵 `\fn`、`\3c`、`\blur`、`\r` 等复杂 ASS 代码，点点鼠标即可完成<br/>
+**声波打轴 · AI 听写精翻 · 字幕组原盘级 `.ASS` 排版 · 蓝光原盘 PGS (`.SUP`) 图形字幕压制**
+
+[⬇️ 下载最新单文件 EXE](https://github.com/llwhitecola/EasySub/releases/latest) · [✨ 核心特性](#核心特性) · [🎨 内置字幕组预设](#内置字幕组双语预设) · [⌨️ 打轴快捷键](#常用快捷键) · [🛠️ 源码运行与打包](#源码运行与打包)
+
+</div>
 
 ---
 
-## 环境要求与快速运行
+## 快速开始
 
-1. 系统已安装 **Python 3.10+** 与 **FFmpeg**（需加入系统环境变量 `PATH`）。
-2. 安装依赖：
+### 方式一：直接下载开箱即用（推荐）
+
+前往 [GitHub Releases](https://github.com/llwhitecola/EasySub/releases/latest) 下载最新的 `EasySubStudio-v*.exe`，**单文件免安装**，双击即可运行。
+
+> **可选依赖**：如需声波时间轴、视频跟随标注或蓝光 `.SUP` 压制，请确保本机已安装 [FFmpeg](https://ffmpeg.org/download.html) 并加入系统环境变量 `PATH`。
+
+### 方式二：从源码运行
+
+1. 安装 **Python 3.10+** 与 **FFmpeg**（加入 `PATH`）。
+2. 安装依赖并启动：
    ```bash
    pip install -r requirements.txt
-   ```
-3. 启动桌面客户端：
-   ```bash
    python app.py
    ```
-   （Windows 下也可直接双击 `启动双语字幕工坊.bat` 无控制台黑框启动。）
+   Windows 下也可直接双击 `启动双语字幕工坊.bat` 无控制台黑框启动。
 
-## 打包独立单文件 `.exe`
+---
 
-需要 Python 3.12（依赖版本是按它固定的）：
+## 内置字幕组双语预设
+
+软件内置 **6 套** 1920×1080 标准双语模板，全部按两行文字之间的**可见像素空隙**计算行距，并默认配置 `YCbCr Matrix: None` 防止 HDR / 杜比视界偏色：
+
+| 预设名称 | 中文样式 | 英文样式 | 风格定位 |
+| :--- | :--- | :--- | :--- |
+| **美剧双语经典 (默认)** | `WenQuanYi Micro Hei` 银灰白 `#B7B7B7` · 93% 窄字宽 | `ITCAvantGardePro-Demi` 暖沙金 `#C0A783` · 95% 字宽 | 原盘级美剧双语风，`\blur2` 柔边羽化 |
+| **人人影视 · 经典蓝边** | `方正黑体简体` 粗体纯白 `#FFFFFF` · 深海蓝描边 `#00336C` | `Cronos Pro` 粗体暖亮黄 `#FFE84D` | 黄金年代美剧情怀，高辨识度蓝边 |
+| **CMCT · 蓝光电影** | `华文楷体` 柔灰白 `#E0E0E0` · 极细暗边 `#00050D` | `Cronos Pro` 柠檬黄 `#F3F13C` | 1:1 还原 CMCT 蓝光原盘对白，`\blur3` 柔光 |
+| **破烂熊 · 柔圆英美剧** | `ZhunYuan` 柔白 `#F2F2F2` · 细黑边 | `Trebuchet MS` 浅灰 `#D8D8D8` | 克制温和、不抢画面质感 |
+| **FIX 字幕侠 · 锐利高清** | `Source Han Sans CN` 粗体纯白 `#FFFFFF` | `Segoe UI` 浅灰白 `#E0E0E0` | 利落细黑边低阴影，现代高清压制风 |
+| **圣城 SCG · 蓝边宋体** | `SimSun` 粗体柔白 `#EFEFEF` · 湛蓝描边与半透明蓝影 `#0080FF` | `Arial` 粗体柔白 `#EFEFEF` · 黑色细描边 | 1:1 还原经典圣城家园 SCG 美剧双语 |
+
+> 支持独立可视化微调中英文的字体、字号、颜色、描边、阴影、字宽比例与柔边强度，也可针对单句切换「本句样式」并另存自定义模板。
+
+---
+
+## 核心特性
+
+### 🎨 所见即所得画面 & 歌词特效工坊
+- **libass 同源度量预览**：16:9 实时 1:1 渲染，预览位置与字号与导出文件一致；支持直接在画面上**拖动字幕调高度、双击改词**。
+- **动态跟随标注**：暂停视频点右上角「跟随标注」，框选移动的路牌/招牌即可本机自动追踪位置，跑偏处可随时「校正跟随位置」；工程 JSON 保留可编辑轨迹，ASS 导出动态位移。
+- **歌词特效工坊（叙事中心制 v4.2）**：
+  - 内置「创作引导（3 问智能推荐）」「精细调节（5 大母题 16 套电影导演美学包 + 22 款 MV 四角渐变色板 + 8 种节奏联动 `\t()` 动效 + 副字幕自动降亮 20% + HDR 压暗 + 审美冲突提醒）」与「字幕叙事美学手册」。
+  - 一键扫描 `♪` 音符插曲行、指定句号区间、当前句或全片应用；ASS 原生输出 `\1vc` 四角渐变 + `\1c` 兜底，画布预览与蓝光 SUP 压制均可呈现真渐变。
+
+### ⚡ 声波时间轴 & 流畅编辑体验
+- **自动提取音频波形**：拖入 `.mp4` / `.mkv` / `.mov` / `.avi` / `.mp3` / `.wav` 等音视频文件，通过 FFmpeg 自动生成声波时间轴，支持鼠标拖拽字幕块微调起止时间。
+- **大字幕满帧流畅**：虚拟列表渲染，3000+ 句字幕依然满帧滚动与播放；`Ctrl+K` 命令面板支持搜功能、`#12` 跳句号、`1:30` 跳时间、全局搜台词。
+
+### ✨ AI 听写翻译 & TMDB 影视背景
+- **离线/在线语音听写**：内置免费离线 `Faster-Whisper`（自动适配显卡/CPU 与国内镜像下载），同时支持 OpenAI 兼容语音转写接口。
+- **免配置批量翻译 + 影视精翻 Agent**：
+  - 内置免配置神经网络翻译，无需 API Key 开箱即用。
+  - 支持 DeepSeek / 硅基流动 / 通义千问 / OpenAI / Kimi / Ollama 等大模型，提供 6 种内置译者人设、三阶段全片术语自学习与上下文精翻，支持一键测试连接。
+- **TMDB 影视背景联动**：填写 TMDB 读取令牌或 API Key 后，自动按视频或字幕文件名匹配影片与分集，将剧情梗概、角色表与 Wikidata 别名作为精翻参考（自定义术语表始终优先）。
+
+### 🩺 一键智能精修 & 增强双语合轴
+- **先体检再修复（支持整体撤销）**：
+  - **智能分割长句**：结合语法意群、声波换气低谷与跨语词义锚点精准切分超长句，自动拦截英汉倒装与过短闪屏句。
+  - **空域语法平衡折行**：预览与 `.ASS` / `.SUP` 导出同源折行，对不宜拆轴的偏长句自动在最佳语法边界插入 `\N` 折为平衡双行。
+  - **双人对话自愈**：支持 1:2 / 2:1 双人对话合轴精确直配、单侧双人多句拆配防丢词、跨行错位交接自愈，并自动隔离未翻译的 `♪` 背景歌词行。
+  - **一键清洗**：清除听障音效（SDH）、行尾孤立破折号与制作组署名，零残留修平时间重叠，AI 自动补全漏译。
+- **多源导入合并**：导入已有双语 `.srt` / `.ass` / `.vtt` 自动拆分中英两栏；两份独立单语字幕按时间轴重叠智能对齐合并；支持粘贴纯文本一键成轴。
+
+### 💿 专业 `.ASS` / `.SRT` 导出 & 蓝光 `.SUP` (PGS) 压制
+- **标准 `.ASS` 导出**：`1920×1080` 标准脚本，长句多行绝不发生中英文重叠。
+- **蓝光原盘 `.SUP` (PGS) 图形字幕引擎**：支持 `1080p` / `4K UHD` / `720p`、`23.976`–`59.94 fps`、顶部注释 + 底部双语双窗口 PGS 编码，并支持本地 `.ass` 整季批量直转 `.sup`，让芝杜、Infuse、Plex、Jellyfin 与蓝光碟机**无需安装字体即可 100% 还原特效**。
+
+<details>
+<summary>📌 展开查看：带 <code>\1vc</code> 四角渐变歌词压制 SUP 的 VSFilterMod 配置说明</summary>
+
+「蓝光 SUP 压制」默认使用 `libass`。如需在 `.SUP` 中渲染带 `\1vc` 四角渐变的歌词特效，可在同一导出窗口将渲染器切换为 **VSFilterMod · AviSynth+** 并选择 `VSFilterMod.dll`（当前字幕与批量 ASS 转换均支持）：
+
+1. 安装 [AviSynth+](https://github.com/AviSynth/AviSynthPlus/releases)
+2. 准备支持 AviSynth 输入的 FFmpeg
+3. 下载 [VSFilterMod 插件](https://github.com/Selur/VSFilterMod/releases/tag/v5.4.0)（可从 Windows x64 wheel 中解压 `VSFilterMod.dll`）
+4. 以上三者须保持相同架构位数（均为 x64）
+
+> 注：PGS (`.sup`) 每个字幕区间输出静态位图，如需保留逐帧位移或淡入淡出动效请直接导出 `.ass`。
+
+</details>
+
+---
+
+## 常用快捷键
+
+光标在台词输入框内打字时，打轴快捷键依然可直接生效：
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `F2` | 播放 / 暂停 |
+| `F3` | 设为本句开始时间 |
+| `F4` | 设为本句结束时间并自动跳下一句 |
+| `F5` | 单句循环 / 重播 |
+| `Ctrl + K` | 打开命令面板（搜功能、`#12` 跳句号、`1:30` 跳时间、搜台词） |
+
+---
+
+## 源码运行与打包
+
+### 打包独立单文件 `.exe`
+
+需要 **Python 3.12**（`requirements-build.txt` 按此版本锁定依赖）：
 
 ```bash
 pip install -r requirements-build.txt
-python tools/build_exe.py 1.8.0
-python tools/smoke_test.py dist/EasySubStudio-v1.8.0.exe
+python tools/build_exe.py 1.9.11
+python tools/smoke_test.py dist/EasySubStudio-v1.9.11.exe
 ```
 
-第三条会启动 exe 检查一遍再自动关掉，数据写在临时目录。
+> `smoke_test.py` 会自动拉起刚编好的 exe 检查窗口就绪、版本号、后端模板、内置字体、字幕处理与正常退出，所有测试数据均写入临时目录。
 
-## 发布新版本
+### 触发 GitHub Actions 自动发版
 
-1. 写更新说明 `release-notes/v1.8.0.md`：第一行 `# 标题` 是 Release 标题，其余是正文。下载说明和 SHA-256 会自动加上。不写也可以，会用提交记录代替。
-2. 提交到 `main`，然后推标签：
-
+1. 在 `release-notes/` 下新增对应版本的更新说明（如 `release-notes/v1.9.11.md`，首行 `# 标题` 作为 Release 标题，下载说明与 SHA-256 会自动附带）。
+2. 提交到 `main` 并推送版本标签：
    ```bash
-   git tag v1.8.0
-   git push origin v1.8.0
+   git tag v1.9.11
+   git push origin v1.9.11
    ```
+   GitHub Actions 会自动在 Windows Runner 上打包并执行烟雾测试，全部通过后自动创建 Release 并上传 `.exe`；带后缀的标签（如 `v1.9.11-beta1`）会自动标记为 Pre-release。
+3. 如需先演练，可将分支推送至 `ci/*`：执行完整构建与草稿发布核对，随后自动删除草稿。
 
-GitHub Actions 会打包、试运行，通过后建好 Release 并上传 exe；试运行不通过就不会发布。进度在仓库的 **Actions** 页面。`v1.8.0-beta1` 这样带后缀的标签会发布为预发布版。
+---
 
-想先演练，把改动推到 `ci/` 开头的分支：步骤相同，但只建草稿并在核对后删除。
+<details>
+<summary>📂 展开查看：项目目录结构与本地回归测试</summary>
 
-## 目录结构
+### 目录结构
+- `app.py`：桌面端窗口容器（`pywebview` Edge WebView2）、后台预热、本地 `Range` 视频流服务与原生文件对话框桥接
+- `core/subtitles.py`：SRT/ASS/VTT/TXT 解析、中英拆分、增强双语合轴、标点清洗、智能拆句、平衡折行、6 套字幕组预设与 ASS/SRT 导出引擎
+- `core/lyrics_fx.py`：歌词特效工坊后端引擎（`\1vc` 四角渐变与节奏 `\t()` 动效标签生成）
+- `core/media_ai.py`：FFmpeg 声波峰值提取、离线 Faster-Whisper 语音识别、专有名词锁定与多引擎双语翻译服务
+- `core/motion.py`：视频目标动态追踪与跟随标注轨迹插值
+- `core/sup_export.py`：`libass` / `VSFilterMod` 透明渲染 + 8-bit RGBA 调色板量化 + 蓝光 HDMV PGS (`.sup`) 双窗口编码器
+- `core/tmdb.py`：TMDB / Wikidata 影片信息与角色表检索
+- `core/windows_ass_fonts.py`：Windows 本机字体枚举与 ASS 字体回退匹配
+- `ui/`：原生 ES 模块前端（无构建步骤），含 `index.html`、`css/`（浅/深色与四套氛围色变量）、`js/`（状态管理、libass 对齐预览、声波时间轴、虚拟台词表、歌词工坊、命令面板）与 `fonts/`（思源黑体/宋体界面子集，SIL OFL 1.1）
+- `tools/`：打包（`build_exe.py`）、exe 烟雾测试（`smoke_test.py`）、发布说明生成（`release_notes.py`）与本地回归脚本（`check_layout.py` / `check_merge.py` / `check_sup.py` / `check_tmdb.py`）
+- `release-notes/`：各版本更新日志
+- `.github/workflows/release.yml`：标签触发自动打包、试运行与 Release 发布工作流
 
-- `app.py`：桌面端窗口容器（`pywebview` Edge WebView2）、懒加载后台预热、本地 `Range` 视频流服务器与原生文件对话框桥接
-- `core/subtitles.py`：SRT/ASS/VTT/TXT 解析、中英智能拆分、v4.1 增强双语合轴、美剧标点清洗、智能拆句与 ASS/SRT 导出引擎
-- `core/media_ai.py`：FFmpeg 声波峰值提取、无 PyAV 轻量离线 Faster-Whisper 语音识别、专有名词锁定与多引擎双语翻译服务
-- `core/sup_export.py`：`libass` 矢量透明渲染 + 8-bit RGBA 调色板量化 + 蓝光 HDMV PGS (`.sup`) RLE 双窗口编码器
-- `ui/index.html`：桌面界面骨架与图标
-- `ui/css/`：设计变量（`tokens.css`）与各区域样式；浅色 / 深色、四套氛围色都从同一组变量派生
-- `ui/js/`：原生 ES 模块，无需构建。`store.js` 状态与撤销、`subs-render.js` 与 libass 对齐的字幕预览、`timeline.js` 时间轴、`script.js` 虚拟台词列表、`palette.js` 命令面板
-- `ui/fonts/`：界面用的思源黑体 / 思源宋体子集（SIL OFL 1.1，见 `OFL.txt`）
-- `tools/`：打包（`build_exe.py`）、exe 试运行检查（`smoke_test.py`）、发布说明生成（`release_notes.py`）
-- `release-notes/`：每个版本的更新说明，发布时自动填进 Release
-- `.github/workflows/release.yml`：推版本标签后自动打包、试运行、发布
+### 本地回归检查
+```bash
+python tools/check_layout.py   # 字幕预设行距、折行与 ASS 导出校验
+python tools/check_merge.py    # 双语合轴、双人拆句与智能精修校验
+```
+
+</details>
