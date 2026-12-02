@@ -57,11 +57,11 @@ const OFFLINE_PRESETS = [
     en: { style_name: "FIX-Eng", font: "Segoe UI", size: 42, color: "#E0E0E0", secondary_color: "#000000", outline_color: "#000000", back_color: "#000000", back_opacity: 0.45, outline: 1.4, shadow: 0.5, scale_x: 100, margin_l: 12, margin_r: 12, bold: false, italic: false },
   },
   {
-    id: "netflix_minimal", name: "Netflix · 流媒体极简", desc: "微软雅黑柔白中文 + Arial 柔灰英文，极细描边配柔和投影，长时追剧护眼耐看",
-    order: "zh_top", margin_v: 24, line_gap: DEFAULT_STYLE.line_gap, blur: 0.5, ycbcr_matrix: "None",
+    id: "scg_blue_song", name: "圣城 SCG · 蓝边宋体", desc: "粗体宋体柔白中文配湛蓝描边与蓝影 + Arial 粗体柔白英文，经典圣城家园美剧风",
+    order: "zh_top", margin_v: 14, line_gap: DEFAULT_STYLE.line_gap, blur: 0, ycbcr_matrix: "None",
     box_mode: false, box_color: "#000000", box_opacity: 0.55,
-    zh: { style_name: "NF-Chs", font: "Microsoft YaHei", size: 62, color: "#F8F8F8", secondary_color: "#000000", outline_color: "#000000", back_color: "#000000", back_opacity: 0.65, outline: 1.2, shadow: 1.6, scale_x: 100, margin_l: 16, margin_r: 16, bold: false, italic: false },
-    en: { style_name: "NF-Eng", font: "Arial", size: 40, color: "#E5E5E5", secondary_color: "#000000", outline_color: "#000000", back_color: "#000000", back_opacity: 0.65, outline: 1.0, shadow: 1.4, scale_x: 100, margin_l: 16, margin_r: 16, bold: false, italic: false },
+    zh: { style_name: "SCG-Chs", font: "SimSun", size: 66, color: "#EFEFEF", secondary_color: "#000000", outline_color: "#0080FF", back_color: "#0080FF", back_opacity: 0.69, outline: 1.5, shadow: 2.5, scale_x: 100, margin_l: 30, margin_r: 30, bold: true, italic: false },
+    en: { style_name: "SCG-Eng", font: "Arial", size: 51, color: "#EFEFEF", secondary_color: "#000000", outline_color: "#000000", back_color: "#0F0F0F", back_opacity: 1.0, outline: 1.2, shadow: 0.0, scale_x: 100, margin_l: 30, margin_r: 30, bold: true, italic: false },
   },
 ];
 
