@@ -40,16 +40,16 @@
 
 ## 内置字幕组双语预设
 
-软件内置 **6 套** 1920×1080 标准双语模板，全部按两行文字之间的**可见像素空隙**计算行距，并默认配置 `YCbCr Matrix: None` 防止 HDR / 杜比视界偏色：
+软件内置 **6 套** 1920×1080 标准双语模板，全部按两行文字之间的**可见像素空隙**计算行距，并默认配置 `YCbCr Matrix: None` 防止 HDR / 杜比视界偏色。以下均为 `export_ass` 导出后由 `libass` 在 1080p 画布下的**真实渲染截图**：
 
-| 预设名称 | 中文样式 | 英文样式 | 风格定位 |
-| :--- | :--- | :--- | :--- |
-| **美剧双语经典 (默认)** | `WenQuanYi Micro Hei` 银灰白 `#B7B7B7` · 93% 窄字宽 | `ITCAvantGardePro-Demi` 暖沙金 `#C0A783` · 95% 字宽 | 原盘级美剧双语风，`\blur2` 柔边羽化 |
-| **人人影视 · 经典蓝边** | `方正黑体简体` 粗体纯白 `#FFFFFF` · 深海蓝描边 `#00336C` | `Cronos Pro` 粗体暖亮黄 `#FFE84D` | 黄金年代美剧情怀，高辨识度蓝边 |
-| **CMCT · 蓝光电影** | `华文楷体` 柔灰白 `#E0E0E0` · 极细暗边 `#00050D` | `Cronos Pro` 柠檬黄 `#F3F13C` | 1:1 还原 CMCT 蓝光原盘对白，`\blur3` 柔光 |
-| **破烂熊 · 柔圆英美剧** | `ZhunYuan` 柔白 `#F2F2F2` · 细黑边 | `Trebuchet MS` 浅灰 `#D8D8D8` | 克制温和、不抢画面质感 |
-| **FIX 字幕侠 · 锐利高清** | `Source Han Sans CN` 粗体纯白 `#FFFFFF` | `Segoe UI` 浅灰白 `#E0E0E0` | 利落细黑边低阴影，现代高清压制风 |
-| **圣城 SCG · 蓝边宋体** | `SimSun` 粗体柔白 `#EFEFEF` · 湛蓝描边与半透明蓝影 `#0080FF` | `Arial` 粗体柔白 `#EFEFEF` · 黑色细描边 | 1:1 还原经典圣城家园 SCG 美剧双语 |
+| 预设风格 | 1080p 真实渲染效果 |
+| :--- | :--- |
+| **美剧双语经典 (默认)**<br/>`WenQuanYi Micro Hei` 银灰白 `#B7B7B7`<br/>`ITCAvantGardePro-Demi` 暖沙金 `#C0A783`<br/>`\blur2` 柔边羽化 | ![美剧双语经典](docs/presets/us_drama_default.png) |
+| **人人影视 · 经典蓝边**<br/>`方正黑体简体` 粗体纯白 + 深海蓝描边 `#00336C`<br/>`Cronos Pro` 粗体暖亮黄 `#FFE84D` | ![人人影视 · 经典蓝边](docs/presets/yyets_classic_blue.png) |
+| **CMCT · 蓝光电影**<br/>`华文楷体` 柔灰白 `#E0E0E0` + 极细暗边<br/>`Cronos Pro` 柠檬黄 `#F3F13C` · `\blur3` 柔光 | ![CMCT · 蓝光电影](docs/presets/cmct_bluray_movie.png) |
+| **破烂熊 · 柔圆英美剧**<br/>`ZhunYuan` 柔白 `#F2F2F2`<br/>`Trebuchet MS` 浅灰 `#D8D8D8` | ![破烂熊 · 柔圆英美剧](docs/presets/ragbear_round.png) |
+| **FIX 字幕侠 · 锐利高清**<br/>`Source Han Sans CN` 粗体纯白 `#FFFFFF`<br/>`Segoe UI` 浅灰白 `#E0E0E0` | ![FIX 字幕侠 · 锐利高清](docs/presets/fix_hd_clean.png) |
+| **圣城 SCG · 蓝边宋体**<br/>`SimSun` 粗体柔白 + 湛蓝描边与蓝影 `#0080FF`<br/>`Arial` 粗体柔白 `#EFEFEF` | ![圣城 SCG · 蓝边宋体](docs/presets/scg_blue_song.png) |
 
 > 支持独立可视化微调中英文的字体、字号、颜色、描边、阴影、字宽比例与柔边强度，也可针对单句切换「本句样式」并另存自定义模板。
 
