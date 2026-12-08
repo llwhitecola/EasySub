@@ -1014,7 +1014,16 @@ _SDH_FULL_LINE_RE = re.compile(
     r"^[\s♪♫♬\-\–\—]*(?:[\(\[（【][^)\]）】]*[\)\]）】][\s♪♫♬\-\–\—]*)+$"
 )
 _SDH_INLINE_TAG_RE = re.compile(r"[\(\[][^)\]]{1,70}[\)\]]")
+# English CC/SDH ALLCAPS speaker prefixes like "TOSCA: ...", "BUCK : ...", "SWAT LEADER: ...",
+# or mid-line speaker switches like "Mama! GIRL: Fireworks!"
+_SDH_SPEAKER_LEAD_RE = re.compile(
+    r"^((?:-\s*)?)(?=[A-Z0-9 .'\-]*[A-Z]{2})(?:[A-Z][A-Z0-9.'\-]{0,18}(?:\s+[A-Z0-9.'\-]{1,12}){0,2})(?<!\.)\s*:\s+"
+)
+_SDH_SPEAKER_INLINE_RE = re.compile(
+    r"(?<=[.!?…\"])\s+(?=[A-Z0-9 .'\-]*[A-Z]{2})(?:[A-Z][A-Z0-9.'\-]{0,18}(?:\s+[A-Z0-9.'\-]{1,12}){0,2})(?<!\.)\s*:\s+"
+)
 _FOREIGN_LANG_PREFIX_RE = re.compile(r"^[（\(【\[].{1,8}语[）\)】\]]")
+_ZH_SCENE_NOTE_RE = re.compile(r"^[\(（【\[][^\)）】\]]{2,40}[\)）】\]]$")
 
 _SDH_ACOUSTIC_EN_RE = re.compile(
     r"\b(?:sigh\w*|grunt\w*|groan\w*|gasp\w*|pant\w*|laugh\w*|chuckl\w*|giggl\w*|snicker\w*|"
@@ -1041,7 +1050,7 @@ _CREDITS_ZH_RE = re.compile(
     r"(?:字幕组|压制组|译制组|翻译组|特效组|仅供[^。！？\n]{0,14}(?:交流|学习|试看)|"
     r"严禁(?:商用|转载|用于商业)|禁止(?:商用|用于商业)|商业用途|本字幕由|原创翻译|双语字幕制作|"
     r"关注(?:微信|公众号|微博)|(?:时间轴|压制|后期|校对|总监|监制|统筹|听译|片源|美工|特效)\s*[:：]\s*\S|"
-    r"^\s*(?:翻译|译制|听译|轴|鸣谢)\s*[:：]\s*[^。！？?!\n]{1,36}$|"
+    r"^\s*(?:字幕)?(?:翻译|译制|听译|校对|制作|轴|鸣谢)\s*[:：]\s*[^。！？?!\n]{1,36}$|"
     r"翻译\s*[:：].*(?:校对|时间轴|后期|压制|监制|总监|@))"
 )
 _CREDITS_EN_RE = re.compile(
@@ -1101,6 +1110,24 @@ def is_foreign_lang_annotated(zh_text: str) -> bool:
     return bool(_FOREIGN_LANG_PREFIX_RE.search((zh_text or "").strip()))
 
 
+def _is_zh_scene_note(text: str) -> bool:
+    """Detect parenthesized Chinese on-screen scene/location notes like '(韦斯特蒙社区医院)'."""
+    t = (text or "").strip()
+    return bool(t and _ZH_SCENE_NOTE_RE.match(t) and has_cjk(t) and not _FOREIGN_LANG_PREFIX_RE.match(t))
+
+
+def _is_en_spoken_dialogue_not_note(text: str) -> bool:
+    """True when English text looks like normal spoken dialogue rather than a bracketed/title-case card."""
+    t = (text or "").strip()
+    if not t or re.fullmatch(r"[\(\[][^)\]]+[\)\]]", t):
+        return False
+    words = re.findall(r"[A-Za-z][A-Za-z']*", t)
+    if len(words) < 3:
+        return False
+    lower_words = [w for w in words if w.islower()]
+    return len(lower_words) >= 2
+
+
 def _join_merged_slice_texts(texts: list[str]) -> str:
     parts = [t.strip() for t in texts if t and t.strip()]
     if not parts:
@@ -1131,6 +1158,13 @@ def _score_pair_slice(
     overlap = min(c_e, e_e) - max(c_s, e_s)
     dur_c = max(1, c_e - c_s)
     dur_e = max(1, e_e - e_s)
+
+    # Never pair a standalone parenthesized Chinese scene/location card like '(警监办公室 杰西卡·科尔特斯)'
+    # with normal spoken English dialogue.
+    if len(cn_slice) == 1 and _is_zh_scene_note(cn_slice[0].get("zh", "")):
+        en_joined = " ".join((x.get("en") or "").strip() for x in en_slice).strip()
+        if _is_en_spoken_dialogue_not_note(en_joined):
+            return 0
 
     if len(cn_slice) == 1 and len(en_slice) == 1:
         if align_mode in ("tolerance", "strict_time"):
@@ -1910,7 +1944,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
             credit_row_count += 1
             continue
 
-        if en and not zh and is_pure_sdh_noise(en):
+        if (en and not zh and is_pure_sdh_noise(en)) or (zh and not en and is_sdh_sound_cue(zh)):
             pure_sdh_row_count += 1
             continue
 
@@ -1925,7 +1959,12 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
             elif re.match(r"^-(?![-\d])\s*\S", zh) or re.match(r"^-(?![-\d])\s*\S", en):
                 orphan_dash_count += 1
 
-        if en and (_SDH_INLINE_TAG_RE.search(en) or "♪" in en):
+        if en and (
+            _SDH_INLINE_TAG_RE.search(en)
+            or "♪" in en
+            or _SDH_SPEAKER_LEAD_RE.search(en)
+            or _SDH_SPEAKER_INLINE_RE.search(en)
+        ):
             inline_sdh_count += 1
 
         nb, _ = _find_best_orphan_neighbor(subtitles, i)
@@ -1992,6 +2031,9 @@ def clean_sdh_and_hearing_tags(
         zh = (row.get("zh") or "").strip()
         en = (row.get("en") or "").strip()
 
+        if zh and is_sdh_sound_cue(zh):
+            zh = ""
+
         if en:
             if is_pure_sdh_noise(en):
                 en = ""
@@ -1999,6 +2041,8 @@ def clean_sdh_and_hearing_tags(
                 was_full_lyric = bool(re.match(r"^[\s\-–—]*[♪♫♬]", en) and re.search(r"[♪♫♬][\s\"'”’)]*$", en))
                 new_en = _SDH_INLINE_TAG_RE.sub(" ", en)
                 new_en = re.sub(r"[♪♫♬]+", " ", new_en)
+                new_en = _SDH_SPEAKER_LEAD_RE.sub(r"\1", new_en)
+                new_en = _SDH_SPEAKER_INLINE_RE.sub(" ", new_en)
                 new_en = re.sub(r"\s+", " ", new_en).strip()
                 # Clean orphan speaker hyphen if one half was an SDH tag like '- (gasps) - Run!' -> 'Run!' or 'No! - (grunts)' -> 'No!'
                 new_en = re.sub(r"\s+-(?![-\d])\s*$", "", new_en).strip()
@@ -2132,6 +2176,50 @@ def fix_split_orphan_lines(
     """
     work = [dict(x) for x in subtitles]
     fixed_count = 0
+
+    # First, pair any touching/overlapping complementary single-language neighbors
+    # (e.g., ZH-only '趴下！' [4:25-4:28] immediately touching EN-only 'Get down!' [4:28-4:29]).
+    comp_merged: list[dict[str, Any]] = []
+    ci = 0
+    while ci < len(work):
+        if ci + 1 < len(work):
+            a, b = work[ci], work[ci + 1]
+            az, ae = (a.get("zh") or "").strip(), (a.get("en") or "").strip()
+            bz, be = (b.get("zh") or "").strip(), (b.get("en") or "").strip()
+            complementary = (bool(az) and not ae and bool(be) and not bz) or (
+                bool(ae) and not az and bool(bz) and not be
+            )
+            if (
+                complementary
+                and a.get("pos") != "top"
+                and b.get("pos") != "top"
+                and not a.get("motion")
+                and not b.get("motion")
+                and not a.get("lyric")
+                and not b.get("lyric")
+            ):
+                zh_txt, en_txt = (az, be) if az else (bz, ae)
+                ov = min(int(a["end_ms"]), int(b["end_ms"])) - max(int(a["start_ms"]), int(b["start_ms"]))
+                if (
+                    ov >= 0
+                    and not is_credits_or_watermark(zh_txt)
+                    and not is_credits_or_watermark(en_txt)
+                    and not is_sdh_sound_cue(zh_txt)
+                    and not is_pure_sdh_noise(en_txt)
+                    and not (_is_zh_scene_note(zh_txt) and _is_en_spoken_dialogue_not_note(en_txt))
+                ):
+                    merged_row = dict(a)
+                    merged_row["start_ms"] = min(int(a["start_ms"]), int(b["start_ms"]))
+                    merged_row["end_ms"] = max(int(a["end_ms"]), int(b["end_ms"]))
+                    merged_row["zh"] = zh_txt
+                    merged_row["en"] = en_txt
+                    comp_merged.append(merged_row)
+                    fixed_count += 1
+                    ci += 2
+                    continue
+        comp_merged.append(work[ci])
+        ci += 1
+    work = comp_merged
 
     if mode == "merge":
         # Iterative pass so even 3-part splits merge cleanly
