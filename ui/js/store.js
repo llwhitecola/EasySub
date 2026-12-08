@@ -329,8 +329,8 @@ function setSubtitleSource(name) {
   emit("subtitle-source", name);
 }
 
-export function replaceCues(list, label, { select = 0, sourceName = state.subtitleFileName } = {}) {
-  pushHistory(label);
+export function replaceCues(list, label, { select = 0, sourceName = state.subtitleFileName, includeStyle = false } = {}) {
+  pushHistory(label, capture({ includeStyle }));
   state.subtitles = normalizeCues(list);
   setSubtitleSource(sourceName);
   state.selectedIdx = Math.max(0, Math.min(select, state.subtitles.length - 1));

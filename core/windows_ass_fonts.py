@@ -10,7 +10,7 @@ from ctypes import wintypes
 from core.lyrics_fx import parse_ass_playres_and_styles
 
 ASS_OVERRIDE_BLOCK = re.compile(r"(\{[^}]*\})")
-ASS_FONT_TAG = re.compile(r"\\(?:(fn|r)([^\\}]*)|p(-?\d+))", re.IGNORECASE)
+ASS_FONT_TAG = re.compile(r"\\(?:(fn|r(?!nd[xyz]?(?:[^a-zA-Z]|$)))([^\\}]*)|p(-?\d+))", re.IGNORECASE)
 
 
 class _LogFont(ctypes.Structure):

@@ -685,7 +685,8 @@ function moveDrag(x, alt) {
     const byStart = snap(raw, drag.idx, alt);
     const snapStartX = drag.snapX;
     const byEnd = snap(raw + dur, drag.idx, alt) - dur;
-    if (snapStartX !== null && Math.abs(byStart - raw) <= Math.abs(byEnd - raw || 1e9)) {
+    const snapEndX = drag.snapX;
+    if (snapStartX !== null && (snapEndX === null || Math.abs(byStart - raw) <= Math.abs(byEnd - raw))) {
       drag.snapX = snapStartX;
       cue.start_ms = Math.round(Math.max(0, byStart));
     } else {

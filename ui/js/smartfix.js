@@ -19,20 +19,41 @@ const ORPHAN_NOTE = {
 };
 
 /* ---------- diagnosis tiles ---------- */
+const countAnimations = new WeakMap();
+
+function cancelCountUp(node) {
+  const prev = countAnimations.get(node);
+  if (!prev) return;
+  if (prev.raf) cancelAnimationFrame(prev.raf);
+  if (prev.timer) clearTimeout(prev.timer);
+  countAnimations.delete(node);
+}
+
 function countUp(node, to) {
+  cancelCountUp(node);
   if (prefersReducedMotion() || to <= 0) {
     node.textContent = String(to);
     return;
   }
   const t0 = performance.now();
+  const entry = { raf: 0, timer: 0 };
+  countAnimations.set(node, entry);
   const run = (now) => {
+    if (countAnimations.get(node) !== entry) return;
     const p = Math.min(1, (now - t0) / 620);
     node.textContent = String(Math.round(to * (1 - (1 - p) ** 3)));
-    if (p < 1) requestAnimationFrame(run);
+    if (p < 1) {
+      entry.raf = requestAnimationFrame(run);
+    } else {
+      entry.raf = 0;
+    }
   };
-  requestAnimationFrame(run);
+  entry.raf = requestAnimationFrame(run);
   // rAF is paused in background windows
-  setTimeout(() => {
+  entry.timer = setTimeout(() => {
+    if (countAnimations.get(node) !== entry) return;
+    if (entry.raf) cancelAnimationFrame(entry.raf);
+    countAnimations.delete(node);
     node.textContent = String(to);
   }, 760);
 }
@@ -49,7 +70,9 @@ async function scan() {
   const token = ++scanToken;
   for (const id of ["diagOrphan", "diagSdh", "diagOverlap", "diagMissing"]) {
     byId(id).classList.add("wait");
-    $("b", byId(id)).textContent = "–";
+    const num = $("b", byId(id));
+    cancelCountUp(num);
+    num.textContent = "–";
     $("small", byId(id)).textContent = "正在检查";
   }
   const d = await call("diagnose_subtitle_issues", state.subtitles);
@@ -92,6 +115,7 @@ export function openSmartFix() {
   if (!state.subtitles.length) return toast("还没有字幕可以精修");
   openModal("modalSmartFix");
   if (!taskRunning()) {
+    clearTimeout(fixCloseTimer);
     byId("fixProgress").hidden = true;
     scan();
   }
@@ -122,6 +146,7 @@ async function run(btn) {
     }
     const res = await call("start_smart_bilingual_autofix", mark.cues, options);
     if (!res.ok) return toast(res.error || "没能启动精修", { type: "error" });
+    clearTimeout(fixCloseTimer);
     followTask({
       label: "FIX",
       modal: "modalSmartFix",
@@ -137,7 +162,8 @@ async function run(btn) {
         }
         const message = String(st.message || "精修完成").replace("（可按 Ctrl+Z 撤销）", "").replace(/！$/, "");
         const applied = applyTaskResult({ subs, label: "智能精修", mark, message, select: state.selectedIdx });
-        setTimeout(() => {
+        clearTimeout(fixCloseTimer);
+        fixCloseTimer = setTimeout(() => {
           byId("fixProgress").hidden = true;
           if (applied) closeModal("modalSmartFix");
         }, 700);
@@ -145,6 +171,8 @@ async function run(btn) {
     });
   });
 }
+
+let fixCloseTimer = 0;
 
 function setRunning(on) {
   byId("fixForm").inert = on;

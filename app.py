@@ -107,6 +107,23 @@ class AppState:
             "result": None,
         }
 
+    def is_task_running(self) -> bool:
+        with self.lock:
+            return bool(self.task_status["running"])
+
+    def try_start_task(self, message: str, percent: int = 0) -> bool:
+        with self.lock:
+            if self.task_status["running"]:
+                return False
+            self.task_status = {
+                "running": True,
+                "message": message,
+                "percent": percent,
+                "error": "",
+                "result": None,
+            }
+            return True
+
     def set_task(
         self,
         running: bool,
@@ -285,7 +302,9 @@ class LocalStudioHTTPHandler(SimpleHTTPRequestHandler):
 
     def _serve_media_range(self, send_body: bool = True) -> None:
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-        media_file = STATE.media.get((query.get("id") or [""])[0]) or STATE.playable_path
+        media_id = (query.get("id") or [""])[0]
+        with STATE.lock:
+            media_file = STATE.media.get(media_id) or STATE.playable_path
         if not media_file or not media_file.exists():
             self.send_error(HTTPStatus.NOT_FOUND, "No media loaded")
             return
@@ -301,16 +320,23 @@ class LocalStudioHTTPHandler(SimpleHTTPRequestHandler):
 
         if range_header:
             m = re.match(r"bytes=(\d*)-(\d*)", range_header.strip())
-            if m:
-                if m.group(1):
-                    start = int(m.group(1))
-                elif m.group(2):
-                    # Suffix byte-range-spec: bytes=-500
-                    suffix_len = int(m.group(2))
-                    start = max(0, file_size - suffix_len)
-                if m.group(1) and m.group(2):
-                    end = min(file_size - 1, int(m.group(2)))
-                if start >= file_size and file_size > 0:
+            if m and (m.group(1) or m.group(2)):
+                invalid_range = file_size == 0
+                if not invalid_range:
+                    if m.group(1):
+                        start = int(m.group(1))
+                    else:
+                        # Suffix byte-range-spec: bytes=-500
+                        suffix_len = int(m.group(2))
+                        if suffix_len <= 0:
+                            invalid_range = True
+                        else:
+                            start = max(0, file_size - suffix_len)
+                    if m.group(1) and m.group(2):
+                        end = min(file_size - 1, int(m.group(2)))
+                    if start >= file_size or start > end:
+                        invalid_range = True
+                if invalid_range:
                     self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                     self.send_header("Content-Range", f"bytes */{file_size}")
                     self.send_header("Content-Length", "0")
@@ -410,11 +436,8 @@ def set_window_icon() -> None:
 
 
 def start_local_server() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-
-    server = ThreadingHTTPServer(("127.0.0.1", port), LocalStudioHTTPHandler)
+    server = ThreadingHTTPServer(("127.0.0.1", 0), LocalStudioHTTPHandler)
+    port = int(server.server_address[1])
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
     return port
@@ -632,9 +655,8 @@ class DesktopBridgeApi:
           - fill_missing_ai: AI-translate remaining untranslated single-language rows
           - skip_foreign_notes: Skip '(哈克南语)...' alien/foreign-annotated rows when AI-translating
         """
-        if STATE.get_task()["running"]:
+        if not STATE.try_start_task("正在扫描并精修双语字幕…", 3):
             return {"ok": False, "error": "已有后台任务正在运行中，请稍候…"}
-        STATE.set_task(True, "正在扫描并精修双语字幕…", 3)
 
         def worker() -> None:
             try:
@@ -922,12 +944,17 @@ class DesktopBridgeApi:
     def get_video_waveform(self) -> dict[str, Any]:
         from core.media_ai import extract_waveform_peaks
 
-        target = STATE.video_path or STATE.playable_path
+        with STATE.lock:
+            seq = STATE.load_seq
+            target = STATE.video_path or STATE.playable_path
         if not target or not target.exists():
             return {"ok": False, "peaks": []}
         wf = extract_waveform_peaks(target, peaks_per_sec=25)
+        with STATE.lock:
+            if seq != STATE.load_seq:
+                return {"ok": False, "superseded": True, "peaks": []}
+            STATE.waveform = wf
         wf["ok"] = True
-        STATE.waveform = wf
         return wf
 
     def pick_subtitle_file(
@@ -1062,14 +1089,15 @@ class DesktopBridgeApi:
         # Always persist user settings FIRST so API Keys/Agent prompts are never lost even if video isn't loaded!
         settings = save_settings(options.get("settings") or {})
 
-        if STATE.get_task()["running"]:
+        if STATE.is_task_running():
             return {"ok": False, "error": "已有 AI 任务正在运行中，请稍候…"}
 
         video_path = STATE.video_path
         if workflow_type in ("asr_and_translate", "asr_only"):
             if not video_path or not video_path.exists():
                 return {"ok": False, "error": "配置已自动保存！如需语音听写请先打开一个音视频文件，或切换上方为「只翻译」。"}
-        STATE.set_task(True, "正在启动 AI 双语助手…", 3)
+        if not STATE.try_start_task("正在启动 AI 双语助手…", 3):
+            return {"ok": False, "error": "已有 AI 任务正在运行中，请稍候…"}
 
         def worker() -> None:
             try:
@@ -1252,7 +1280,7 @@ class DesktopBridgeApi:
         """Export current editor subtitles + style directly into a Blu-ray PGS .sup file."""
         if not STATE.window:
             return {"ok": False}
-        if STATE.get_task()["running"]:
+        if STATE.is_task_running():
             return {"ok": False, "error": "后台已有任务正在运行中，请稍候…"}
         if not subtitles:
             return {"ok": False, "error": "当前字幕列表为空，请先输入或导入字幕！"}
@@ -1281,7 +1309,8 @@ class DesktopBridgeApi:
         out_path = Path(save_target if isinstance(save_target, str) else save_target[0])
         if out_path.suffix.lower() != ".sup":
             out_path = Path(str(out_path) + ".sup")
-        STATE.set_task(True, "正在启动蓝光 PGS (.sup) 图形字幕压制引擎…", 2)
+        if not STATE.try_start_task("正在启动蓝光 PGS (.sup) 图形字幕压制引擎…", 2):
+            return {"ok": False, "error": "后台已有任务正在运行中，请稍候…"}
 
         def worker() -> None:
             try:
@@ -1324,7 +1353,7 @@ class DesktopBridgeApi:
         """Pick 1 or multiple local .ass/.ssa files and convert them directly into .sup files!"""
         if not STATE.window:
             return {"ok": False}
-        if STATE.get_task()["running"]:
+        if STATE.is_task_running():
             return {"ok": False, "error": "后台已有任务正在运行中，请稍候…"}
         dll = load_settings().get("sup_vsfiltermod_dll") if renderer == "vsfiltermod" else None
 
@@ -1355,7 +1384,8 @@ class DesktopBridgeApi:
             )
             if single_out_path.suffix.lower() != ".sup":
                 single_out_path = Path(str(single_out_path) + ".sup")
-        STATE.set_task(True, "正在读取 ASS 文件…", 2)
+        if not STATE.try_start_task("正在读取 ASS 文件…", 2):
+            return {"ok": False, "error": "后台已有任务正在运行中，请稍候…"}
 
         def worker() -> None:
             try:

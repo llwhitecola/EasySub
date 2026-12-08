@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import time
 import urllib.parse
 from pathlib import Path
@@ -33,6 +34,7 @@ WIN_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 # Cache loaded faster-whisper model instances across runs
 _WHISPER_CACHE: dict[str, Any] = {}
+_WHISPER_LOCK = threading.Lock()
 
 
 def probe_media_duration(video_path: str | Path) -> float:
@@ -80,56 +82,80 @@ def ensure_playable_video(video_path: str | Path, temp_dir: Path) -> Path:
     if target.exists() and target.stat().st_size > 1024:
         return target
 
-    # Try fast stream copy video + AAC audio first (very fast for MKV/MOV/TS with H.264)
-    cmd_remux = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(src),
-        "-map",
-        "0:v:0?",
-        "-map",
-        "0:a:0?",
-        "-c:v",
-        "copy",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "160k",
-        "-movflags",
-        "+faststart",
-        str(target),
-    ]
-    res = subprocess.run(
-        cmd_remux, capture_output=True, creationflags=WIN_NO_WINDOW
-    )
-    if res.returncode == 0 and target.exists() and target.stat().st_size > 1024:
-        return target
+    part = temp_dir / f".{target.stem}.{os.getpid()}.{time.monotonic_ns()}.part.mp4"
 
-    # Fallback full fast transcode if codec isn't MP4-compatible (e.g. WMV / AVI MPEG4)
-    cmd_transcode = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(src),
-        "-vf",
-        "scale='min(1280,iw)':-2",
-        "-c:v",
-        "libx264",
-        "-preset",
-        "ultrafast",
-        "-crf",
-        "25",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "128k",
-        "-movflags",
-        "+faststart",
-        str(target),
-    ]
-    subprocess.run(cmd_transcode, capture_output=True, creationflags=WIN_NO_WINDOW)
-    return target if target.exists() else src
+    def _run_and_publish(cmd: list[str], timeout_sec: int) -> bool:
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=timeout_sec,
+                creationflags=WIN_NO_WINDOW,
+            )
+        except subprocess.TimeoutExpired:
+            part.unlink(missing_ok=True)
+            return False
+        if res.returncode == 0 and part.exists() and part.stat().st_size > 1024:
+            try:
+                os.replace(part, target)
+            except OSError:
+                part.unlink(missing_ok=True)
+                return target.exists() and target.stat().st_size > 1024
+            return True
+        part.unlink(missing_ok=True)
+        return False
+
+    try:
+        # Try fast stream copy video + AAC audio first (very fast for MKV/MOV/TS with H.264)
+        cmd_remux = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(src),
+            "-map",
+            "0:v:0?",
+            "-map",
+            "0:a:0?",
+            "-c:v",
+            "copy",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "160k",
+            "-movflags",
+            "+faststart",
+            str(part),
+        ]
+        if _run_and_publish(cmd_remux, timeout_sec=180):
+            return target
+
+        # Fallback full fast transcode if codec isn't MP4-compatible (e.g. WMV / AVI MPEG4)
+        cmd_transcode = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(src),
+            "-vf",
+            "scale='min(1280,iw)':-2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "25",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-movflags",
+            "+faststart",
+            str(part),
+        ]
+        if _run_and_publish(cmd_transcode, timeout_sec=600):
+            return target
+        return src
+    finally:
+        part.unlink(missing_ok=True)
 
 
 def extract_waveform_peaks(
@@ -211,54 +237,67 @@ def extract_16k_wav(video_path: str | Path, wav_path: Path) -> None:
 
 
 def _load_local_whisper_model(model_size: str, progress: ProgressCallback | None = None):
-    if model_size in _WHISPER_CACHE:
-        return _WHISPER_CACHE[model_size]
+    with _WHISPER_LOCK:
+        if model_size in _WHISPER_CACHE:
+            return _WHISPER_CACHE[model_size]
 
-    import sys
-    import types
+        import sys
+        import types
 
-    # PyAV (68MB of video codecs) is unnecessary since we feed 16kHz float32 PCM directly from FFmpeg WAV
-    if "av" not in sys.modules:
-        try:
-            import av  # noqa: F401
-        except ImportError:
-            sys.modules["av"] = types.ModuleType("av")
-
-    from faster_whisper import WhisperModel
-
-    def try_load(endpoint: str | None, device: str, compute_type: str):
-        if endpoint:
-            os.environ["HF_ENDPOINT"] = endpoint
-        return WhisperModel(
-            model_size,
-            device=device,
-            compute_type=compute_type,
-            cpu_threads=max(2, (os.cpu_count() or 4) - 1),
-        )
-
-    if progress:
-        progress(f"正在加载本地语音模型 ({model_size})，首次使用会自动下载模型文件…", 15)
-
-    # Try CPU int8 directly first for rock-solid compatibility without requiring external cuDNN DLLs,
-    # unless CUDA works cleanly on first shot.
-    endpoints = [os.environ.get("HF_ENDPOINT", ""), "https://hf-mirror.com"]
-    last_err = None
-    for ep in endpoints:
-        for dev, ctype in (("cuda", "float16"), ("cpu", "int8")):
+        # PyAV (68MB of video codecs) is unnecessary since we feed 16kHz float32 PCM directly from FFmpeg WAV
+        if "av" not in sys.modules:
             try:
-                model = try_load(ep if ep else None, dev, ctype)
-                # Verify inference engine works (catches missing cublas/cudnn DLLs early)
-                if dev == "cuda":
-                    test_audio = np.zeros(16000, dtype=np.float32)
-                    segs, _ = model.transcribe(test_audio, language="en")
-                    list(segs)
-                _WHISPER_CACHE[model_size] = model
-                return model
-            except Exception as exc:
-                last_err = exc
-                continue
+                import av  # noqa: F401
+            except ImportError:
+                sys.modules["av"] = types.ModuleType("av")
 
-    raise RuntimeError(f"无法加载本地 Whisper 模型 ({model_size}): {last_err}")
+        from faster_whisper import WhisperModel
+
+        prev_hf_endpoint = os.environ.get("HF_ENDPOINT")
+
+        def try_load(endpoint: str | None, device: str, compute_type: str):
+            if endpoint:
+                os.environ["HF_ENDPOINT"] = endpoint
+            elif prev_hf_endpoint is None:
+                os.environ.pop("HF_ENDPOINT", None)
+            else:
+                os.environ["HF_ENDPOINT"] = prev_hf_endpoint
+            return WhisperModel(
+                model_size,
+                device=device,
+                compute_type=compute_type,
+                cpu_threads=max(2, (os.cpu_count() or 4) - 1),
+            )
+
+        if progress:
+            progress(f"正在加载本地语音模型 ({model_size})，首次使用会自动下载模型文件…", 15)
+
+        # Try CPU int8 directly first for rock-solid compatibility without requiring external cuDNN DLLs,
+        # unless CUDA works cleanly on first shot.
+        endpoints = [prev_hf_endpoint or "", "https://hf-mirror.com"]
+        last_err = None
+        try:
+            for ep in endpoints:
+                for dev, ctype in (("cuda", "float16"), ("cpu", "int8")):
+                    try:
+                        model = try_load(ep if ep else None, dev, ctype)
+                        # Verify inference engine works (catches missing cublas/cudnn DLLs early)
+                        if dev == "cuda":
+                            test_audio = np.zeros(16000, dtype=np.float32)
+                            segs, _ = model.transcribe(test_audio, language="en")
+                            list(segs)
+                        _WHISPER_CACHE[model_size] = model
+                        return model
+                    except Exception as exc:
+                        last_err = exc
+                        continue
+        finally:
+            if prev_hf_endpoint is None:
+                os.environ.pop("HF_ENDPOINT", None)
+            else:
+                os.environ["HF_ENDPOINT"] = prev_hf_endpoint
+
+        raise RuntimeError(f"无法加载本地 Whisper 模型 ({model_size}): {last_err}")
 
 
 def transcribe_video(
@@ -458,7 +497,7 @@ def _translate_batch_mymemory(texts: list[str], to_lang: str) -> list[str]:
         )
         resp.raise_for_status()
         data = resp.json()
-        return (data.get("responseData", {}).get("translatedText") or "").strip()
+        return ((data.get("responseData") or {}).get("translatedText") or "").strip()
 
     with httpx.Client(timeout=timeout) as client:
         with ThreadPoolExecutor(max_workers=6) as pool:
@@ -510,7 +549,12 @@ def _restore_glossary_placeholders(
     for t in texts:
         cur = t
         for idx, (_src, dst) in enumerate(pairs):
-            cur = re.sub(rf"\[\s*\[\s*EZG{idx}\s*\]\s*\]", dst, cur, flags=re.IGNORECASE)
+            cur = re.sub(
+                rf"\[\s*\[\s*EZG{idx}\s*\]\s*\]",
+                lambda _m, d=dst: d,
+                cur,
+                flags=re.IGNORECASE,
+            )
         restored.append(cur)
     return restored
 
@@ -654,9 +698,23 @@ def _post_chat_completion(
             resp = c.post(url, headers=headers, json=req_payload)
         resp.raise_for_status()
         data = resp.json()
-        return (data["choices"][0]["message"].get("content") or "").strip()
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise ValueError(f"大模型返回格式异常（缺少 choices）：{str(data)[:160]}")
+        msg = choices[0].get("message")
+        return str(msg.get("content") or "").strip() if isinstance(msg, dict) else ""
 
-    is_local = "127.0.0.1" in api_base or "localhost" in api_base
+    is_local = "127.0.0.1" in api_base.lower() or "localhost" in api_base.lower()
+    if client is not None:
+        if is_local:
+            return _send_with(client)
+        primary_trust = not _prefer_direct_no_proxy(api_base)
+        try:
+            return _send_with(client)
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ProxyError):
+            with httpx.Client(timeout=client.timeout, trust_env=not primary_trust) as c2:
+                return _send_with(c2)
+
     if is_local:
         with httpx.Client(timeout=timeout, trust_env=False) as local_c:
             return _send_with(local_c)
@@ -906,7 +964,7 @@ def translate_single_cue_with_context(
             f"请结合上下相邻台词的语境与已有译名，仅将标记为 >>> [目标句] 的原文翻译为{target_desc}。\n"
             '严格只输出 JSON：{"translation": "译文内容"}'
         )
-        with httpx.Client(timeout=45.0) as client:
+        with httpx.Client(timeout=45.0, trust_env=not _prefer_direct_no_proxy(llm_base)) as client:
             raw = _post_chat_completion(
                 client,
                 api_base=llm_base,
@@ -952,7 +1010,7 @@ def _translate_batch_llm(
         glossary_note = f"\n【专有名词固定译法表（必须严格采用）】：{formatted_terms}。"
     ctx_note = f"\n【影片背景简注】：{story_context}" if story_context else ""
 
-    with httpx.Client(timeout=90.0) as client:
+    with httpx.Client(timeout=90.0, trust_env=not _prefer_direct_no_proxy(api_base)) as client:
         for start in range(0, len(texts), chunk_size):
             chunk = texts[start : start + chunk_size]
             numbered_input = {str(idx): line for idx, line in enumerate(chunk)}
@@ -975,7 +1033,8 @@ def _translate_batch_llm(
             )
             parsed = _strip_reasoning_and_parse_json(raw)
             for offset in range(len(chunk)):
-                val = str(parsed.get(str(offset), "")).strip()
+                raw_val = parsed.get(str(offset))
+                val = "" if raw_val is None else str(raw_val).strip()
                 results[start + offset] = _polish_subtitle_output_line(val, to_lang, preset_id)
 
             if progress:
@@ -1095,7 +1154,7 @@ def translate_subtitles(
         user_glossary = parse_glossary_pairs(str(cfg.get("glossary") or ""))
         existing_anchors = _mine_existing_bilingual_anchors(updated, max_anchors=16)
 
-        with httpx.Client(timeout=100.0) as client:
+        with httpx.Client(timeout=100.0, trust_env=not _prefer_direct_no_proxy(llm_base)) as client:
             discovered_brief = ""
             active_glossary = user_glossary
             if agent_mode and len(indices_to_translate) >= 8:
@@ -1201,7 +1260,8 @@ def translate_subtitles(
                             break
 
                 for offset, r_idx in enumerate(batch_indices):
-                    val = str(parsed.get(str(offset), "")).strip()
+                    raw_val = parsed.get(str(offset))
+                    val = "" if raw_val is None else str(raw_val).strip()
                     polished = _polish_subtitle_output_line(val, to_lang, preset_id)
                     if polished:
                         updated[r_idx][dst_field] = polished

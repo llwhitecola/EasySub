@@ -71,6 +71,7 @@ function paintSupRenderer() {
 export function openSup() {
   byId("supLang").value = state.langMode;
   byId("supCurrentCount").textContent = state.subtitles.length ? `${state.subtitles.length} 句` : "没有字幕";
+  if (!taskRunning()) byId("supProgress").hidden = true;
   paintSupRenderer();
   openModal("modalSup");
 }

@@ -1,7 +1,7 @@
 /* EasySub Studio: boot order and wiring. */
 
 import { $, $$, byId } from "./util.js";
-import { DEFAULT_STYLE, emit, invalidate, normalizeCues, pushHistory, state, syncDuration } from "./store.js";
+import { DEFAULT_STYLE, capture, emit, invalidate, normalizeCues, pushHistory, state, syncDuration } from "./store.js";
 import { initMenus, initModals, initTooltips, toast, withBusy } from "./feedback.js";
 import { call, callQuiet, whenReady } from "./bridge.js";
 import { initPlayer } from "./player.js";
@@ -113,14 +113,18 @@ function offerDraft(meta) {
       return res.error && toast(res.error, { type: "error" });
     }
     const { draft } = res;
-    if (draft.style) applyStyle(draft.style);
-    if (draft.subtitles?.length) {
-      pushHistory("恢复草稿");
-      state.subtitles = normalizeCues(draft.subtitles);
-      state.selectedIdx = 0;
-      syncDuration();
-      emit("cues", { bulk: true });
-      emit("select", { idx: 0 });
+    const hasStyle = Boolean(draft.style);
+    const hasSubs = Boolean(draft.subtitles?.length);
+    if (hasSubs || hasStyle) {
+      pushHistory("恢复草稿", capture({ includeStyle: hasStyle }));
+      if (hasStyle) applyStyle(draft.style);
+      if (hasSubs) {
+        state.subtitles = normalizeCues(draft.subtitles);
+        state.selectedIdx = 0;
+        syncDuration();
+        emit("cues", { bulk: true });
+        emit("select", { idx: 0 });
+      }
     }
     toast(`已恢复上次草稿，共 ${state.subtitles.length} 句`, { type: "success" });
     if (draft.video_path) await loadVideo(draft.video_path, { keepCues: true });

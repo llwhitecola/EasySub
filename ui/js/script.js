@@ -553,7 +553,7 @@ function bindEvents() {
     for (let k = 1; k <= n; k++) {
       const i = (state.selectedIdx + k) % n;
       const c = state.subtitles[i];
-      if (isTop(c) || (trimmed(c.zh) && trimmed(c.en))) continue;
+      if (isTop(c) || isCredit(c) || (trimmed(c.zh) && trimmed(c.en))) continue;
       selectCue(i, { seek: true, focus: trimmed(c.zh) ? "en" : "zh" });
       return;
     }

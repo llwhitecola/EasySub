@@ -132,9 +132,14 @@ def track_motion(
                 previous = gray
         finally:
             if proc.poll() is None:
-                proc.kill()
-            proc.stdout.close()
-            proc.wait()
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.stdout.close()
+            finally:
+                proc.wait()
         if len(points) < 2:
             errors.seek(0)
             if error := errors.read(450).decode("utf-8", "replace").strip():

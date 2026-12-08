@@ -17,6 +17,9 @@ ASS_VC_RE = re.compile(
 _MASK_DECORATION_RE = re.compile(
     r"\\(?:[xy]?(?:bord|shad)|blur|be)\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)", re.IGNORECASE
 )
+_ALPHA_TAG_RE = re.compile(r"\\alpha(&H[0-9a-fA-F]{1,2}&?)", re.IGNORECASE)
+_PRIMARY_ALPHA_RE = re.compile(r"\\1a&H[0-9a-fA-F]{1,2}&?", re.IGNORECASE)
+_DECO_ALPHA_RE = re.compile(r"\\[34]a&H[0-9a-fA-F]{1,2}&?", re.IGNORECASE)
 
 VALID_ANIM_IDS = frozenset(
     {
@@ -199,22 +202,6 @@ def parse_ass_playres_and_styles(ass_content: str) -> tuple[int, int, dict[str, 
     return play_w, play_h, styles
 
 
-def _bilerp_bgr(
-    tl: tuple[int, int, int],
-    tr: tuple[int, int, int],
-    bl: tuple[int, int, int],
-    br: tuple[int, int, int],
-    u: float,
-    v: float,
-) -> str:
-    u = max(0.0, min(1.0, u))
-    v = max(0.0, min(1.0, v))
-    r = (1 - u) * (1 - v) * tl[0] + u * (1 - v) * tr[0] + (1 - u) * v * bl[0] + u * v * br[0]
-    g = (1 - u) * (1 - v) * tl[1] + u * (1 - v) * tr[1] + (1 - u) * v * bl[1] + u * v * br[1]
-    b = (1 - u) * (1 - v) * tl[2] + u * (1 - v) * tr[2] + (1 - u) * v * bl[2] + u * v * br[2]
-    return rgb_to_ass_bgr(int(round(r)), int(round(g)), int(round(b)))
-
-
 def _inject_leading_tags(text: str, extra_tags: str) -> str:
     if text.startswith("{"):
         return "{" + extra_tags + text[1:]
@@ -286,6 +273,9 @@ def split_ass_vc_for_pgs(
             base_events.append(raw)
             continue
 
+        if "start" not in fmt_fields or "end" not in fmt_fields:
+            base_events.append(raw)
+            continue
         start_idx = fmt_fields.index("start")
         end_idx = fmt_fields.index("end")
         style_idx = fmt_fields.index("style") if "style" in fmt_fields else 3
@@ -337,15 +327,30 @@ def split_ass_vc_for_pgs(
             ay = play_h - mv
         anchor = "" if re.search(r"\\(?:pos|move)\s*\(", clean_text, re.IGNORECASE) else f"\\an{align}\\pos({ax},{ay})"
         base_parts = list(parts)
-        base_parts[text_idx] = _inject_leading_tags(clean_text, anchor + "\\1a&HFF&")
+        base_text = re.sub(
+            r"\{[^}]*\}",
+            lambda block: _PRIMARY_ALPHA_RE.sub(
+                "",
+                _ALPHA_TAG_RE.sub(r"\\3a\1\\4a\1", block.group()),
+            ),
+            clean_text,
+        )
+        base_parts[text_idx] = _inject_leading_tags(base_text, anchor + "\\1a&HFF&")
         base_events.append("Dialogue: " + ",".join(base_parts))
 
         fill_parts = list(parts)
         mask_time = (len(fill_events) + 1) * 1000
         fill_parts[start_idx] = format_ass_timestamp(mask_time - 250)
         fill_parts[end_idx] = format_ass_timestamp(mask_time + 250)
-        # Later inline blur/border/shadow tags would override the leading mask tags.
-        fill_text = re.sub(r"\{[^}]*\}", lambda block: _MASK_DECORATION_RE.sub("", block.group()), clean_text)
+        # Later inline blur/border/shadow/alpha tags would override the leading mask tags.
+        fill_text = re.sub(
+            r"\{[^}]*\}",
+            lambda block: _DECO_ALPHA_RE.sub(
+                "",
+                _ALPHA_TAG_RE.sub(r"\\1a\1", _MASK_DECORATION_RE.sub("", block.group())),
+            ),
+            clean_text,
+        )
         fill_parts[text_idx] = _inject_leading_tags(
             fill_text,
             anchor + "\\1a&H00&\\3a&HFF&\\4a&HFF&\\bord0\\shad0\\blur0\\be0\\1c&HFFFFFF&",

@@ -323,7 +323,38 @@ DEFAULT_PRESETS: list[dict[str, Any]] = [
 def read_text_auto_encoding(file_path: str | Path) -> str:
     """Read text file automatically detecting UTF-8/BOM/UTF-16/GB18030."""
     raw = Path(file_path).read_bytes()
-    for enc in ("utf-8-sig", "utf-8", "utf-16", "gb18030", "big5", "latin-1"):
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
+    elif raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        try:
+            return raw.decode("utf-32")
+        except UnicodeDecodeError:
+            pass
+    elif raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    elif len(raw) >= 4 and len(raw) % 2 == 0 and b"\x00" in raw:
+        sample = raw[:4096]
+        even_nulls = sample[0::2].count(0)
+        odd_nulls = sample[1::2].count(0)
+        threshold = max(2, len(sample) // 8)
+        utf16_enc = None
+        if odd_nulls >= threshold and even_nulls * 4 <= odd_nulls:
+            utf16_enc = "utf-16-le"
+        elif even_nulls >= threshold and odd_nulls * 4 <= even_nulls:
+            utf16_enc = "utf-16-be"
+        if utf16_enc:
+            try:
+                return raw.decode(utf16_enc)
+            except UnicodeDecodeError:
+                pass
+
+    for enc in ("utf-8", "gb18030", "big5", "latin-1"):
         try:
             return raw.decode(enc)
         except UnicodeDecodeError:
@@ -534,24 +565,30 @@ def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, 
 
 def parse_srt_timestamp(ts: str) -> int:
     """Parse SRT/VTT timestamp like 00:01:23,456 or 01:23.456 to milliseconds."""
-    ts = ts.strip().replace(",", ".")
+    ts = str(ts or "").strip().replace(",", ".")
     parts = ts.split(":")
-    if len(parts) == 3:
-        h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
-    elif len(parts) == 2:
-        h, m, s = 0, int(parts[0]), float(parts[1])
-    else:
+    try:
+        if len(parts) == 3:
+            h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
+        elif len(parts) == 2:
+            h, m, s = 0, int(parts[0]), float(parts[1])
+        else:
+            return 0
+    except ValueError:
         return 0
     return max(0, int(round((h * 3600 + m * 60 + s) * 1000)))
 
 
 def parse_ass_timestamp(ts: str) -> int:
     """Parse ASS timestamp like 0:01:23.45 to milliseconds."""
-    ts = ts.strip()
+    ts = str(ts or "").strip().replace(",", ".")
     parts = ts.split(":")
     if len(parts) != 3:
         return 0
-    h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
+    try:
+        h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
+    except ValueError:
+        return 0
     return max(0, int(round((h * 3600 + m * 60 + s) * 1000)))
 
 
@@ -1864,7 +1901,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
         st = int(s.get("start_ms", 0))
         ed = int(s.get("end_ms", 0))
 
-        if not is_top:
+        if not is_top and not s.get("motion"):
             if prev_bot_end > st + 10:
                 time_overlap_count += 1
             prev_bot_end = max(prev_bot_end, ed)
@@ -2237,7 +2274,7 @@ def fix_overlapping_timestamps(subtitles: list[dict[str, Any]]) -> tuple[list[di
     fixed = 0
     prev_idx = -1
     for i, row in enumerate(out):
-        if row.get("pos") == "top":
+        if row.get("pos") == "top" or row.get("motion"):
             continue
         if prev_idx >= 0:
             prev = out[prev_idx]
@@ -4137,10 +4174,10 @@ def hex_to_ass_color(hex_color: str, opacity: float = 1.0) -> str:
     Convert CSS #RRGGBB + opacity (1.0=opaque, 0.0=transparent)
     to ASS color format &HAABBGGRR (where AA=00 is opaque, FF is transparent!).
     """
-    c = hex_color.strip().lstrip("#")
+    c = hex_color.strip().lstrip("#") if isinstance(hex_color, str) else ""
     if len(c) == 3:
         c = "".join(ch * 2 for ch in c)
-    if len(c) != 6:
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", c):
         c = "FFFFFF"
     r = int(c[0:2], 16)
     g = int(c[2:4], 16)
@@ -4404,11 +4441,16 @@ def export_ass(
     keep `line_gap` a real visible distance; without it the exporter falls back to a
     font-ratio approximation.
     """
-    ycbcr_matrix = str(style.get("ycbcr_matrix", "None"))
+    def clean_meta(val: Any, default: str = "") -> str:
+        text = re.sub(r"[\r\n]+", " ", str(val if val is not None else "")).strip()
+        return text or default
+
+    title = clean_meta(title, "EasySub Studio")
+    ycbcr_matrix = clean_meta(style.get("ycbcr_matrix"), "None")
     base_zh = style.get("zh", {})
     base_en = style.get("en", {})
-    base_zh_name = str(base_zh.get("style_name") or "默认文泉").replace(",", " ")
-    base_en_name = str(base_en.get("style_name") or "Eng - ITC").replace(",", " ")
+    base_zh_name = clean_meta(base_zh.get("style_name"), "默认文泉").replace(",", " ")
+    base_en_name = clean_meta(base_en.get("style_name"), "Eng - ITC").replace(",", " ")
     base_note_name = "注释-雅黑"
     base_note = {
         "font": "微软雅黑", "size": 75, "color": base_zh.get("color", "#B7B7B7"),
@@ -4434,7 +4476,7 @@ def export_ass(
     def style_fields(
         cfg: dict[str, Any], layout: dict[str, Any], alignment: int = 2, *, lang: str | None = None
     ) -> str:
-        font = str(cfg.get("font", "WenQuanYi Micro Hei")).replace(",", " ")
+        font = clean_meta(cfg.get("font"), "WenQuanYi Micro Hei").replace(",", " ")
         size = int(round(float(cfg.get("size", 70))))
         pri_color = hex_to_ass_color(cfg.get("color", "#B7B7B7"), 1.0)
         sec_color = hex_to_ass_color(cfg.get("secondary_color", "#000000"), 1.0)
@@ -4494,7 +4536,7 @@ def export_ass(
         return name
 
     def esc_ass(txt: str) -> str:
-        return txt.replace("\r\n", " ").replace("\n", " ").strip()
+        return txt.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
 
     events: list[str] = []
     for idx, item in enumerate(subtitles):

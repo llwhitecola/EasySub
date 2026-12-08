@@ -90,10 +90,15 @@ def _vsfiltermod_command(
 
 def _stop_renderer(process: subprocess.Popen) -> None:
     if process.poll() is None:
-        process.kill()
-    process.wait()
-    if process.stdout is not None:
-        process.stdout.close()
+        try:
+            process.kill()
+        except OSError:
+            pass
+    try:
+        process.wait()
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
 
 
 def _check_renderer(process: subprocess.Popen, log: Any, renderer: str) -> None:
@@ -559,6 +564,8 @@ def _parse_ass_into_render_intervals(ass_content: str) -> tuple[str, str, list[d
             parts = payload.split(",", len(format_fields) - 1)
             if len(parts) < len(format_fields):
                 continue
+            if "start" not in format_fields or "end" not in format_fields or "text" not in format_fields:
+                continue
             start_idx = format_fields.index("start")
             end_idx = format_fields.index("end")
             text_idx = format_fields.index("text")
@@ -822,13 +829,13 @@ def convert_ass_content_to_sup(
                 last_objects = objects
 
                 # Determine whether to emit a Clear Display Set before the next subtitle
-                next_start_ms = intervals[k + 1]["start_ms"] if (k + 1 < total) else 1e12
-                if next_start_ms - iv["end_ms"] >= frame_step_ms * 0.85:
+                has_next = k + 1 < total
+                next_start_ms = intervals[k + 1]["start_ms"] if has_next else None
+                if not has_next or (next_start_ms - iv["end_ms"] >= frame_step_ms * 0.85):
                     clear_ticks = _ms_to_pts90k(iv["end_ms"])
                     if clear_ticks <= last_pts_ticks:
-                        clear_ticks = last_pts_ticks + 900  # +10ms
-                    next_ticks = _ms_to_pts90k(next_start_ms)
-                    if clear_ticks < next_ticks:
+                        clear_ticks = (last_pts_ticks + 900) & 0xFFFFFFFF  # +10ms
+                    if not has_next or clear_ticks < _ms_to_pts90k(next_start_ms):
                         clear_ds = _build_clear_display_set(
                             pts_ticks=clear_ticks,
                             comp_num=comp_num,

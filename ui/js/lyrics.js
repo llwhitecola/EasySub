@@ -647,7 +647,7 @@ export function initLyrics() {
   populateSelect("lyrShadow", SHADOWS.map((x) => [x.id, x.name]));
   populateSelect("lyrGap", GAP_VALUES.map((v) => [String(v), v === 9 ? "9（歌词推荐）" : String(v)]));
 
-  modeSeg = bindSeg(byId("lyricsModeSeg"), setMode);
+  modeSeg = bindSeg(byId("lyricsModeSeg"), setMode, "aria-selected");
   gradGroupSeg = bindSeg(byId("fineGradGroupSeg"), (v) => {
     cfg.gradGroup = v;
     renderFineGradients();
@@ -659,7 +659,7 @@ export function initLyrics() {
   hbSeg = bindSeg(byId("hbPageSeg"), (v) => {
     cfg.hbPage = Number(v) || 0;
     renderHandbook();
-  });
+  }, "aria-selected");
 
   const bindChange = (id, apply, replay = true) => {
     byId(id).addEventListener("change", (e) => {
@@ -684,7 +684,7 @@ export function initLyrics() {
   bindChange("lyrBlur", (el) => { cfg.blurId = el.value; });
   bindChange("lyrOutline", (el) => { cfg.outlineId = el.value; }, false);
   bindChange("lyrShadow", (el) => { cfg.shadowId = el.value; }, false);
-  bindChange("lyrGap", (el) => { cfg.lineGap = Number(el.value) || 9; }, false);
+  bindChange("lyrGap", (el) => { const v = Number(el.value); cfg.lineGap = Number.isFinite(v) ? v : 9; }, false);
 
   // Sync non-animated visual tweaks onto the preview canvas immediately
   for (const id of ["guideFont", "lyrFont", "guideHdr", "lyrHdr", "guideSubInherit", "lyrSubInherit", "guideSubDim", "lyrSubDim", "lyrOutline", "lyrShadow", "lyrGap"]) {

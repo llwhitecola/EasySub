@@ -102,8 +102,14 @@ function setWorkflow(value) {
   syncVisibility();
 }
 
+let aiCloseTimer = 0;
+
 export function openAi(wf) {
   if (wf) setWorkflow(wf);
+  if (!taskRunning()) {
+    clearTimeout(aiCloseTimer);
+    byId("aiProgress").hidden = true;
+  }
   syncVisibility();
   openModal("modalAi");
 }
@@ -182,6 +188,7 @@ async function run(btn) {
       film_metadata: filmMetadata,
     });
     if (!res.ok) return toast(res.error || "没能启动 AI 任务", { type: "error" });
+    clearTimeout(aiCloseTimer);
     const translateOnly = activeWorkflow === "translate_only";
     followTask({
       label: "AI",
@@ -203,7 +210,8 @@ async function run(btn) {
           message: st.message || `AI 处理完成，共 ${subs.length} 句`,
           select: translateOnly ? state.selectedIdx : 0,
         });
-        setTimeout(() => {
+        clearTimeout(aiCloseTimer);
+        aiCloseTimer = setTimeout(() => {
           byId("aiProgress").hidden = true;
           if (applied) closeModal("modalAi");
         }, 900);

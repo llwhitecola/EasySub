@@ -129,7 +129,7 @@ def search_media(credential: str, name: str, *, filename: bool = True) -> dict[s
         if not isinstance(row, dict):
             continue
         kind = "tv" if tv_only else row.get("media_type")
-        if kind not in ("movie", "tv") or not isinstance(row.get("id"), int):
+        if kind not in ("movie", "tv") or type(row.get("id")) is not int:
             continue
         label = _text(row.get("title") or row.get("name"))
         original = _text(row.get("original_title") or row.get("original_name"))
@@ -151,7 +151,7 @@ def search_media(credential: str, name: str, *, filename: bool = True) -> dict[s
     ranked.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
     certain = [item for item in ranked if item[0] and item[1]]
     # Without a year, a later page may still contain a same-title work.
-    ambiguous_page = query["year"] is None and payload.get("total_pages", 1) > 1
+    ambiguous_page = query["year"] is None and (payload.get("total_pages") or 1) > 1
     auto = None if query["multiple"] or len(certain) != 1 or ambiguous_page else certain[0][3]
     return {"query": query, "candidates": [item[3] for item in ranked[:8]], "match": auto}
 
