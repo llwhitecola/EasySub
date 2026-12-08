@@ -1,7 +1,7 @@
 /* Every operation that changes cues lives here, so undo and redraw stay consistent. */
 
 import { fmtTime } from "./util.js";
-import { emit, historyMark, isTop, pushHistory, reindex, replaceCues, state, syncDuration, trimmed } from "./store.js";
+import { emit, historyMark, isTop, isTopRight, pushHistory, reindex, replaceCues, state, syncDuration, trimmed } from "./store.js";
 import { toast } from "./feedback.js";
 import { call } from "./bridge.js";
 import { seekTo } from "./player.js";
@@ -222,9 +222,16 @@ export function togglePos(idx) {
   if (isMotion(cue)) return toast("请在画面上校正跟随位置");
   pushHistory("切换位置");
   if (isTop(cue)) delete cue.pos;
-  else cue.pos = "top";
+  else cue.pos = cue.lyric ? "top_right" : "top";
   emit("cue", { idx, what: "pos" });
-  toast(isTop(cue) ? `第 ${cue.id} 句已设为顶部注释` : `第 ${cue.id} 句已恢复为底部对白`, { key: "pos", type: "success" });
+  toast(
+    isTopRight(cue)
+      ? `第 ${cue.id} 句已设为右上角歌词`
+      : isTop(cue)
+        ? `第 ${cue.id} 句已设为顶部注释`
+        : `第 ${cue.id} 句已恢复为底部对白`,
+    { key: "pos", type: "success" },
+  );
 }
 
 /**

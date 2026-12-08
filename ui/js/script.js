@@ -6,7 +6,7 @@
 
 import { $, $$, byId, fmtDur, fmtTime, h, iconHtml, parseTime } from "./util.js";
 import {
-  LIMITS, capture, cueAt, cueIssues, emit, enLen, invalidate, isCredit, isTop, on, overlapSet, pushHistory, registerDraw, state, trimmed, zhLen,
+  LIMITS, capture, cueAt, cueIssues, emit, enLen, invalidate, isCredit, isTop, isTopRight, on, overlapSet, pushHistory, registerDraw, state, trimmed, zhLen,
 } from "./store.js";
 import { toast } from "./feedback.js";
 import { bindSeg } from "./controls.js";
@@ -122,8 +122,8 @@ function bindMeta(row, cue, idx) {
   r.dur.classList.toggle("warn", ms < LIMITS.minMs);
   const first = issues[0];
   if (isTop(cue)) {
-    r.flag.textContent = isMotion(cue) ? "跟随标注" : "顶部注释";
-    r.flag.className = "flag top";
+    r.flag.textContent = isMotion(cue) ? "跟随标注" : (isTopRight(cue) ? "♪ 右上歌词" : "顶部注释");
+    r.flag.className = isTopRight(cue) ? "flag fx" : "flag top";
   } else if (isCredit(cue)) {
     r.flag.textContent = "制作署名";
     r.flag.className = "flag top";

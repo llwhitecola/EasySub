@@ -742,7 +742,7 @@ class DesktopBridgeApi:
                 if options.get("fill_missing_ai", False):
                     skip_foreign = bool(options.get("skip_foreign_notes", True))
                     def _is_translatable_missing(r: dict[str, Any]) -> bool:
-                        if r.get("pos") == "top" or r.get("credit"):
+                        if r.get("pos") in ("top", "top_right") or r.get("credit"):
                             return False
                         z = (r.get("zh") or "").strip()
                         e = (r.get("en") or "").strip()

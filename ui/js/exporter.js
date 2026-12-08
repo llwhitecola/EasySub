@@ -44,7 +44,7 @@ function celebrate() {
  */
 function collectInk() {
   return state.subtitles.map((cue) => {
-    if (cue.pos === "top" || Array.isArray(cue.motion)) return null;
+    if (cue.pos === "top" || cue.pos === "top_right" || Array.isArray(cue.motion)) return null;
     return gapHint(resolveCueStyle(state.style, cue), cue.zh, cue.en);
   });
 }

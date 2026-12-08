@@ -133,7 +133,8 @@ function frame(now) {
 }
 
 /* ---------- cue helpers ---------- */
-export const isTop = (cue) => cue.pos === "top";
+export const isTop = (cue) => cue.pos === "top" || cue.pos === "top_right";
+export const isTopRight = (cue) => cue.pos === "top_right";
 export const isCredit = (cue) => Boolean(cue.credit);
 export const trimmed = (v) => String(v ?? "").trim();
 
@@ -318,7 +319,7 @@ export function clearDemo() {
 }
 
 const sameCue = (a, b) => ["zh", "en", "start_ms", "end_ms"].every((k) => a[k] === b[k]) &&
-  isTop(a) === isTop(b) && JSON.stringify(a.motion) === JSON.stringify(b.motion) &&
+  (a.pos || "") === (b.pos || "") && JSON.stringify(a.motion) === JSON.stringify(b.motion) &&
   JSON.stringify(a.style_override) === JSON.stringify(b.style_override) && a.style_preset_id === b.style_preset_id;
 export const sameCues = (a, b) => a.length === b.length && a.every((c, i) => sameCue(c, b[i]));
 

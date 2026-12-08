@@ -423,7 +423,8 @@ export function lineRatio(text, cfg) {
 
 /* ---------- drawing one event: returns its bounds ---------- */
 function drawEvent(ctx, text, cfg, opt) {
-  const { W, H, k, blur, box, marginV, top, scale = 1 } = opt;
+  const { W, H, k, blur, box, marginV, top, scale = 1, align = "center" } = opt;
+  const isRight = align === "right";
   const weight = cfg.bold ? 700 : 400;
   const stack = fontStack(cfg.font || "Microsoft YaHei");
   const m = metrics(stack, weight, cfg.italic);
@@ -437,7 +438,7 @@ function drawEvent(ctx, text, cfg, opt) {
   ctx.save();
   ctx.globalAlpha *= opt.opacity;
   ctx.font = `${cfg.italic ? "italic " : ""}${weight} ${em}px ${stack}`;
-  ctx.textAlign = "center";
+  ctx.textAlign = isRight ? "right" : "center";
   ctx.textBaseline = "alphabetic";
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
@@ -445,7 +446,7 @@ function drawEvent(ctx, text, cfg, opt) {
   const hardMaxW = Math.max(20, (W - ml - mr) / sx);
   const comfortMaxW = Math.max(20, Math.min(W - ml - mr, comfortPlayWidth(text, lrScript) * k) / sx);
   const lines = text.split(/\n|\\[Nn]/).flatMap((t) => wrap(ctx, t, comfortMaxW, hardMaxW));
-  const cx = opt.x ?? (ml + (W - mr)) / 2;
+  const cx = opt.x ?? (isRight ? W - mr : (ml + (W - mr)) / 2);
   const pivotY = top ? marginV * k : H - marginV * k;
   if (Math.abs(scale - 1) > 0.001) {
     ctx.translate(cx, pivotY);
@@ -478,7 +479,8 @@ function drawEvent(ctx, text, cfg, opt) {
     lines.forEach((line, i) => {
       const w = ctx.measureText(line).width * sx;
       const y = baselines[i] - m.asc * em;
-      ctx.fillRect(cx - w / 2 - pad, y - pad, w + pad * 2, lineH + pad * 2);
+      const x = isRight ? cx - w - pad : cx - w / 2 - pad;
+      ctx.fillRect(x, y - pad, w + pad * 2, lineH + pad * 2);
     });
   } else {
     const ink = (color) => {
@@ -522,8 +524,10 @@ function drawEvent(ctx, text, cfg, opt) {
     });
   } else if (grad[0] === grad[2] && grad[1] === grad[3]) {
     each((line) => {
-      const hw = Math.max(8, ctx.measureText(line).width / 2);
-      const g = ctx.createLinearGradient(-hw, 0, hw, 0);
+      const w = Math.max(16, ctx.measureText(line).width);
+      const g = isRight
+        ? ctx.createLinearGradient(-w, 0, 0, 0)
+        : ctx.createLinearGradient(-w / 2, 0, w / 2, 0);
       g.addColorStop(0, grad[0]);
       g.addColorStop(1, grad[1]);
       ctx.fillStyle = g;
@@ -540,21 +544,21 @@ function drawEvent(ctx, text, cfg, opt) {
       glyphCtx.globalCompositeOperation = "source-over";
       glyphCtx.clearRect(0, 0, rawW, rawH);
       glyphCtx.font = ctx.font;
-      glyphCtx.textAlign = "center";
+      glyphCtx.textAlign = isRight ? "right" : "center";
       glyphCtx.textBaseline = "alphabetic";
       glyphCtx.fillStyle = "#ffffff";
-      glyphCtx.fillText(line, rawW / 2, baseY);
+      glyphCtx.fillText(line, isRight ? rawW : rawW / 2, baseY);
       glyphCtx.globalCompositeOperation = "source-in";
       glyphCtx.imageSmoothingEnabled = true;
       glyphCtx.drawImage(tile, 0, 0, rawW, rawH);
-      ctx.drawImage(glyphScratch, 0, 0, rawW, rawH, -rawW / 2, -baseY, rawW, rawH);
+      ctx.drawImage(glyphScratch, 0, 0, rawW, rawH, isRight ? -rawW : -rawW / 2, -baseY, rawW, rawH);
     });
   }
   const widest = Math.max(...lines.map((l) => ctx.measureText(l).width)) * sx;
   ctx.restore();
   return {
-    x1: cx - widest / 2,
-    x2: cx + widest / 2,
+    x1: isRight ? cx - widest : cx - widest / 2,
+    x2: isRight ? cx : cx + widest / 2,
     y1: baselines[0] - m.asc * em,
     y2: baselines.at(-1) + m.desc * em,
   };
@@ -584,6 +588,19 @@ export function drawCue(ctx, { W, H, cue, style, langMode = "bilingual", zoom = 
     return drawEvent(ctx, zh, style.zh, {
       W, H, k, ...mainKin, box, marginV: (1 - anchor[1]) * PLAY_H, top: false, x: anchor[0] * W,
     });
+  }
+
+  if (cue.pos === "top_right") {
+    const text = (zhTop ? [zh, en] : [en, zh]).filter(Boolean).join("\n");
+    if (!text) return null;
+    const baseCfg = zh ? style.zh : style.en;
+    const trCfg = { ...baseCfg, margin_r: Math.max(42, num(baseCfg?.margin_r, 11)) };
+    return drawEvent(
+      ctx,
+      text,
+      trCfg,
+      { W, H, k, ...mainKin, box, marginV: 36, top: true, align: "right" },
+    );
   }
 
   if (cue.pos === "top") {

@@ -51,7 +51,7 @@ export function normalizeCueStyle(value) {
   return Object.keys(result).length ? result : undefined;
 }
 
-export const isStaticNote = (cue) => cue?.pos === "top" && !isMotion(cue);
+export const isStaticNote = (cue) => (cue?.pos === "top" || cue?.pos === "top_right") && !isMotion(cue);
 
 export function inheritedCueStyle(style, cue) {
   if (!isStaticNote(cue)) return style;

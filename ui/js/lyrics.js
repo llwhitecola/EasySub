@@ -9,7 +9,7 @@
  */
 
 import { $, $$, byId, clamp, h } from "./util.js";
-import { capture, emit, invalidate, isTop, on, pushHistory, state, trimmed } from "./store.js";
+import { capture, emit, invalidate, isTop, isTopRight, on, pushHistory, state, trimmed } from "./store.js";
 import { bindSeg } from "./controls.js";
 import { closeModal, onModalClose, openModal, toast, withBusy } from "./feedback.js";
 import { call } from "./bridge.js";
@@ -83,7 +83,7 @@ function musicCueIndices() {
 function previewCueSample() {
   const list = state.subtitles;
   const sel = !state.isDemo ? list[state.selectedIdx] : null;
-  if (sel && !isMotion(sel) && !isTop(sel) && (trimmed(sel.zh) || trimmed(sel.en))) {
+  if (sel && !isMotion(sel) && (!isTop(sel) || isTopRight(sel)) && (trimmed(sel.zh) || trimmed(sel.en))) {
     return { start_ms: 0, end_ms: 3200, zh: sel.zh || DEFAULT_PREVIEW_CUE.zh, en: sel.en || DEFAULT_PREVIEW_CUE.en };
   }
   const mIdx = musicCueIndices()[0];

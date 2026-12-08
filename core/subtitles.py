@@ -362,6 +362,17 @@ def read_text_auto_encoding(file_path: str | Path) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+_MUSIC_SYMBOL_RE = re.compile(r"[♪♫♬♩]")
+
+
+def _has_music_symbol(text: str) -> bool:
+    return bool(_MUSIC_SYMBOL_RE.search(text or ""))
+
+
+def _is_top_pos(item: dict[str, Any]) -> bool:
+    return item.get("pos") in ("top", "top_right")
+
+
 def has_cjk(text: str) -> bool:
     return bool(CJK_RE.search(text))
 
@@ -652,6 +663,9 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
         }
         if (bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en):
             ev_item["credit"] = True
+        elif _has_music_symbol(zh) or _has_music_symbol(en):
+            ev_item["lyric"] = True
+            ev_item["pos"] = "top_right"
         items.append(ev_item)
 
     # Automatically merge dual-track SRTs where CN and EN are separate blocks at matching/overlapping timestamps
@@ -687,7 +701,7 @@ def _collapse_ass_duplicate_events(
 
     groups: dict[tuple[bool, str, str], list[dict[str, Any]]] = {}
     for ev in events:
-        key = (ev.get("pos") == "top", ev.get("zh", ""), ev.get("en", ""))
+        key = (ev.get("pos") or "bottom", ev.get("zh", ""), ev.get("en", ""))
         groups.setdefault(key, []).append(ev)
 
     collapsed: list[dict[str, Any]] = []
@@ -718,6 +732,7 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
     style_fields: list[str] = []
     style_rows_raw: list[dict[str, str]] = []
     top_style_names: set[str] = set()
+    top_right_style_names: set[str] = set()
     lyric_style_names: set[str] = set()
     credit_style_names: set[str] = set()
     format_fields: list[str] = []
@@ -740,6 +755,8 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
                 mv_val = float(srow.get("marginv", "0") or 0)
             except ValueError:
                 mv_val = 0.0
+            if align_val == "9":
+                top_right_style_names.add(sname)
             if (
                 align_val in ("7", "8", "9")
                 or (align_val in ("1", "2", "3") and mv_val >= play_res_y * 0.55)
@@ -827,8 +844,12 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
                     pos_in_upper = False
 
             explicit_bot_align = bool(re.search(r"\\an[123]\b", text)) and not pos_in_upper
+            is_top_right = not explicit_bot_align and (
+                style_used in top_right_style_names or bool(re.search(r"\\an9\b", text))
+            )
             is_top = not explicit_bot_align and (
-                style_used in top_style_names
+                is_top_right
+                or style_used in top_style_names
                 or bool(re.search(r"\\an[789]\b|\\a[567]\b", text))
                 or pos_in_upper
             )
@@ -840,7 +861,8 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
             is_lyric = (
                 style_used in lyric_style_names
                 or bool(_ASS_LYRIC_STYLE_RE.search(effect_used))
-                or bool(re.search(r"[♪♫♬♩]", f"{zh} {en}"))
+                or _has_music_symbol(zh)
+                or _has_music_symbol(en)
             )
             is_credit = style_used in credit_style_names or (
                 (bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en)
@@ -853,10 +875,14 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
                 "zh": zh,
                 "en": en,
             }
-            if is_top:
+            if is_top_right:
+                ev_obj["pos"] = "top_right"
+            elif is_top:
                 ev_obj["pos"] = "top"
             if is_lyric and not is_credit:
                 ev_obj["lyric"] = True
+                if not is_top:
+                    ev_obj["pos"] = "top_right"
             if is_credit:
                 ev_obj["credit"] = True
             raw_events.append(ev_obj)
@@ -1401,7 +1427,7 @@ def merge_internal_bilingual_lines(
     en_candidates: list[int] = []
 
     for i, item in enumerate(subtitles):
-        if item.get("pos") == "top" or item.get("motion"):
+        if _is_top_pos(item) or item.get("motion"):
             continue
         zh = (item.get("zh") or "").strip()
         en = (item.get("en") or "").strip()
@@ -1587,8 +1613,8 @@ def merge_two_subtitles(
                     "zh": txt if lang_key == "zh" else "",
                     "en": txt if lang_key == "en" else "",
                 }
-                if sec.get("pos") == "top":
-                    new_item["pos"] = "top"
+                if _is_top_pos(sec):
+                    new_item["pos"] = sec["pos"]
                 result.append(new_item)
         if motion_rows:
             result.extend(motion_rows)
@@ -1758,7 +1784,14 @@ def merge_two_subtitles(
             base_template["zh"] = _join_merged_slice_texts([x["zh"] for x in cn_slice])
             base_template["en"] = _join_merged_slice_texts([x["en"] for x in en_slice])
             if is_top_plane:
-                base_template["pos"] = "top"
+                base_template["pos"] = (
+                    "top_right"
+                    if (
+                        any(x.get("pos") == "top_right" for x in cn_slice + en_slice)
+                        or base_template.get("lyric")
+                    )
+                    else "top"
+                )
             plane_out.append(base_template)
 
         def covered_by_existing_bilingual(cand: dict[str, Any]) -> bool:
@@ -1796,14 +1829,18 @@ def merge_two_subtitles(
             clean_r = dict(r)
             clean_r.pop("_origin", None)
             if is_top_plane:
-                clean_r["pos"] = "top"
+                clean_r["pos"] = (
+                    "top_right"
+                    if (clean_r.get("pos") == "top_right" or clean_r.get("lyric"))
+                    else "top"
+                )
             plane_out.append(clean_r)
 
         return plane_out, matched_groups, unmatched_sec_count
 
     all_items = norm_pri + norm_sec
-    top_items = [x for x in all_items if x.get("pos") == "top"]
-    bot_items = [x for x in all_items if x.get("pos") != "top"]
+    top_items = [x for x in all_items if _is_top_pos(x)]
+    bot_items = [x for x in all_items if not _is_top_pos(x)]
 
     bot_out, bot_matched, bot_unmatched_sec = merge_plane(bot_items, is_top_plane=False)
     top_out, top_matched, top_unmatched_sec = merge_plane(top_items, is_top_plane=True)
@@ -1834,7 +1871,7 @@ def _find_best_orphan_neighbor(
     Otherwise return (-1, -999999).
     """
     cur = subs[idx]
-    if cur.get("pos") == "top" or cur.get("motion"):
+    if _is_top_pos(cur) or cur.get("motion"):
         return -1, -999999
     zh = (cur.get("zh") or "").strip()
     en = (cur.get("en") or "").strip()
@@ -1851,7 +1888,7 @@ def _find_best_orphan_neighbor(
         if nb < 0 or nb >= len(subs):
             continue
         other = subs[nb]
-        if other.get("pos") == "top" or other.get("motion"):
+        if _is_top_pos(other) or other.get("motion"):
             continue
         o_zh = (other.get("zh") or "").strip()
         o_en = (other.get("en") or "").strip()
@@ -1894,7 +1931,7 @@ def is_overlong_cue(
     en_max: int = LONG_EN_MAX_CHARS,
 ) -> bool:
     """Return True if a bottom dialogue cue exceeds comfortable single-line character limits."""
-    if cue.get("pos") == "top" or cue.get("motion") or cue.get("credit"):
+    if _is_top_pos(cue) or cue.get("motion") or cue.get("credit"):
         return False
     zh = (cue.get("zh") or "").strip()
     en = (cue.get("en") or "").strip()
@@ -1931,7 +1968,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
     for i, s in enumerate(subtitles):
         zh = (s.get("zh") or "").strip()
         en = (s.get("en") or "").strip()
-        is_top = s.get("pos") == "top"
+        is_top = _is_top_pos(s)
         st = int(s.get("start_ms", 0))
         ed = int(s.get("end_ms", 0))
 
@@ -1944,7 +1981,9 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
             credit_row_count += 1
             continue
 
-        if (en and not zh and is_pure_sdh_noise(en)) or (zh and not en and is_sdh_sound_cue(zh)):
+        if (en and not zh and is_pure_sdh_noise(en) and not _has_music_symbol(en)) or (
+            zh and not en and is_sdh_sound_cue(zh) and not _has_music_symbol(zh)
+        ):
             pure_sdh_row_count += 1
             continue
 
@@ -1960,8 +1999,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
                 orphan_dash_count += 1
 
         if en and (
-            _SDH_INLINE_TAG_RE.search(en)
-            or "♪" in en
+            any(not _has_music_symbol(m.group(0)) for m in _SDH_INLINE_TAG_RE.finditer(en))
             or _SDH_SPEAKER_LEAD_RE.search(en)
             or _SDH_SPEAKER_INLINE_RE.search(en)
         ):
@@ -2031,16 +2069,16 @@ def clean_sdh_and_hearing_tags(
         zh = (row.get("zh") or "").strip()
         en = (row.get("en") or "").strip()
 
-        if zh and is_sdh_sound_cue(zh):
+        if zh and is_sdh_sound_cue(zh) and not _has_music_symbol(zh):
             zh = ""
 
         if en:
-            if is_pure_sdh_noise(en):
+            if is_pure_sdh_noise(en) and not _has_music_symbol(en):
                 en = ""
             elif clean_inline:
-                was_full_lyric = bool(re.match(r"^[\s\-–—]*[♪♫♬]", en) and re.search(r"[♪♫♬][\s\"'”’)]*$", en))
-                new_en = _SDH_INLINE_TAG_RE.sub(" ", en)
-                new_en = re.sub(r"[♪♫♬]+", " ", new_en)
+                new_en = _SDH_INLINE_TAG_RE.sub(
+                    lambda m: m.group(0) if _has_music_symbol(m.group(0)) else " ", en
+                )
                 new_en = _SDH_SPEAKER_LEAD_RE.sub(r"\1", new_en)
                 new_en = _SDH_SPEAKER_INLINE_RE.sub(" ", new_en)
                 new_en = re.sub(r"\s+", " ", new_en).strip()
@@ -2048,13 +2086,16 @@ def clean_sdh_and_hearing_tags(
                 new_en = re.sub(r"\s+-(?![-\d])\s*$", "", new_en).strip()
                 if new_en.startswith("-") and " - " not in new_en[1:]:
                     new_en = re.sub(r"^-\s*", "", new_en).strip()
-                if is_pure_sdh_noise(new_en):
+                if is_pure_sdh_noise(new_en) and not _has_music_symbol(new_en):
                     new_en = ""
-                elif was_full_lyric:
-                    row["lyric"] = True
                 if new_en != en:
                     cleaned_inline += 1
                     en = new_en
+
+        if (_has_music_symbol(zh) or _has_music_symbol(en) or row.get("lyric")) and not row.get("credit"):
+            row["lyric"] = True
+            if not row.get("motion") and row.get("pos") != "top_right":
+                row["pos"] = "top_right"
 
         row["zh"] = zh
         row["en"] = en
@@ -2191,8 +2232,8 @@ def fix_split_orphan_lines(
             )
             if (
                 complementary
-                and a.get("pos") != "top"
-                and b.get("pos") != "top"
+                and not _is_top_pos(a)
+                and not _is_top_pos(b)
                 and not a.get("motion")
                 and not b.get("motion")
                 and not a.get("lyric")
@@ -2362,7 +2403,7 @@ def fix_overlapping_timestamps(subtitles: list[dict[str, Any]]) -> tuple[list[di
     fixed = 0
     prev_idx = -1
     for i, row in enumerate(out):
-        if row.get("pos") == "top" or row.get("motion"):
+        if _is_top_pos(row) or row.get("motion"):
             continue
         if prev_idx >= 0:
             prev = out[prev_idx]
@@ -3504,7 +3545,7 @@ def _emit_three_staggered_cues(
 
 
 def _is_clean_single_lang_orphan(row: dict[str, Any], lang: str) -> bool:
-    if row.get("pos") == "top" or row.get("motion") or row.get("credit"):
+    if _is_top_pos(row) or row.get("motion") or row.get("credit"):
         return False
     zh = (row.get("zh") or "").strip()
     en = (row.get("en") or "").strip()
@@ -3562,7 +3603,7 @@ def split_dual_speaker_and_clean_dashes(
         dur = end_ms - start_ms
 
         if is_sym_dual:
-            if split_dual and row.get("pos") != "top" and dur >= min_split_dur_ms:
+            if split_dual and not _is_top_pos(row) and dur >= min_split_dur_ms:
                 zt1, zt2 = zh_turns if zh_turns else ("", "")
                 et1, et2 = en_turns if en_turns else ("", "")
                 w1 = max(1, len(zt1) * 2 + len(et1))
@@ -3593,7 +3634,7 @@ def split_dual_speaker_and_clean_dashes(
             continue
 
         # Asymmetric dual-speaker: EN has 2 turns ['- A', '- B'], ZH is single-turn non-empty
-        if split_dual and row.get("pos") != "top" and zh and en_turns and len(en_turns) == 2 and not zh_turns:
+        if split_dual and not _is_top_pos(row) and zh and en_turns and len(en_turns) == 2 and not zh_turns:
             et1, et2 = en_turns
             clean_zh = _strip_leading_speaker_dash(zh)
             # 0) Staggered [1:2] + [2:1] or [1:2] + [1:1 multi-clause ZH] handoff with next row!
@@ -3601,7 +3642,7 @@ def split_dual_speaker_and_clean_dashes(
                 nxt = subtitles[i + 1]
                 nxt_s = int(nxt.get("start_ms", 0))
                 if (
-                    nxt.get("pos") != "top"
+                    not _is_top_pos(nxt)
                     and not nxt.get("motion")
                     and not nxt.get("credit")
                     and nxt_s - end_ms <= 900
@@ -3693,7 +3734,7 @@ def split_dual_speaker_and_clean_dashes(
                 continue
 
         # Mirror asymmetric dual-speaker: ZH has 2 turns, EN is single-turn non-empty
-        if split_dual and row.get("pos") != "top" and en and zh_turns and len(zh_turns) == 2 and not en_turns:
+        if split_dual and not _is_top_pos(row) and en and zh_turns and len(zh_turns) == 2 and not en_turns:
             zt1, zt2 = zh_turns
             clean_en = _strip_leading_speaker_dash(en)
             # 0) Staggered [2:1] + [1:2] (EXACT SCREENSHOT PATTERN!) or [2:1] + [1:1 multi-sentence EN] handoff!
@@ -3701,7 +3742,7 @@ def split_dual_speaker_and_clean_dashes(
                 nxt = subtitles[i + 1]
                 nxt_s = int(nxt.get("start_ms", 0))
                 if (
-                    nxt.get("pos") != "top"
+                    not _is_top_pos(nxt)
                     and not nxt.get("motion")
                     and not nxt.get("credit")
                     and nxt_s - end_ms <= 900
@@ -4631,9 +4672,16 @@ def export_ass(
         zh = esc_ass(item.get("zh") or "")
         en = esc_ass(item.get("en") or "")
         tracked = bool(item.get("motion"))
+        is_top_right = item.get("pos") == "top_right" and not tracked
         is_top_note = item.get("pos") == "top" and not tracked
         override = _cue_style_override(item)
-        layout = note_layout if is_top_note else style
+        lyric_layout = {
+            **style,
+            "margin_v": 36,
+            "box_mode": False,
+            "blur": 0 if style.get("box_mode") else style.get("blur", 2.0),
+        }
+        layout = lyric_layout if is_top_right else (note_layout if is_top_note else style)
         if override:
             layout = {**layout, **override}
         order = layout.get("order", "zh_top")
@@ -4667,6 +4715,29 @@ def export_ass(
         sub_anim_tag = main_anim_tag if layout.get("sub_anim", True) is not False else ""
         start_str = format_ass_timestamp(item["start_ms"])
         end_str = format_ass_timestamp(item["end_ms"])
+
+        if is_top_right:
+            # Top-right music/lyric cue (Layer 2, Alignment 9 at top-right corner)
+            parts_tr = [p for p in ([zh, en] if order == "zh_top" else [en, zh]) if p]
+            if lang_mode == "zh_only":
+                parts_tr = [zh] if zh else []
+            elif lang_mode == "en_only":
+                parts_tr = [en] if en else []
+            if parts_tr:
+                base_tr = base_zh if zh else base_en
+                tr_cfg = {
+                    **base_tr,
+                    "margin_r": max(42, int(base_tr.get("margin_r", 11))),
+                    **(override.get("zh", {}) if (override and zh) else (override.get("en", {}) if override else {})),
+                }
+                name = style_name(tr_cfg, layout, alignment=9)
+                tr_grad = "" if box_mode else build_ass_gradient_tag(tr_cfg.get("gradient"))
+                tr_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, tr_grad)
+                joined_tr = "\\N".join(parts_tr)
+                events.append(
+                    f"Dialogue: 2,{start_str},{end_str},{name},,0,0,0,,{tr_prefix}{joined_tr}"
+                )
+            continue
 
         if is_top_note:
             # Top-screen annotation / sign row (Layer 2, Alignment 8 at top center)
