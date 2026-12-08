@@ -2078,7 +2078,7 @@ def clean_sdh_and_hearing_tags(
             elif clean_inline:
                 new_en = _SDH_INLINE_TAG_RE.sub(
                     lambda m: m.group(0) if _has_music_symbol(m.group(0)) else " ", en
-                )
+                ).lstrip()
                 new_en = _SDH_SPEAKER_LEAD_RE.sub(r"\1", new_en)
                 new_en = _SDH_SPEAKER_INLINE_RE.sub(" ", new_en)
                 new_en = re.sub(r"\s+", " ", new_en).strip()
@@ -4727,9 +4727,9 @@ def export_ass(
                 base_tr = base_zh if zh else base_en
                 tr_cfg = {
                     **base_tr,
-                    "margin_r": max(42, int(base_tr.get("margin_r", 11))),
                     **(override.get("zh", {}) if (override and zh) else (override.get("en", {}) if override else {})),
                 }
+                tr_cfg["margin_r"] = max(42, int(tr_cfg.get("margin_r", 11)))
                 name = style_name(tr_cfg, layout, alignment=9)
                 tr_grad = "" if box_mode else build_ass_gradient_tag(tr_cfg.get("gradient"))
                 tr_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, tr_grad)
