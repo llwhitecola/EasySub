@@ -61,7 +61,7 @@
 - **libass 同源度量预览**：16:9 实时 1:1 渲染，预览位置与字号与导出文件一致；支持直接在画面上**拖动字幕调高度、双击改词**。
 - **动态跟随标注**：暂停视频点右上角「跟随标注」，框选移动的路牌/招牌即可本机自动追踪位置，跑偏处可随时「校正跟随位置」；工程 JSON 保留可编辑轨迹，ASS 导出动态位移。
 - **歌词特效工坊（叙事中心制 v4.2）**：
-  - 内置「创作引导（3 问智能推荐）」「精细调节（5 大母题 16 套电影导演美学包 + 22 款 MV 四角渐变色板 + 8 种节奏联动 `\t()` 动效 + 副字幕自动降亮 20% + HDR 压暗 + 审美冲突提醒）」与「字幕叙事美学手册」。
+  - 内置「创作引导（3 问智能推荐）」「精细调节（5 大母题 16 套电影导演美学包 + 22 款 MV 四角渐变色板 + 8 种带缓动曲线的节奏联动 `\t()` 动效 + 副字幕自动降亮 20% + HDR 压暗 + 审美冲突提醒）」与「字幕叙事美学手册」。
   - 一键扫描 `♪` 音符插曲行、指定句号区间、当前句或全片应用；ASS 原生输出 `\1vc` 四角渐变 + `\1c` 兜底，画布预览与蓝光 SUP 压制均可呈现真渐变。
 
 ### ⚡ 声波时间轴 & 流畅编辑体验
@@ -80,21 +80,21 @@
   - **智能分割长句**：结合语法意群、声波换气低谷与跨语词义锚点精准切分超长句，自动拦截英汉倒装与过短闪屏句。
   - **空域语法平衡折行**：预览与 `.ASS` / `.SUP` 导出同源折行，对不宜拆轴的偏长句自动在最佳语法边界插入 `\N` 折为平衡双行。
   - **双人对话自愈**：支持 1:2 / 2:1 双人对话合轴精确直配、单侧双人多句拆配防丢词、跨行错位交接自愈，并自动隔离未翻译的 `♪` 背景歌词行。
-  - **一键清洗**：清除听障音效（SDH）、行尾孤立破折号与制作组署名，零残留修平时间重叠，AI 自动补全漏译。
+  - **一键清洗**：清除中英文听障音效（SDH）、行尾孤立破折号/斜杠与制作组署名，双向拦截纯音效抢占短台词错位，零残留修平时间重叠，AI 自动补全漏译。
 - **多源导入合并**：导入已有双语 `.srt` / `.ass` / `.vtt` 自动拆分中英两栏；两份独立单语字幕按时间轴重叠智能对齐合并；支持粘贴纯文本一键成轴。
 
 ### 💿 专业 `.ASS` / `.SRT` 导出 & 蓝光 `.SUP` (PGS) 压制
 - **标准 `.ASS` 导出**：`1920×1080` 标准脚本，长句多行绝不发生中英文重叠。
-- **蓝光原盘 `.SUP` (PGS) 图形字幕引擎**：支持 `1080p` / `4K UHD` / `720p`、`23.976`–`59.94 fps`、顶部注释 + 底部双语双窗口 PGS 编码，并支持本地 `.ass` 整季批量直转 `.sup`，让芝杜、Infuse、Plex、Jellyfin 与蓝光碟机**无需安装字体即可 100% 还原特效**。
+- **蓝光原盘 `.SUP` (PGS) 图形字幕引擎**：支持 `1080p` / `4K UHD` / `720p`、`23.976`–`59.94 fps`、顶部注释 + 底部双语双窗口偶数对齐 PGS 编码；采用 **`libimagequant` 感知调色板量化**与**全范围 RGB → BT.709 单次转换**（纯白/纯黑描边不发灰、抗锯齿与渐变细腻），并支持本地 `.ass` 整季批量直转 `.sup`，让芝杜、Infuse、Plex、Jellyfin 与蓝光碟机**无需安装字体即可 100% 还原特效**。
 
 <details>
-<summary>📌 展开查看：带 <code>\1vc</code> 四角渐变歌词压制 SUP 的 VSFilterMod 配置说明</summary>
+<summary>📌 展开查看：带 <code>\1vc</code> / <code>\1va</code> / <code>\1-7img</code> 特效压制 SUP 的 VSFilterMod 配置说明</summary>
 
-「蓝光 SUP 压制」默认使用 `libass`。如需在 `.SUP` 中渲染带 `\1vc` 四角渐变的歌词特效，可在同一导出窗口将渲染器切换为 **VSFilterMod · AviSynth+** 并选择 `VSFilterMod.dll`（当前字幕与批量 ASS 转换均支持）：
+「蓝光 SUP 压制」默认使用 `libass`（已内置全范围色彩还原与 `\1vc` 渐变支持）。如需完整还原 `\1-4vc`、`\1-4va` 渐变透明、`\1-7img` PNG 纹理（自动解析相对路径）等 VSFilterMod 扩展特效，可在同一导出窗口将渲染器切换为 **VSFilterMod · AviSynth+** 并选择 64 位 `VSFilterMod.dll`（当前字幕与批量 ASS 转换均支持）：
 
-1. 安装 [AviSynth+](https://github.com/AviSynth/AviSynthPlus/releases)
-2. 准备支持 AviSynth 输入的 FFmpeg
-3. 下载 [VSFilterMod 插件](https://github.com/Selur/VSFilterMod/releases/tag/v5.4.0)（可从 Windows x64 wheel 中解压 `VSFilterMod.dll`）
+1. 安装 [AviSynth+](https://github.com/AviSynth/AviSynthPlus/releases)（保留 64 位运行时）
+2. 安装支持 `--enable-avisynth` 的 64 位 FFmpeg：前往 [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) 下载 `ffmpeg-release-full.7z`，或运行 `winget install Gyan.FFmpeg`（可通过 `ffmpeg -demuxers | Select-String avisynth` 验证）
+3. 准备 64 位 `VSFilterMod.dll`（如 [Asd-g/AviSynth-VSFilterMod](https://github.com/Asd-g/AviSynth-VSFilterMod/releases) 或 [Selur/VSFilterMod](https://github.com/Selur/VSFilterMod/releases/tag/v5.4.0)）
 4. 以上三者须保持相同架构位数（均为 x64）
 
 > 注：PGS (`.sup`) 每个字幕区间输出静态位图，如需保留逐帧位移或淡入淡出动效请直接导出 `.ass`。
@@ -125,21 +125,21 @@
 
 ```bash
 pip install -r requirements-build.txt
-python tools/build_exe.py 1.9.11
-python tools/smoke_test.py dist/EasySubStudio-v1.9.11.exe
+python tools/build_exe.py 1.9.17
+python tools/smoke_test.py dist/EasySubStudio-v1.9.17.exe
 ```
 
 > `smoke_test.py` 会自动拉起刚编好的 exe 检查窗口就绪、版本号、后端模板、内置字体、字幕处理与正常退出，所有测试数据均写入临时目录。
 
 ### 触发 GitHub Actions 自动发版
 
-1. 在 `release-notes/` 下新增对应版本的更新说明（如 `release-notes/v1.9.11.md`，首行 `# 标题` 作为 Release 标题，下载说明与 SHA-256 会自动附带）。
+1. 在 `release-notes/` 下新增对应版本的更新说明（如 `release-notes/v1.9.17.md`，首行 `# 标题` 作为 Release 标题，下载说明与 SHA-256 会自动附带）。
 2. 提交到 `main` 并推送版本标签：
    ```bash
-   git tag v1.9.11
-   git push origin v1.9.11
+   git tag v1.9.17
+   git push origin v1.9.17
    ```
-   GitHub Actions 会自动在 Windows Runner 上打包并执行烟雾测试，全部通过后自动创建 Release 并上传 `.exe`；带后缀的标签（如 `v1.9.11-beta1`）会自动标记为 Pre-release。
+   GitHub Actions 会自动在 Windows Runner 上打包并执行烟雾测试，全部通过后自动创建 Release 并上传 `.exe`；带后缀的标签（如 `v1.9.17-beta1`）会自动标记为 Pre-release。
 3. 如需先演练，可将分支推送至 `ci/*`：执行完整构建与草稿发布核对，随后自动删除草稿。
 
 ---
@@ -153,7 +153,7 @@ python tools/smoke_test.py dist/EasySubStudio-v1.9.11.exe
 - `core/lyrics_fx.py`：歌词特效工坊后端引擎（`\1vc` 四角渐变与节奏 `\t()` 动效标签生成）
 - `core/media_ai.py`：FFmpeg 声波峰值提取、离线 Faster-Whisper 语音识别、专有名词锁定与多引擎双语翻译服务
 - `core/motion.py`：视频目标动态追踪与跟随标注轨迹插值
-- `core/sup_export.py`：`libass` / `VSFilterMod` 透明渲染 + 8-bit RGBA 调色板量化 + 蓝光 HDMV PGS (`.sup`) 双窗口编码器
+- `core/sup_export.py`：`libass` / `VSFilterMod` 全范围透明渲染 + `libimagequant` 8-bit 感知调色板量化 + 蓝光 HDMV PGS (`.sup`) 双窗口编码器
 - `core/tmdb.py`：TMDB / Wikidata 影片信息与角色表检索
 - `core/windows_ass_fonts.py`：Windows 本机字体枚举与 ASS 字体回退匹配
 - `ui/`：原生 ES 模块前端（无构建步骤），含 `index.html`、`css/`（浅/深色与四套氛围色变量）、`js/`（状态管理、libass 对齐预览、声波时间轴、虚拟台词表、歌词工坊、命令面板）与 `fonts/`（思源黑体/宋体界面子集，SIL OFL 1.1）
@@ -165,6 +165,7 @@ python tools/smoke_test.py dist/EasySubStudio-v1.9.11.exe
 ```bash
 python tools/check_layout.py   # 字幕预设行距、折行与 ASS 导出校验
 python tools/check_merge.py    # 双语合轴、双人拆句与智能精修校验
+python tools/check_sup.py      # 蓝光 SUP 全范围色彩、渐变与调色板量化校验
 ```
 
 </details>
