@@ -2683,23 +2683,22 @@ def _normalize_zh_single_turn_punct(zh_raw: str) -> str:
     if has_cjk(zh):
         # Convert ASCII '...' to Chinese ellipsis '……'
         zh = re.sub(r"\.{3,}", "……", zh)
-        # Convert half-width ? / ! to authentic full-width Chinese ？ / ！
-        zh = zh.replace("?", "？").replace("!", "！")
     # Strip stray trailing slash or single dash artifacts (e.g. '他总得出门吧 /', '那上学呢 /？', '火车！-！', '哎哟…-')
     zh = re.sub(r"\s*/\s*([？！?!。，,]*)$", r"\1", zh)
-    zh = re.sub(r"([！？])\s*[-－]\s*[！？]+$", r"\1", zh)
+    zh = re.sub(r"([！？?!])\s*[-－]\s*[！？?!]+$", r"\1", zh)
     zh = re.sub(r"(?<![\-－])[-－]\s*$", "", zh).strip()
-    # Strip trailing periods/commas/semicolons right before optional closing quotes or end of turn
-    zh = re.sub(r"[。，、；;]+([\"”』」]?)$", r"\1", zh)
-    zh = re.sub(r"(?<!\.)\.(?!\.)([\"”』」]?)$", r"\1", zh)
-    # Replace internal Chinese commas/enumeration commas/semicolons/periods with space
-    zh = re.sub(r"[，、；]", " ", zh)
+    # Clear Chinese ! / ！ / ? / ？ tightly inside quotes/brackets without leaving inner spaces
+    zh = re.sub(r"([“‘『「（\(])\s*[!！?？]+", r"\1", zh)
+    zh = re.sub(r"\s*[!！?？]+([”’』」）》\)]+)", r"\1", zh)
+    zh = re.sub(r"\s*[!！?？]+([\"'])(?=\s|$)", r"\1", zh)
+    # Strip trailing periods/commas/semicolons/exclamations/questions right before optional closing quotes/brackets or end of turn
+    zh = re.sub(r"[。，、；;!！?？]+([\"”’'』」）》\)]*)$", r"\1", zh)
+    zh = re.sub(r"(?<!\.)\.(?!\.)([\"”’'』」）》\)]*)$", r"\1", zh)
+    # Replace internal Chinese commas/enumeration commas/semicolons/periods/exclamations/questions with space
+    zh = re.sub(r"[，、；!！?？]+", " ", zh)
     zh = re.sub(r"(?<=[\u4e00-\u9fff])\s*,\s*|\s*,\s*(?=[\u4e00-\u9fff])", " ", zh)
     zh = re.sub(r"。+", " ", zh)
     zh = re.sub(r"\s+", " ", zh).strip()
-    if has_cjk(zh):
-        # Full-width ！ and ？ already include right-side glyph padding; drop redundant trailing space
-        zh = re.sub(r"([！？])\s+(?!-(?![-\d]))", r"\1", zh)
     return zh
 
 
@@ -4060,10 +4059,10 @@ def format_us_drama_punctuation(
 ) -> dict[str, Any]:
     """
     Clean and normalize subtitle punctuation & dialogue dashes:
-      - Full-width Chinese ！ / ？ / …… on Chinese lines; half-width ! / ? on English lines
-      - Chinese internal commas/enumeration commas/semicolons -> single space (no space after full-width ！/？)
+      - Clear full-width & half-width ! / ！ / ? / ？ on Chinese lines (internal -> space, trailing -> stripped);
+        normalize half-width ! / ? on English lines
+      - Chinese internal commas/enumeration commas/semicolons -> single space; ASCII '...' -> '……'
       - Strip trailing periods/commas/semicolons on Chinese lines
-      - Project missing ！ / ？ pause hierarchy from paired English lines (e.g. '我说了算！跳 斯温！')
       - Fix unambiguous homophone typos (e.g. '我说的算' -> '我说了算')
       - Scheme A+ for '-': delete single-speaker orphan '-', auto-split >=1.4s symmetric & asymmetric
         dual-speaker '- A - B' cues into dash-free single-speaker cues (and normalize <1.4s overlaps)
@@ -4089,7 +4088,6 @@ def format_us_drama_punctuation(
             norm_zt = [_normalize_zh_single_turn_punct(t) for t in zh_turns]
             if en_turns and len(en_turns) == len(norm_zt):
                 norm_et = [_normalize_en_single_turn_punct(t) for t in en_turns]
-                norm_zt = [_project_en_emotion_single_turn(zt, et) for zt, et in zip(norm_zt, norm_et)]
                 en = "- " + " - ".join(norm_et)
             else:
                 en = _normalize_en_single_turn_punct(orig_en)
@@ -4098,8 +4096,6 @@ def format_us_drama_punctuation(
             en = _normalize_en_single_turn_punct(orig_en)
             if orig_zh.strip() and not row.get("credit") and not is_credits_or_watermark(orig_zh):
                 zh = _normalize_zh_single_turn_punct(orig_zh)
-                if en:
-                    zh = _project_en_emotion_single_turn(zh, en)
             else:
                 zh = re.sub(r"\s+", " ", orig_zh).strip()
 

@@ -269,12 +269,12 @@ def check_large_movie_performance() -> None:
 
 
 def check_ready_made_bilingual_ass_upgrades() -> None:
-    # 1) Full-width Chinese ！？ + homophone typo fix + Scheme A dual-speaker split & orphan '-' removal
+    # 1) Clear full-width & half-width Chinese ！/! & ？/? + homophone typo fix + Scheme A dual-speaker split & orphan '-' removal
     cues = [
-        # #622: full-width ！ projection (no ugly space after full-width ！) + typo fix
-        {"id": 1, "start_ms": 2580_010, "end_ms": 2582_760, "zh": "我说的算 跳 斯温", "en": "I do! Jump, Sven!"},
-        # Full-width ？ projection + typo fix
-        {"id": 2, "start_ms": 2583_000, "end_ms": 2585_000, "zh": "这真是莫明其妙", "en": "Why is this happening?"},
+        # Clear internal & trailing ！/!/?/？ (turning internal clause boundaries into clean single spaces) + typo fix
+        {"id": 1, "start_ms": 2580_010, "end_ms": 2582_760, "zh": "我说的算！跳! 斯温？", "en": "I do! Jump, Sven!"},
+        # Clear trailing half-width & full-width ?/？ + typo fix
+        {"id": 2, "start_ms": 2583_000, "end_ms": 2585_000, "zh": "这真是莫明其妙?!", "en": "Why is this happening?"},
         # #619: 2.38s (>=1.4s) dual-speaker cue with tight '-但我没有' -> splits into 2 dash-free single-speaker cues!
         {
             "id": 3,
@@ -283,8 +283,8 @@ def check_ready_made_bilingual_ass_upgrades() -> None:
             "zh": "- 你差点把我点着! -但我没有",
             "en": "- You almost set me on fire! - But I didn't.",
         },
-        # <1.4s (950ms) rapid overlap dual-speaker -> kept on 1 cue with clean '- A - B' spacing & full-width ！/？
-        {"id": 4, "start_ms": 2571_000, "end_ms": 2571_950, "zh": "-准备好了吗 -迫不急待", "en": "- Ready? - Can't wait!"},
+        # <1.4s (950ms) rapid overlap dual-speaker -> kept on 1 cue with clean '- A - B' spacing & cleared Chinese ！/？
+        {"id": 4, "start_ms": 2571_000, "end_ms": 2571_950, "zh": "-准备好了吗？ -迫不急待！", "en": "- Ready? - Can't wait!"},
         # Single-speaker orphan leading '-' with English hyphenated word 'well-known' -> strips leading '-', keeps 'well-known'!
         {
             "id": 5,
@@ -297,16 +297,16 @@ def check_ready_made_bilingual_ass_upgrades() -> None:
     res = format_us_drama_punctuation(cues)
     out = res["subtitles"]
     assert res["split_count"] == 1 and len(out) == 6, f"Expected 1 dual-speaker split -> 6 cues, got {len(out)}: {out}"
-    assert out[0]["zh"] == "我说了算！跳 斯温！", f"Got: {out[0]['zh']!r}"
-    assert out[1]["zh"] == "这真是莫名其妙？", f"Got: {out[1]['zh']!r}"
-    assert out[2]["zh"] == "你差点把我点着！" and out[2]["en"] == "You almost set me on fire!", f"Got: {out[2]}"
+    assert out[0]["zh"] == "我说了算 跳 斯温", f"Got: {out[0]['zh']!r}"
+    assert out[1]["zh"] == "这真是莫名其妙", f"Got: {out[1]['zh']!r}"
+    assert out[2]["zh"] == "你差点把我点着" and out[2]["en"] == "You almost set me on fire!", f"Got: {out[2]}"
     assert out[3]["zh"] == "但我没有" and out[3]["en"] == "But I didn't.", f"Got: {out[3]}"
-    assert out[4]["zh"] == "- 准备好了吗？ - 迫不及待！", f"Got: {out[4]['zh']!r}"
+    assert out[4]["zh"] == "- 准备好了吗 - 迫不及待", f"Got: {out[4]['zh']!r}"
     assert out[5]["zh"] == "这是个众所周知的事实" and out[5]["en"] == "It's a well-known fact.", f"Got: {out[5]}"
 
     # Manual split button on short dual-speaker cue also strips leading '-' cleanly
     ms1, ms2 = split_subtitle_cue_in_two(out[4])
-    assert ms1["zh"] == "准备好了吗？" and ms2["zh"] == "迫不及待！"
+    assert ms1["zh"] == "准备好了吗" and ms2["zh"] == "迫不及待"
     assert ms1["en"] == "Ready?" and ms2["en"] == "Can't wait!"
 
     # 2) Tiered split priority + cross-lingual ratio sync + waveform breath-valley snapping
@@ -600,8 +600,8 @@ def check_zh_sdh_alignment_punct_and_anim_blur() -> None:
     p_res = format_us_drama_punctuation(dirty)
     p_subs = p_res["subtitles"]
     assert p_subs[0]["zh"] == "他总得出门吧", p_subs[0]
-    assert p_subs[1]["zh"] == "那上学呢？", p_subs[1]
-    assert p_subs[2]["zh"] == "火车！", p_subs[2]
+    assert p_subs[1]["zh"] == "那上学呢", p_subs[1]
+    assert p_subs[2]["zh"] == "火车", p_subs[2]
     assert p_subs[3]["zh"] == "哎哟…", p_subs[3]
 
     # 4) export_ass must NOT emit redundant leading \blur when anim tag already sets initial \blur
