@@ -78,8 +78,28 @@ def check_gradient_palette() -> None:
         assert len(palette) <= 254 * 4
         rgb = np.array(palette, dtype=np.int16).reshape(-1, 4)[indices[:4], :3]
         errors.append(np.mean(np.abs(frame[:4, :, :3] - rgb)))
-    assert errors[1] < errors[0] / 2, errors
-    print("SUP palette keeps subtle gradient steps without exceeding the PGS limit")
+    assert errors[1] < 0.5 and (errors[0] < 0.5 or errors[1] < errors[0] / 2), errors
+    print(f"SUP palette keeps subtle gradient steps (MAE={errors[1]:.3f}) without exceeding the PGS limit")
+
+
+def check_full_range_colors(folder: Path) -> None:
+    cue = {"start_ms": 1000, "end_ms": 2250, "zh": "WHITE", "en": ""}
+    style = {
+        "blur": 0,
+        "zh": {
+            "font": "Arial", "size": 90, "color": "#FFFFFF",
+            "outline": 4, "outline_color": "#000000", "shadow": 0,
+        },
+    }
+    ass = export_ass([cue], style)
+    sup = folder / "full_range.sup"
+    result = convert_ass_content_to_sup(ass, sup, resolution="720p")
+    assert result["events_written"] == 1
+    frame = decode_frame(sup)
+    # Without YCbCr Matrix: None, double TV-range compression caps white around ~218 instead of ~255.
+    peak = int(frame.max())
+    assert peak >= 248, f"Expected full-range white >= 248, got {peak}"
+    print(f"SUP libass export preserves full-range white (peak={peak}/255)")
 
 
 def main() -> None:
@@ -110,6 +130,7 @@ def main() -> None:
         chroma = np.ptp(frame, axis=2)
         assert np.count_nonzero((frame.max(axis=2) > 45) & (chroma > 25)) > 150
         print("Small blurred gradient stays visible after SUP encoding and decoding")
+        check_full_range_colors(Path(folder))
         if args.vsfiltermod_dll:
             check_vsfiltermod(Path(folder), args.vsfiltermod_dll)
 

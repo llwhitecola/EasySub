@@ -1,7 +1,7 @@
 """
 ASS to Blu-ray HDMV PGS (.sup) Graphic Subtitle Encoder Engine.
-Renders with libass or VSFilterMod, then quantizes with Pillow FASTOCTREE
-and encodes Blu-ray PGS RLE.
+Renders with libass or VSFilterMod, then quantizes with libimagequant
+(falling back to Pillow FASTOCTREE/MEDIANCUT) and encodes Blu-ray PGS RLE.
 """
 
 from __future__ import annotations
@@ -17,6 +17,11 @@ from typing import Any, Callable
 
 import numpy as np
 from PIL import Image
+
+try:
+    import imagequant
+except ImportError:  # pragma: no cover - optional fallback if wheel not installed
+    imagequant = None
 
 from core.lyrics_fx import split_ass_vc_for_pgs
 from core.subtitles import (
@@ -50,6 +55,21 @@ PGS_FPS_VALUES: dict[str, float] = {
 
 FAD_TAG_RE = re.compile(r"\\fade?\([^)]*\)", re.IGNORECASE)
 NATIVE_GRADIENT_RE = re.compile(r"\\[1-4]vc\s*\(", re.IGNORECASE)
+YCBCR_MATRIX_RE = re.compile(r"(?im)^\s*YCbCr\s+Matrix\s*:.*$")
+SCRIPT_INFO_RE = re.compile(r"(?im)^(\s*\[Script Info\]\s*)$")
+
+
+def _force_ass_full_range_matrix(header_block: str) -> str:
+    """Force YCbCr Matrix: None in [Script Info] for FFmpeg libass RGBA rendering.
+
+    Without this, FFmpeg's subtitles filter compresses RGB into TV range [16..235]
+    even on an rgba canvas, and our BT.709 PGS encoder would compress it a second time.
+    """
+    if YCBCR_MATRIX_RE.search(header_block):
+        return YCBCR_MATRIX_RE.sub("YCbCr Matrix: None", header_block)
+    if SCRIPT_INFO_RE.search(header_block):
+        return SCRIPT_INFO_RE.sub(r"\1\nYCbCr Matrix: None", header_block, count=1)
+    return f"[Script Info]\nYCbCr Matrix: None\n{header_block}"
 
 
 def validate_vsfiltermod_dll(path: str | Path | None) -> Path:
@@ -141,6 +161,21 @@ def _pack_pgs_segment(seg_type: int, pts_ticks: int, payload: bytes) -> bytes:
     return header + payload
 
 
+def _rgba_to_pgs_ycrcba(r: int, g: int, b: int, a: int) -> tuple[int, int, int, int]:
+    """Convert an (R, G, B, A) entry to ITU-R BT.709 studio-swing (Y, Cr, Cb, A)."""
+    if a == 0:
+        return (16, 128, 128, 0)
+    y = int(round(16.0 + 0.182586 * r + 0.614231 * g + 0.062007 * b))
+    cb = int(round(128.0 - 0.100644 * r - 0.338572 * g + 0.439216 * b))
+    cr = int(round(128.0 + 0.439216 * r - 0.398942 * g - 0.040274 * b))
+    return (
+        max(16, min(235, y)),
+        max(16, min(240, cr)),
+        max(16, min(240, cb)),
+        a,
+    )
+
+
 def _rgba_palette_to_pds_payload(rgba_entries: list[tuple[int, int, int, int]]) -> bytes:
     """
     Convert list of (R, G, B, A) palette entries (up to 256) into a PGS PDS (0x14) payload
@@ -148,16 +183,8 @@ def _rgba_palette_to_pds_payload(rgba_entries: list[tuple[int, int, int, int]]) 
     """
     buf = bytearray([0x00, 0x00])  # palette_id=0, version=0
     for idx, (r, g, b, a) in enumerate(rgba_entries[:256]):
-        if a == 0:
-            buf.extend((idx, 16, 128, 128, 0))
-            continue
-        y = int(round(16.0 + 0.182586 * r + 0.614231 * g + 0.062007 * b))
-        cb = int(round(128.0 - 0.100644 * r - 0.338572 * g + 0.439216 * b))
-        cr = int(round(128.0 + 0.439216 * r - 0.398942 * g - 0.040274 * b))
-        y = max(16, min(235, y))
-        cr = max(16, min(240, cr))
-        cb = max(16, min(240, cb))
-        buf.extend((idx, y, cr, cb, a))
+        y, cr, cb, alpha = _rgba_to_pgs_ycrcba(r, g, b, a)
+        buf.extend((idx, y, cr, cb, alpha))
     return bytes(buf)
 
 
@@ -221,7 +248,7 @@ def _unpremultiply_rgba(frame: np.ndarray) -> np.ndarray:
     rgb = frame[:, :, :3].astype(np.float32)
     scale = np.where(alpha > 0, 255.0 / np.maximum(alpha, 1.0), 0.0)
     out = frame.copy()
-    out[:, :, :3] = np.clip(rgb * scale[:, :, None], 0, 255).astype(np.uint8)
+    out[:, :, :3] = np.rint(np.clip(rgb * scale[:, :, None], 0, 255)).astype(np.uint8)
     return out
 
 
@@ -288,9 +315,9 @@ def _extract_subtitle_regions(frame_rgba: np.ndarray) -> list[tuple[int, int, np
             continue
 
         pad = 2
-        x0 = max(0, int(active_cols[0]) - pad)
+        x0 = max(0, int(active_cols[0]) - pad) & ~1
         x1 = min(W, int(active_cols[-1]) + 1 + pad)
-        y0 = max(0, y0_raw - pad)
+        y0 = max(0, y0_raw - pad) & ~1
         y1 = min(H, y1_raw + 1 + pad)
 
         # Ensure even coordinates/sizes and minimum 8x8 for hardware Blu-ray decoders
@@ -301,13 +328,15 @@ def _extract_subtitle_regions(frame_rgba: np.ndarray) -> list[tuple[int, int, np
         if (x1 - x0) % 2 == 1:
             if x1 < W:
                 x1 += 1
-            elif x0 > 0:
-                x0 -= 1
+            elif x0 >= 2:
+                x0 -= 2
+                x1 = min(W, x1 + 1)
         if (y1 - y0) % 2 == 1:
             if y1 < H:
                 y1 += 1
-            elif y0 > 0:
-                y0 -= 1
+            elif y0 >= 2:
+                y0 -= 2
+                y1 = min(H, y1 + 1)
 
         crop = frame_rgba[y0:y1, x0:x1].copy()
         # Clean near-zero alpha noise
@@ -320,6 +349,24 @@ def _extract_subtitle_regions(frame_rgba: np.ndarray) -> list[tuple[int, int, np
 def _quantize_rgba(
     rgba: np.ndarray, *, preserve_fill: bool
 ) -> tuple[np.ndarray, list[int]]:
+    if imagequant is not None:
+        h, w, _ = rgba.shape
+        dither = 0.25 if preserve_fill else 0.0
+        contiguous = np.ascontiguousarray(rgba, dtype=np.uint8)
+        idx_bytes, raw_pal = imagequant.quantize_raw_rgba_bytes(
+            contiguous.tobytes(),
+            w,
+            h,
+            dithering_level=dither,
+            max_colors=254,
+            min_quality=0,
+            max_quality=100,
+        )
+        indices = np.frombuffer(idx_bytes, dtype=np.uint8).reshape(h, w)
+        used_max = int(indices.max()) if indices.size else 0
+        trimmed_pal = raw_pal[: min(len(raw_pal), (used_max + 1) * 4)]
+        return indices, trimmed_pal
+
     fill = rgba[:, :, 3] >= 244 if preserve_fill else None
     if fill is None or not fill.any():
         indexed = Image.fromarray(rgba).quantize(colors=254, method=Image.Quantize.FASTOCTREE)
@@ -376,10 +423,12 @@ def _quantize_regions_shared_palette(
 
     idx_arr, raw_pal = _quantize_rgba(composite, preserve_fill=preserve_fill)
 
-    # Remap so index 0 is strictly transparent (0,0,0,0) and active colors start at 1..255
+    # Remap so index 0 is strictly transparent (0,0,0,0), active colors start at 1..255,
+    # and entries that collapse to the same BT.709 (Y, Cr, Cb, A) share one palette index.
     used_indices = np.unique(idx_arr)
     remap = np.zeros(256, dtype=np.uint8)
     palette_entries: list[tuple[int, int, int, int]] = [(0, 0, 0, 0)]
+    seen_ycrcba: dict[tuple[int, int, int, int], int] = {}
 
     for old_idx in used_indices.tolist():
         base = old_idx * 4
@@ -390,12 +439,18 @@ def _quantize_regions_shared_palette(
         if a <= 2:
             remap[old_idx] = 0
         else:
-            new_idx = len(palette_entries)
-            if new_idx < 256:
-                palette_entries.append((r, g, b, a))
-                remap[old_idx] = new_idx
+            key = _rgba_to_pgs_ycrcba(r, g, b, a)
+            existing = seen_ycrcba.get(key)
+            if existing is not None:
+                remap[old_idx] = existing
             else:
-                remap[old_idx] = 255
+                new_idx = len(palette_entries)
+                if new_idx < 256:
+                    palette_entries.append((r, g, b, a))
+                    seen_ycrcba[key] = new_idx
+                    remap[old_idx] = new_idx
+                else:
+                    remap[old_idx] = 255
 
     remapped_all = remap[idx_arr]
     # Also force pixels where original composite alpha == 0 to index 0
@@ -687,8 +742,9 @@ def convert_ass_content_to_sup(
                 p[d["end_idx"]] = virt_end
                 synth_event_lines.append("Dialogue: " + ",".join(p))
 
+        render_header = header_block if dll else _force_ass_full_range_matrix(header_block)
         full_synth_ass = (
-            f"{header_block.strip()}\n\n[Events]\n{events_fmt_line}\n"
+            f"{render_header.strip()}\n\n[Events]\n{events_fmt_line}\n"
             + "\n".join(synth_event_lines)
             + "\n"
         )
@@ -697,7 +753,7 @@ def convert_ass_content_to_sup(
         else:
             base_ass, fill_ass, gradients = split_ass_vc_for_pgs(full_synth_ass)
         mask_count = sum(len(corners) for corners in gradients.values())
-        preserve_fill = bool(dll and NATIVE_GRADIENT_RE.search(base_ass))
+        preserve_fill = bool(gradients or (dll and NATIVE_GRADIENT_RE.search(base_ass)))
         synthetic_ass.write_text(base_ass, encoding="utf-8-sig")
         fill_ass_path = tmp_path / "pgs_fill.ass"
         if fill_ass:
