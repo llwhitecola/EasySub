@@ -618,6 +618,25 @@ def check_zh_sdh_alignment_punct_and_anim_blur() -> None:
     assert r"\blur2.5\fscx96" not in ass_lyric, f"Redundant \\blur2.5 emitted:\n{ass_lyric}"
     assert r"\fad(150,150)\fscx96\fscy96\blur3\t(0,400,0.45,\fscx100\fscy100\blur1.5)" in ass_lyric, ass_lyric
 
+    # 5) 3-cue rapid-crosstalk slip ending in a ZH-only orphan must heal cleanly
+    from core.subtitles import fix_split_orphan_lines, smart_wrap_subtitle_line
+    slipped = [
+        {"id": 1, "start_ms": 2729600, "end_ms": 2732920, "zh": "冷静点 我们好好谈", "en": "Stay calm. Let’s just talk about it, okay? I’m done with talking."},
+        {"id": 2, "start_ms": 2732940, "end_ms": 2734070, "zh": "我没什么好谈的了！", "en": "No. No!"},
+        {"id": 3, "start_ms": 2734070, "end_ms": 2735990, "zh": "不 别开枪", "en": ""},
+    ]
+    healed, cnt = fix_split_orphan_lines(slipped, mode="merge")
+    assert cnt >= 1 and len(healed) == 3, (cnt, healed)
+    assert healed[0]["en"] == "Stay calm. Let’s just talk about it, okay?", healed[0]
+    assert healed[1]["en"] == "I’m done with talking.", healed[1]
+    assert healed[2]["en"] == "No. No!", healed[2]
+
+    # 6) 3+ speaker turns on one line should wrap cleanly at a speaker '-' boundary
+    wrapped_multi, ln_cnt = smart_wrap_subtitle_line(
+        "- 旺达…… - 嘿…… - 嘿 会没事的 好吗？ - 我去把车开过来", 70, 93, 21
+    )
+    assert ln_cnt == 2 and r"\N- " in wrapped_multi, (wrapped_multi, ln_cnt)
+
 
 if __name__ == "__main__":
     check_flaw1_symmetry_and_no_snowball()

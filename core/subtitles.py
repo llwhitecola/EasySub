@@ -2274,6 +2274,124 @@ def _smart_split_long_sentence_by_hint(
     return " ".join(words[:best_k]).strip(), " ".join(words[best_k:]).strip()
 
 
+_EN_SENTENCE_BREAK_RE = re.compile(r'[.!?]["”’\')\]]*\s+(?=[A-Z0-9"“‘\'(\[])')
+
+
+def _visual_lang_units(zh: str, en: str) -> tuple[float, float]:
+    zh_clean = re.sub(r"[\s\W_]+", "", zh or "")
+    en_clean = re.sub(r"\s+", " ", (en or "").strip())
+    return float(len(zh_clean)) * 3.0, float(len(en_clean))
+
+
+def _heal_shifted_orphan_chains(
+    work: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    Recover 3-cue rapid-crosstalk slips ending in a single-language orphan:
+      c0: [short ZH | EN_part1. EN_part2.]
+      c1: [ZH_part2 | EN_part3]
+      c2: [ZH_part3 | '']   (ZH-only orphan)
+    (and the symmetric mirror with an EN-only orphan at c2).
+    Only fires when all 3 cues are tightly contiguous (<= 350ms), c0 has a clean
+    sentence boundary, and shifting strictly reduces bilingual length imbalance.
+    """
+    n = len(work)
+    if n < 3:
+        return work, 0
+
+    def _eligible(row: dict[str, Any]) -> bool:
+        return (
+            not _is_top_pos(row)
+            and not row.get("motion")
+            and not row.get("credit")
+            and not row.get("lyric")
+        )
+
+    out = [dict(x) for x in work]
+    healed = 0
+    i = 0
+    while i + 2 < n:
+        c0, c1, c2 = out[i], out[i + 1], out[i + 2]
+        if not (_eligible(c0) and _eligible(c1) and _eligible(c2)):
+            i += 1
+            continue
+        gap01 = int(c1.get("start_ms", 0)) - int(c0.get("end_ms", 0))
+        gap12 = int(c2.get("start_ms", 0)) - int(c1.get("end_ms", 0))
+        if gap01 > 350 or gap12 > 350 or gap01 < -500 or gap12 < -500:
+            i += 1
+            continue
+
+        z0, e0 = (c0.get("zh") or "").strip(), (c0.get("en") or "").strip()
+        z1, e1 = (c1.get("zh") or "").strip(), (c1.get("en") or "").strip()
+        z2, e2 = (c2.get("zh") or "").strip(), (c2.get("en") or "").strip()
+
+        # Case 1: c0 & c1 bilingual, c2 is a clean ZH-only orphan, c0.en holds 2+ sentences
+        if (
+            z0 and e0 and z1 and e1 and z2 and not e2
+            and not is_credits_or_watermark(z2)
+            and not is_sdh_sound_cue(z2)
+            and not _is_zh_scene_note(z2)
+            and _has_multiple_en_utterances(e0)
+        ):
+            splits = [m.end() for m in _EN_SENTENCE_BREAK_RE.finditer(e0)]
+            u0z, u0e = _visual_lang_units(z0, e0)
+            u1z, u1e = _visual_lang_units(z1, e1)
+            u2z, _ = _visual_lang_units(z2, "")
+            before_c1 = abs(u1z - u1e)
+            before_total = abs(u0z - u0e) + before_c1 + u2z
+            best: tuple[float, str, str] | None = None
+            for pos in splits:
+                e_head = e0[:pos].strip()
+                e_tail = e0[pos:].strip()
+                if len(re.findall(r"[A-Za-z0-9']+", e_head)) < 2 or len(re.findall(r"[A-Za-z0-9']+", e_tail)) < 2:
+                    continue
+                _, uh = _visual_lang_units("", e_head)
+                _, ut = _visual_lang_units("", e_tail)
+                after_c1 = abs(u1z - ut)
+                after_total = abs(u0z - uh) + after_c1 + abs(u2z - u1e)
+                if after_c1 < before_c1 and after_total <= before_total * 0.65:
+                    if best is None or after_total < best[0]:
+                        best = (after_total, e_head, e_tail)
+            if best is not None:
+                _, e_head, e_tail = best
+                c0["en"] = e_head
+                c1["en"] = e_tail
+                c2["en"] = e1
+                healed += 1
+                i += 3
+                continue
+
+        # Case 2: symmetric mirror — c0 & c1 bilingual, c2 is a clean EN-only orphan, c0.zh holds 2+ clauses
+        if (
+            z0 and e0 and z1 and e1 and e2 and not z2
+            and not is_credits_or_watermark(e2)
+            and not is_pure_sdh_noise(e2)
+            and _has_multiple_zh_clauses(z0)
+        ):
+            u0z, u0e = _visual_lang_units(z0, e0)
+            u1z, u1e = _visual_lang_units(z1, e1)
+            _, u2e = _visual_lang_units("", e2)
+            before_c1 = abs(u1z - u1e)
+            before_total = abs(u0z - u0e) + before_c1 + u2e
+            ratio = max(0.2, min(0.8, u0e / max(1.0, u0e + u1e)))
+            z_head, z_tail, z_tier, _ = _find_tiered_split_point(z0, ratio)
+            if z_tier >= 1 and len(z_head) >= 2 and len(z_tail) >= 2:
+                uh, _ = _visual_lang_units(z_head, "")
+                ut, _ = _visual_lang_units(z_tail, "")
+                after_c1 = abs(ut - u1e)
+                after_total = abs(uh - u0e) + after_c1 + abs(u1z - u2e)
+                if after_c1 < before_c1 and after_total <= before_total * 0.65:
+                    c0["zh"] = z_head
+                    c1["zh"] = z_tail
+                    c2["zh"] = z1
+                    healed += 1
+                    i += 3
+                    continue
+
+        i += 1
+    return out, healed
+
+
 def fix_split_orphan_lines(
     subtitles: list[dict[str, Any]],
     mode: str = "merge",
@@ -2286,6 +2404,11 @@ def fix_split_orphan_lines(
     """
     work = [dict(x) for x in subtitles]
     fixed_count = 0
+
+    # First, recover 3-cue rapid-crosstalk slips ending in a single-language orphan
+    # before orphan-merging would otherwise glue the orphan onto the wrong cue.
+    work, chain_healed = _heal_shifted_orphan_chains(work)
+    fixed_count += chain_healed
 
     # First, pair any touching/overlapping complementary single-language neighbors
     # (e.g., ZH-only '趴下！' [4:25-4:28] immediately touching EN-only 'Get down!' [4:28-4:29]).
@@ -4603,6 +4726,31 @@ def smart_wrap_subtitle_line(
     is_cjk = has_cjk(clean)
     comfort_w = min(hard_avail_w, 1820.0 if is_cjk else 1600.0)
     est_w = _estimate_text_px_width(clean, fsize, sx)
+
+    # Multi-speaker lines: wrap cleanly at a speaker turn boundary rather than
+    # jamming 3+ speakers onto one line or splitting mid-utterance.
+    turns = _extract_dual_speaker_turns(clean)
+    if turns and (
+        (len(turns) >= 3 and est_w > comfort_w * 0.65)
+        or (len(turns) >= 2 and est_w > comfort_w)
+    ):
+        best_split: tuple[float, str, str] | None = None
+        for k in range(1, len(turns)):
+            top = "- " + " - ".join(turns[:k])
+            bot = "- " + " - ".join(turns[k:])
+            wt = _estimate_text_px_width(top, fsize, sx)
+            wb = _estimate_text_px_width(bot, fsize, sx)
+            penalty = abs(wt - wb) + (max(0.0, wt - hard_avail_w) + max(0.0, wb - hard_avail_w)) * 4.0
+            if best_split is None or penalty < best_split[0]:
+                best_split = (penalty, top, bot)
+        if best_split is not None:
+            _, top, bot = best_split
+            total_ln = (
+                max(1, int(math.ceil(_estimate_text_px_width(top, fsize, sx) / hard_avail_w)))
+                + max(1, int(math.ceil(_estimate_text_px_width(bot, fsize, sx) / hard_avail_w)))
+            )
+            return f"{top}\\N{bot}", max(2, total_ln)
+
     if est_w <= comfort_w:
         return clean, 1
 
