@@ -15,7 +15,7 @@ ASS_VC_RE = re.compile(
     re.IGNORECASE,
 )
 _MASK_DECORATION_RE = re.compile(
-    r"\\(?:[xy]?(?:bord|shad)|blur|be)\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)", re.IGNORECASE
+    r"\\(?:[xy]?(?:bord|shad|blur)|be)\s*[+-]?(?:\d+(?:\.\d*)?|\.\d+)", re.IGNORECASE
 )
 _ALPHA_TAG_RE = re.compile(r"\\alpha(&H[0-9a-fA-F]{1,2}&?)", re.IGNORECASE)
 _PRIMARY_ALPHA_RE = re.compile(r"\\1a&H[0-9a-fA-F]{1,2}&?", re.IGNORECASE)
@@ -113,21 +113,21 @@ def build_ass_anim_tag(anim_id: Any, anim_mult: Any = 1.0) -> str:
 
     if anim_id == "snyder_push":
         t1, t2 = _scale_t(0, 600, mult)
-        return f"\\fscx106\\fscy106\\blur2\\t({t1},{t2},\\fscx100\\fscy100\\blur1)"
+        return f"\\fscx106\\fscy106\\blur2\\t({t1},{t2},0.5,\\fscx100\\fscy100\\blur1)"
     if anim_id == "nolan_dissolve":
         t1, t2 = _scale_t(0, 900, mult)
-        return f"\\fscx103\\fscy103\\blur3\\t({t1},{t2},\\fscx100\\fscy100\\blur1.5)"
+        return f"\\fscx103\\fscy103\\blur3\\t({t1},{t2},0.55,\\fscx100\\fscy100\\blur1.5)"
     if anim_id == "wkw_afterimage":
         a1, a2 = _scale_t(0, 500, mult)
         b1, b2 = _scale_t(1800, 2400, mult)
-        return f"\\blur5\\t({a1},{a2},\\blur1.5)\\t({b1},{b2},\\blur4)"
+        return f"\\blur5\\t({a1},{a2},0.45,\\blur1.5)\\t({b1},{b2},1.6,\\blur4)"
     if anim_id == "shinkai_focus":
         t1, t2 = _scale_t(0, 400, mult)
-        return f"\\fscx96\\fscy96\\blur3\\t({t1},{t2},\\fscx100\\fscy100\\blur1.5)"
+        return f"\\fscx96\\fscy96\\blur3\\t({t1},{t2},0.45,\\fscx100\\fscy100\\blur1.5)"
     if anim_id == "breath_glow":
         a1, a2 = _scale_t(0, 900, mult)
         b1, b2 = _scale_t(900, 1800, mult)
-        return f"\\t({a1},{a2},\\blur4)\\t({b1},{b2},\\blur1.5)"
+        return f"\\t({a1},{a2},0.7,\\blur4)\\t({b1},{b2},1.4,\\blur1.5)"
     if anim_id == "neon_flicker":
         a1, a2 = _scale_t(0, 100, mult)
         b1, b2 = _scale_t(100, 200, mult)
@@ -139,7 +139,7 @@ def build_ass_anim_tag(anim_id: Any, anim_mult: Any = 1.0) -> str:
         )
     if anim_id == "impact_flash":
         t1, t2 = _scale_t(0, 180, mult)
-        return f"\\fscx128\\fscy128\\blur8\\alpha&H88&\\t({t1},{t2},\\fscx100\\fscy100\\blur0.5\\alpha&H00&)"
+        return f"\\fscx128\\fscy128\\blur8\\alpha&H88&\\t({t1},{t2},0.35,\\fscx100\\fscy100\\blur0.5\\alpha&H00&)"
     return ""
 
 

@@ -616,7 +616,7 @@ def check_zh_sdh_alignment_punct_and_anim_blur() -> None:
     }
     ass_lyric = export_ass([lyric_cue], DEFAULT_PRESETS[0], "bilingual")
     assert r"\blur2.5\fscx96" not in ass_lyric, f"Redundant \\blur2.5 emitted:\n{ass_lyric}"
-    assert r"\fad(150,150)\fscx96\fscy96\blur3\t(0,400,\fscx100\fscy100\blur1.5)" in ass_lyric, ass_lyric
+    assert r"\fad(150,150)\fscx96\fscy96\blur3\t(0,400,0.45,\fscx100\fscy100\blur1.5)" in ass_lyric, ass_lyric
 
 
 if __name__ == "__main__":

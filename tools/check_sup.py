@@ -14,7 +14,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from core.lyrics_fx import split_ass_vc_for_pgs
 from core.subtitles import export_ass
-from core.sup_export import _quantize_rgba, convert_ass_content_to_sup, convert_ass_file_to_sup
+from core.sup_export import (
+    NATIVE_GRADIENT_RE,
+    _quantize_rgba,
+    _resolve_ass_img_paths,
+    convert_ass_content_to_sup,
+    convert_ass_file_to_sup,
+)
 
 
 def decode_frame(sup: Path) -> np.ndarray:
@@ -119,7 +125,16 @@ def main() -> None:
     _, masks, groups = split_ass_vc_for_pgs(header + ("Dialogue:" + event) * 300)
     assert masks.count("Dialogue:") == sum(map(len, groups.values())) == 300
     assert r"\blur2.5" not in masks and r"\blur0" in masks
-    print("300 independent masks and no fill blur")
+    _, xy_masks, _ = split_ass_vc_for_pgs(ass.replace(r"\blur2.5", r"\xblur2.5\yblur1.5"))
+    assert r"\xblur" not in xy_masks and r"\yblur" not in xy_masks
+    assert NATIVE_GRADIENT_RE.search(r"{\1va(&H00&,&H80&,&H80&,&HFF&)}")
+    assert NATIVE_GRADIENT_RE.search(r"{\6img(textures\bg.png,0,0)}")
+    resolved_img = _resolve_ass_img_paths(
+        r"Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\1img(tex\k_bg.png,0,0)}Hi",
+        Path("D:/subs/demo"),
+    )
+    assert "D:/subs/demo/tex/k_bg.png" in resolved_img and "\\k_bg" not in resolved_img
+    print("300 independent masks, xyblur strip, and VSFilterMod img/va helpers ok")
     check_gradient_palette()
 
     with tempfile.TemporaryDirectory(prefix="easysub_check_sup_") as folder:

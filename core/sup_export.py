@@ -54,9 +54,35 @@ PGS_FPS_VALUES: dict[str, float] = {
 }
 
 FAD_TAG_RE = re.compile(r"\\fade?\([^)]*\)", re.IGNORECASE)
-NATIVE_GRADIENT_RE = re.compile(r"\\[1-4]vc\s*\(", re.IGNORECASE)
+NATIVE_GRADIENT_RE = re.compile(r"\\(?:[1-4]v[ca]|[1-7]img)\s*\(", re.IGNORECASE)
+ASS_IMG_TAG_RE = re.compile(r"(\\[1-7]img\s*\(\s*)([^,)\r\n]+)", re.IGNORECASE)
 YCBCR_MATRIX_RE = re.compile(r"(?im)^\s*YCbCr\s+Matrix\s*:.*$")
 SCRIPT_INFO_RE = re.compile(r"(?im)^(\s*\[Script Info\]\s*)$")
+
+
+def _resolve_ass_img_paths(ass_content: str, base_dir: Path | None) -> str:
+    """Resolve relative \\1img..\\7img PNG paths against the source ASS directory
+    and normalize backslashes to '/' so VSFilterMod finds textures from temp folders
+    and never misparses \\t / \\k escape sequences in Windows paths.
+    """
+    if not ASS_IMG_TAG_RE.search(ass_content):
+        return ass_content
+
+    def _replace(match: re.Match[str]) -> str:
+        prefix, raw_path = match.group(1), match.group(2).strip()
+        quote = ""
+        if len(raw_path) >= 2 and raw_path[0] == raw_path[-1] and raw_path[0] in ('"', "'"):
+            quote = raw_path[0]
+            raw_path = raw_path[1:-1].strip()
+        if not raw_path:
+            return match.group(0)
+        p = Path(raw_path)
+        if not p.is_absolute() and base_dir is not None:
+            p = (base_dir / p).resolve()
+        normalized = str(p).replace("\\", "/")
+        return f"{prefix}{quote}{normalized}{quote}"
+
+    return ASS_IMG_TAG_RE.sub(_replace, ass_content)
 
 
 def _force_ass_full_range_matrix(header_block: str) -> str:
@@ -690,6 +716,7 @@ def convert_ass_content_to_sup(
     *,
     renderer: str = "libass",
     vsfiltermod_dll: str | Path | None = None,
+    asset_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """
     Render an ASS subtitle string into a Blu-ray PGS (.sup) binary file!
@@ -749,7 +776,9 @@ def convert_ass_content_to_sup(
             + "\n"
         )
         if dll:
-            base_ass, fill_ass, gradients = full_synth_ass, "", {}
+            img_base = Path(asset_dir).resolve() if asset_dir else None
+            base_ass = _resolve_ass_img_paths(full_synth_ass, img_base)
+            fill_ass, gradients = "", {}
         else:
             base_ass, fill_ass, gradients = split_ass_vc_for_pgs(full_synth_ass)
         mask_count = sum(len(corners) for corners in gradients.values())
@@ -954,6 +983,7 @@ def convert_ass_file_to_sup(
         progress=progress,
         renderer=renderer,
         vsfiltermod_dll=vsfiltermod_dll,
+        asset_dir=src.parent,
     )
 
 
