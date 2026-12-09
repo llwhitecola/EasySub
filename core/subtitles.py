@@ -1069,9 +1069,38 @@ _SDH_ACOUSTIC_EN_RE = re.compile(
     re.IGNORECASE,
 )
 _SDH_ACOUSTIC_ZH_RE = re.compile(
-    r"(?:音效|音乐|伴奏|歌声|掌声|笑声|哭声|叹气|叹息|喘息|咳嗽|清嗓|尖叫|欢呼|"
-    r"脚步声|敲门声|开门声|关门声|铃声|电话铃|警笛|枪声|爆炸声|雷声|雨声|风声|嘈杂声|低语|耳语)"
+    r"(?:音效|音乐|伴奏|歌声|掌声|笑声|轻笑|窃笑|嗤笑|咯咯笑|大笑|苦笑|冷笑|干笑|傻笑|"
+    r"哭声|抽泣|啜泣|呜咽|哽咽|呻吟|哀鸣|哀嚎|惨叫|尖叫|大喊|喊叫|喊声|怒吼|低吼|咆哮|嘶吼|犬吠|狗叫|鸦叫|鸟叫|猪哼|"
+    r"叹气|叹息|喘息|喘气|呼气|吸气|抽气|倒吸气|咳嗽|清嗓|喷嚏|打嗝|呵欠|啜饮|吞咽|"
+    r"欢呼|鼓掌|口哨|嘀咕|嘟囔|低语|耳语|低声|闷哼|哼声|嘘声|语塞|结巴|躁动|发抖|"
+    r"脚步声|敲门声|开门声|关门声|门把手|铃声|电话铃|警笛|喇叭|汽笛|枪声|上膛|爆炸声|雷声|雨声|风声|水声|嘈杂声|"
+    r"倒地声|碰撞声|撞击声|碎裂声|吱呀|咔嗒|轰鸣|滴答|嗡嗡|沙沙|"
+    r"(?:^|[\s、，])(?:笑|哭|嘘|喊|画外音|旁白)(?:$|[\s、，]))"
 )
+_SDH_INLINE_ZH_TAG_RE = re.compile(r"[\(\[（【][^)\]）】]{1,40}[\)\]）】]")
+
+
+def _is_zh_inline_sdh_tag(tag_text: str) -> bool:
+    """Return True if a bracketed tag inside a Chinese subtitle is an SDH sound/speaker tag."""
+    if _has_music_symbol(tag_text) or _FOREIGN_LANG_PREFIX_RE.match(tag_text):
+        return False
+    inner = tag_text[1:-1].strip()
+    if not inner:
+        return True
+    if _SDH_ACOUSTIC_ZH_RE.search(inner):
+        return True
+    if re.search(r"(?:旁白|画外音|电话|广播|对讲机|无线电|声)$", inner):
+        return True
+    # Netflix/CC-style Chinese speaker or stage-direction tags in square brackets: [女人], [普鲁], [罗杰]
+    if (
+        tag_text.startswith("[")
+        and tag_text.endswith("]")
+        and has_cjk(inner)
+        and len(inner) <= 12
+        and not re.search(r"[\d。？！?!，,]", inner)
+    ):
+        return True
+    return False
 _CREDITS_ZH_RE = re.compile(
     r"(?:字幕组|压制组|译制组|翻译组|特效组|仅供[^。！？\n]{0,14}(?:交流|学习|试看)|"
     r"严禁(?:商用|转载|用于商业)|禁止(?:商用|用于商业)|商业用途|本字幕由|原创翻译|双语字幕制作|"
@@ -1184,6 +1213,17 @@ def _score_pair_slice(
     overlap = min(c_e, e_e) - max(c_s, e_s)
     dur_c = max(1, c_e - c_s)
     dur_e = max(1, e_e - e_s)
+
+    # Never pair a standalone pure-SDH sound cue with normal spoken dialogue in the other language,
+    # regardless of how short the spoken line is (e.g. '[低吼]' vs 'Uh... Hello.', '[急促敲门声]' vs 'Alexei,').
+    if len(cn_slice) == 1 and is_sdh_sound_cue(cn_slice[0].get("zh", "")):
+        en_joined = " ".join((x.get("en") or "").strip() for x in en_slice).strip()
+        if en_joined and not is_pure_sdh_noise(en_joined):
+            return 0
+    if len(en_slice) == 1 and is_sdh_sound_cue(en_slice[0].get("en", "")):
+        zh_joined = " ".join((x.get("zh") or "").strip() for x in cn_slice).strip()
+        if zh_joined and not is_pure_sdh_noise(zh_joined):
+            return 0
 
     # Never pair a standalone parenthesized Chinese scene/location card like '(警监办公室 杰西卡·科尔特斯)'
     # with normal spoken English dialogue.
@@ -1998,11 +2038,18 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
             elif re.match(r"^-(?![-\d])\s*\S", zh) or re.match(r"^-(?![-\d])\s*\S", en):
                 orphan_dash_count += 1
 
-        if en and (
-            any(not _has_music_symbol(m.group(0)) for m in _SDH_INLINE_TAG_RE.finditer(en))
-            or _SDH_SPEAKER_LEAD_RE.search(en)
-            or _SDH_SPEAKER_INLINE_RE.search(en)
-        ):
+        has_en_inline_sdh = bool(
+            en
+            and (
+                any(not _has_music_symbol(m.group(0)) for m in _SDH_INLINE_TAG_RE.finditer(en))
+                or _SDH_SPEAKER_LEAD_RE.search(en)
+                or _SDH_SPEAKER_INLINE_RE.search(en)
+            )
+        )
+        has_zh_inline_sdh = bool(
+            zh and any(_is_zh_inline_sdh_tag(m.group(0)) for m in _SDH_INLINE_ZH_TAG_RE.finditer(zh))
+        )
+        if has_en_inline_sdh or has_zh_inline_sdh:
             inline_sdh_count += 1
 
         nb, _ = _find_best_orphan_neighbor(subtitles, i)
@@ -2069,8 +2116,28 @@ def clean_sdh_and_hearing_tags(
         zh = (row.get("zh") or "").strip()
         en = (row.get("en") or "").strip()
 
-        if zh and is_sdh_sound_cue(zh) and not _has_music_symbol(zh):
-            zh = ""
+        if zh:
+            if is_sdh_sound_cue(zh) and not _has_music_symbol(zh):
+                zh = ""
+            elif clean_inline:
+                new_zh = _SDH_INLINE_ZH_TAG_RE.sub(
+                    lambda m: " " if _is_zh_inline_sdh_tag(m.group(0)) else m.group(0), zh
+                )
+                if new_zh != zh:
+                    new_zh = re.sub(r"\s+", " ", new_zh).strip()
+                    # Collapse duplicate empty speaker dashes like '- - 追她！' or '－ － 没事的'
+                    new_zh = re.sub(r"^(?:[-－]\s*){2,}", "", new_zh).strip()
+                    new_zh = re.sub(r"(?<![\-－])\s*[-－]\s*$", "", new_zh).strip()
+                    if re.match(r"^[-－](?![\-－\d])\s*", new_zh) and not re.search(r"\s[-－]\s*\S", new_zh):
+                        new_zh = re.sub(r"^[-－]\s*", "", new_zh).strip()
+                    # Clean orphaned punctuation left right after stripping a tag (e.g. '啊！[闷哼]！' -> '啊！')
+                    new_zh = re.sub(r"([！？])\s*\1+", r"\1", new_zh).strip()
+                    if re.fullmatch(r"[\s\-－？！?!。，,、；;…]+", new_zh) or (
+                        is_sdh_sound_cue(new_zh) and not _has_music_symbol(new_zh)
+                    ):
+                        new_zh = ""
+                    cleaned_inline += 1
+                    zh = new_zh
 
         if en:
             if is_pure_sdh_noise(en) and not _has_music_symbol(en):
@@ -2082,6 +2149,8 @@ def clean_sdh_and_hearing_tags(
                 new_en = _SDH_SPEAKER_LEAD_RE.sub(r"\1", new_en)
                 new_en = _SDH_SPEAKER_INLINE_RE.sub(" ", new_en)
                 new_en = re.sub(r"\s+", " ", new_en).strip()
+                # Collapse empty leading speaker turns like '- (gasps) - I--' -> '- - I--' -> 'I--'
+                new_en = re.sub(r"^(?:-(?![-\d])\s*){2,}", "", new_en).strip()
                 # Clean orphan speaker hyphen if one half was an SDH tag like '- (gasps) - Run!' -> 'Run!' or 'No! - (grunts)' -> 'No!'
                 new_en = re.sub(r"\s+-(?![-\d])\s*$", "", new_en).strip()
                 if new_en.startswith("-") and " - " not in new_en[1:]:
@@ -2493,6 +2562,10 @@ def _normalize_zh_single_turn_punct(zh_raw: str) -> str:
         zh = re.sub(r"\.{3,}", "……", zh)
         # Convert half-width ? / ! to authentic full-width Chinese ？ / ！
         zh = zh.replace("?", "？").replace("!", "！")
+    # Strip stray trailing slash or single dash artifacts (e.g. '他总得出门吧 /', '那上学呢 /？', '火车！-！', '哎哟…-')
+    zh = re.sub(r"\s*/\s*([？！?!。，,]*)$", r"\1", zh)
+    zh = re.sub(r"([！？])\s*[-－]\s*[！？]+$", r"\1", zh)
+    zh = re.sub(r"(?<![\-－])[-－]\s*$", "", zh).strip()
     # Strip trailing periods/commas/semicolons right before optional closing quotes or end of turn
     zh = re.sub(r"[。，、；;]+([\"”』」]?)$", r"\1", zh)
     zh = re.sub(r"(?<!\.)\.(?!\.)([\"”』」]?)$", r"\1", zh)
@@ -4713,6 +4786,14 @@ def export_ass(
         anim_id = layout.get("anim", "none") if (include_fades and not box_mode) else "none"
         main_anim_tag = build_ass_anim_tag(anim_id, layout.get("anim_mult", 1.0))
         sub_anim_tag = main_anim_tag if layout.get("sub_anim", True) is not False else ""
+
+        def _anim_has_leading_blur(anim_tag: str) -> bool:
+            if not anim_tag:
+                return False
+            return bool(re.search(r"\\blur(?:\d|\.)", anim_tag.split("\\t(", 1)[0]))
+
+        main_blur_tag = "" if _anim_has_leading_blur(main_anim_tag) else blur_tag
+        sub_blur_tag = "" if _anim_has_leading_blur(sub_anim_tag) else blur_tag
         start_str = format_ass_timestamp(item["start_ms"])
         end_str = format_ass_timestamp(item["end_ms"])
 
@@ -4732,7 +4813,7 @@ def export_ass(
                 tr_cfg["margin_r"] = max(42, int(tr_cfg.get("margin_r", 11)))
                 name = style_name(tr_cfg, layout, alignment=9)
                 tr_grad = "" if box_mode else build_ass_gradient_tag(tr_cfg.get("gradient"))
-                tr_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, tr_grad)
+                tr_prefix = wrap_tags(fade_tag, main_blur_tag, main_anim_tag, tr_grad)
                 joined_tr = "\\N".join(parts_tr)
                 events.append(
                     f"Dialogue: 2,{start_str},{end_str},{name},,0,0,0,,{tr_prefix}{joined_tr}"
@@ -4750,7 +4831,7 @@ def export_ass(
                 note_cfg = {**base_note, **override.get("zh", {})} if override else base_note
                 name = style_name(note_cfg, layout, alignment=8) if override else base_note_name
                 note_grad = "" if box_mode else build_ass_gradient_tag(note_cfg.get("gradient"))
-                top_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, note_grad)
+                top_prefix = wrap_tags(fade_tag, main_blur_tag, main_anim_tag, note_grad)
                 joined_top = "\\N".join(parts_top)
                 events.append(
                     f"Dialogue: 2,{start_str},{end_str},{name},,0,0,0,,{top_prefix}{joined_top}"
@@ -4778,12 +4859,12 @@ def export_ass(
         if lang_mode == "zh_only":
             if not zh_wrapped:
                 continue
-            zh_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, zh_grad_tag)
+            zh_prefix = wrap_tags(fade_tag, main_blur_tag, main_anim_tag, zh_grad_tag)
             events.append(f"Dialogue: 0,{start_str},{end_str},{zh_style_name},,0,0,{zh_mv},,{zh_prefix}{zh_wrapped}")
         elif lang_mode == "en_only":
             if not en_wrapped:
                 continue
-            en_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, en_grad_tag)
+            en_prefix = wrap_tags(fade_tag, main_blur_tag, main_anim_tag, en_grad_tag)
             events.append(f"Dialogue: 0,{start_str},{end_str},{en_style_name},,0,0,{en_mv},,{en_prefix}{en_wrapped}")
         else:
             if zh_wrapped and en_wrapped:
@@ -4826,8 +4907,8 @@ def export_ass(
                         upper_size_val = float(en_cfg.get("size", 47))
                         top_mv = bot_mv + lower_lines * lower_size - 0.14 * lower_size - 0.02 * upper_size_val + line_gap
                 top_mv = max(0, int(round(top_mv)))
-                upper_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, upper_grad)
-                lower_prefix = wrap_tags(fade_tag, blur_tag, sub_anim_tag, lower_grad)
+                upper_prefix = wrap_tags(fade_tag, main_blur_tag, main_anim_tag, upper_grad)
+                lower_prefix = wrap_tags(fade_tag, sub_blur_tag, sub_anim_tag, lower_grad)
                 events.append(
                     f"Dialogue: 1,{start_str},{end_str},{upper_name},,0,0,{top_mv},,{upper_prefix}{upper_text}"
                 )
@@ -4835,10 +4916,10 @@ def export_ass(
                     f"Dialogue: 0,{start_str},{end_str},{lower_name},,0,0,{bot_mv},,{lower_prefix}{lower_body}"
                 )
             elif zh_wrapped:
-                zh_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, zh_grad_tag)
+                zh_prefix = wrap_tags(fade_tag, main_blur_tag, main_anim_tag, zh_grad_tag)
                 events.append(f"Dialogue: 0,{start_str},{end_str},{zh_style_name},,0,0,{zh_mv},,{zh_prefix}{zh_wrapped}")
             elif en_wrapped:
-                en_prefix = wrap_tags(fade_tag, blur_tag, main_anim_tag, en_grad_tag)
+                en_prefix = wrap_tags(fade_tag, main_blur_tag, main_anim_tag, en_grad_tag)
                 events.append(f"Dialogue: 0,{start_str},{end_str},{en_style_name},,0,0,{en_mv},,{en_prefix}{en_wrapped}")
 
     styles_text = "\n".join(style_lines)

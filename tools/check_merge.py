@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 from core.subtitles import (  # noqa: E402
     DEFAULT_PRESETS,
     clean_credits_and_watermarks,
+    clean_sdh_and_hearing_tags,
     clean_subtitle_tags,
     diagnose_bilingual_issues,
     export_ass,
@@ -553,6 +554,71 @@ def check_smart_long_split_and_balanced_wrap() -> None:
     assert r"to help you\Nif I knew you were still working for him." in ass_out, f"Expected syntactic \\N before 'if I knew':\n{ass_out}"
 
 
+def check_zh_sdh_alignment_punct_and_anim_blur() -> None:
+    # 1) Chinese SDH inline & full-line cleaning (preserving foreign-lang notes & on-screen cards)
+    cues = [
+        {"id": 1, "start_ms": 1000, "end_ms": 2000, "zh": "[急促敲门声]", "en": ""},
+        {"id": 2, "start_ms": 2100, "end_ms": 3100, "zh": "（轻笑）", "en": ""},
+        {"id": 3, "start_ms": 3200, "end_ms": 4200, "zh": "- [女人] 阿列克谢？ - [门把手吱呀]", "en": "Alexei?"},
+        {"id": 4, "start_ms": 4300, "end_ms": 5300, "zh": "- [倒吸气] - [柯蒂斯] 我——", "en": "- (gasps) - I--"},
+        {"id": 5, "start_ms": 5400, "end_ms": 6400, "zh": "（重重叹气）好", "en": "Okay."},
+        {"id": 6, "start_ms": 6500, "end_ms": 7500, "zh": "（法语）你好", "en": ""},
+        {"id": 7, "start_ms": 7600, "end_ms": 8600, "zh": "（三年后）", "en": "Three Years Later"},
+    ]
+    diag = diagnose_bilingual_issues(cues)
+    assert diag["pure_sdh_row_count"] == 2, f"Expected 2 pure ZH SDH rows, got {diag}"
+    assert diag["inline_sdh_count"] == 3, f"Expected 3 inline SDH rows, got {diag}"
+
+    cleaned, stats = clean_sdh_and_hearing_tags(cues)
+    assert stats["removed_rows"] == 2
+    assert len(cleaned) == 5
+    assert cleaned[0]["zh"] == "阿列克谢？"
+    assert cleaned[1]["zh"] == "我——" and cleaned[1]["en"] == "I--"
+    assert cleaned[2]["zh"] == "好"
+    assert cleaned[3]["zh"] == "（法语）你好"
+    assert cleaned[4]["zh"] == "（三年后）" and cleaned[4]["en"] == "Three Years Later"
+
+    # 2) Pure Chinese SDH must NOT pair with short spoken English lines (prevents 1-line shift)
+    zh_side = [
+        {"id": 1, "start_ms": 10_000, "end_ms": 11_000, "zh": "[低吼]", "en": ""},
+        {"id": 2, "start_ms": 11_100, "end_ms": 12_500, "zh": "呃…你好", "en": ""},
+    ]
+    en_side = [
+        {"id": 1, "start_ms": 10_800, "end_ms": 12_400, "zh": "", "en": "Uh... Hello."},
+    ]
+    merged = merge_two_subtitles(zh_side, en_side, align_mode="time", time_base="union")
+    hello_row = next(r for r in merged if r.get("en") == "Uh... Hello.")
+    assert hello_row["zh"] == "呃…你好", f"SDH stole short EN line: {merged}"
+
+    # 3) Stray trailing slash / dash punctuation cleanup (no '火车！-！' or '他总得出门吧 /')
+    dirty = [
+        {"id": 1, "start_ms": 1000, "end_ms": 2000, "zh": "他总得出门吧 /", "en": "He's gotta go outside sometime."},
+        {"id": 2, "start_ms": 2100, "end_ms": 3100, "zh": "那上学呢 /？", "en": "Well, what about school?"},
+        {"id": 3, "start_ms": 3200, "end_ms": 4200, "zh": "火车！-", "en": "Train!"},
+        {"id": 4, "start_ms": 4300, "end_ms": 5300, "zh": "哎哟…-", "en": "Ow..."},
+    ]
+    p_res = format_us_drama_punctuation(dirty)
+    p_subs = p_res["subtitles"]
+    assert p_subs[0]["zh"] == "他总得出门吧", p_subs[0]
+    assert p_subs[1]["zh"] == "那上学呢？", p_subs[1]
+    assert p_subs[2]["zh"] == "火车！", p_subs[2]
+    assert p_subs[3]["zh"] == "哎哟…", p_subs[3]
+
+    # 4) export_ass must NOT emit redundant leading \blur when anim tag already sets initial \blur
+    lyric_cue = {
+        "id": 1,
+        "start_ms": 1000,
+        "end_ms": 4000,
+        "zh": "♪ 俄勒冈 ♪",
+        "en": "♪ Oregon ♪",
+        "pos": "top_right",
+        "style_override": {"blur": 2.5, "anim": "shinkai_focus", "fade_in_ms": 150, "fade_out_ms": 150},
+    }
+    ass_lyric = export_ass([lyric_cue], DEFAULT_PRESETS[0], "bilingual")
+    assert r"\blur2.5\fscx96" not in ass_lyric, f"Redundant \\blur2.5 emitted:\n{ass_lyric}"
+    assert r"\fad(150,150)\fscx96\fscy96\blur3\t(0,400,\fscx100\fscy100\blur1.5)" in ass_lyric, ass_lyric
+
+
 if __name__ == "__main__":
     check_flaw1_symmetry_and_no_snowball()
     check_flaw2_ass_vector_and_frame_dedup()
@@ -561,5 +627,6 @@ if __name__ == "__main__":
     check_flaw5_dual_track_and_flattened_lines()
     check_ready_made_bilingual_ass_upgrades()
     check_smart_long_split_and_balanced_wrap()
+    check_zh_sdh_alignment_punct_and_anim_blur()
     check_large_movie_performance()
     print("All bilingual merge & parsing checks passed.")
