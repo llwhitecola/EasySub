@@ -235,10 +235,8 @@ def _resolve_export_lang_suffix(
     s = settings or {}
     if lang_mode == "zh_only":
         return "繁体中字" if str(s.get("trans_zh_variant") or "").lower() == "zh-tw" else "中文字幕"
-    fl = detect_foreign_track_lang(subtitles)
-    if not fl:
-        cfg_fl = str(s.get("trans_foreign_lang") or "auto").strip().lower()
-        fl = "en" if cfg_fl in ("", "auto") else cfg_fl
+    cfg_fl = str(s.get("trans_foreign_lang") or "auto").strip().lower()
+    fl = detect_foreign_track_lang(subtitles) if cfg_fl in ("", "auto") else cfg_fl
     bi_lbl, for_lbl = _EXPORT_PAIR_LABELS.get(fl, ("双语字幕", "外语字幕"))
     return for_lbl if lang_mode == "en_only" else bi_lbl
 

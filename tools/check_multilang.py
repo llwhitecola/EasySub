@@ -23,6 +23,7 @@ from core.subtitles import (  # noqa: E402
     clean_sdh_and_hearing_tags,
     detect_foreign_track_lang,
     diagnose_bilingual_issues,
+    export_srt,
     is_overlong_cue,
     is_sdh_sound_cue,
     load_subtitle_file,
@@ -126,6 +127,13 @@ def check_japanese_korean_and_world_parsing() -> None:
     assert detect_foreign_track_lang(["¿Dónde está la estación de trenes, por favor?"]) == "es"
     assert detect_foreign_track_lang(["Ich weiß nicht, was wir jetzt machen sollen."]) == "de"
     assert detect_foreign_track_lang(["สวัสดีครับ ยินดีที่ได้รู้จัก"]) == "th"
+    indonesian = [{"en": "Apa yang kamu lakukan di sini?"}, {"en": "Saya sedang menunggu teman saya."}]
+    assert detect_foreign_track_lang(indonesian) == "id"
+    assert media_ai._resolve_translation_langs("en_to_zh", {}, indonesian) == ("id", "zh-CN")
+    assert _resolve_export_lang_suffix("bilingual", indonesian) == "中印双语"
+    english = [{"en": "Where are you going?"}]
+    assert detect_foreign_track_lang(english) == "en"
+    assert _resolve_export_lang_suffix("en_only", english, {"trans_foreign_lang": "id"}) == "印尼字幕"
 
     # 5) Plain-text paste auto-pairing for Chinese + Japanese & Chinese + Korean
     pasted = parse_plain_text("太感谢你了\n本当にありがとうございます\n不用客气\n천만에요")
@@ -187,6 +195,19 @@ def check_sdh_and_long_split_multilang() -> None:
 
 
 def check_japanese_srt_and_smart_cleanup() -> None:
+    bilingual = [
+        {"start_ms": 1000, "end_ms": 2000, "zh": "謝謝", "en": "ありがとう"},
+        {"start_ms": 2500, "end_ms": 3500, "zh": "老師！", "en": "先生！"},
+        {"start_ms": 4000, "end_ms": 5000, "zh": "好的", "en": "わかった"},
+    ]
+    for order in ("zh_top", "en_top"):
+        reopened = parse_srt_or_vtt(export_srt(bilingual, order=order))
+        assert [(row["zh"], row["en"]) for row in reopened] == [(row["zh"], row["en"]) for row in bilingual]
+
+    bilingual[2]["style_override"] = {"order": "en_top"}
+    mixed_order = parse_srt_or_vtt(export_srt(bilingual))
+    assert (mixed_order[1]["zh"], mixed_order[1]["en"]) == ("老師！ 先生！", "")
+
     dialogue = [
         "（早生）心配？　ハッ！",
         "（早生）瑶太！\n（瑶太）来るな！",
@@ -197,6 +218,9 @@ def check_japanese_srt_and_smart_cleanup() -> None:
         "（スマホ：花梨）助けて！",
         "（東京・三年後）",
         "♪ （歌声）明日へ",
+        "ニュースを見てください（速報）",
+        "（速報）",
+        "この名前を覚えてね（早生）",
         *(["本当にありがとうございます"] * 44),
     ]
     content = "\n\n".join(
@@ -226,6 +250,7 @@ def check_japanese_srt_and_smart_cleanup() -> None:
     assert by_time[6000]["en"] == dialogue[6]
     assert by_time[7000]["en"] == dialogue[7]
     assert by_time[8000]["en"] == dialogue[8] and by_time[8000]["lyric"]
+    assert [by_time[ms]["en"] for ms in (9000, 10000, 11000)] == dialogue[9:12]
 
     ass = """[Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -272,6 +297,20 @@ def check_translation_missing_results() -> None:
         result = media_ai.translate_texts_list(["覚えてる？", "危ない！"])
     assert result == ["记得我吗？", "小心！"]
     assert fallback.call_args.args[0] == ["危ない！"]
+
+    with (
+        patch.object(media_ai, "_translate_batch_google_clients5", return_value=["I do.", "지금 뭐 하는 거야?", "Taylor Swift"]),
+        patch.object(media_ai, "_translate_batch_mymemory", return_value=["我愿意", "你在干什么？"]) as fallback,
+    ):
+        result = media_ai.translate_texts_list(["I do.", "지금 뭐 하는 거야?", "Taylor Swift"])
+    assert result == ["我愿意", "你在干什么？", "Taylor Swift"]
+    assert fallback.call_args.args[0] == ["I do.", "지금 뭐 하는 거야?"]
+
+    with patch.object(media_ai, "_translate_batch_google_clients5", return_value=[""]) as google:
+        with patch.object(media_ai.httpx, "Client") as client:
+            unknown = media_ai.translate_texts_list(["Zanzibar"])
+    assert unknown == [""] and google.call_args.kwargs["src_lang"] == "auto"
+    client.assert_not_called()
 
     # A missing Kanji-only cue inherits Japanese from the complete track, not just the untranslated subset.
     with patch.object(media_ai, "_translate_batch_google_clients5", return_value=["没事了"]) as google:

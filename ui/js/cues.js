@@ -331,9 +331,9 @@ const isForeignColText = (s) => {
 };
 
 export function fixSwappedColumns({ quiet = false } = {}) {
-  const wrong = state.subtitles.filter(
-    (c) => (isChineseColText(c.en) && !isChineseColText(c.zh)) || (isForeignColText(c.zh) && !trimmed(c.en)),
-  );
+  const wrong = state.subtitles.filter((c) => !isMotion(c) && (
+    (isChineseColText(c.en) && !isChineseColText(c.zh)) || (isForeignColText(c.zh) && !trimmed(c.en))
+  ));
   if (!wrong.length) {
     if (!quiet) toast("中外双语分栏都正确，没有需要纠正的");
     return "都正确";

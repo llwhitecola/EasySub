@@ -596,7 +596,10 @@ def _translate_batch_mymemory(
 
     resolved_src = src_lang
     if resolved_src in ("", "auto"):
-        resolved_src = detect_foreign_track_lang(texts) or ("en" if _is_zh_lang(to_lang) else "zh-CN")
+        resolved_src = detect_foreign_track_lang(texts)
+        if not resolved_src:
+            # MyMemory requires a source language code in langpair.
+            return [""] * len(texts)
     src_mm = _lang_meta(resolved_src)["mymemory"]
     dst_mm = _lang_meta(to_lang)["mymemory"]
     langpair = f"{src_mm}|{dst_mm}"
@@ -1166,8 +1169,15 @@ def _validated_translation(value: object, source: str, to_lang: str, preset_id: 
     text = _polish_subtitle_output_line(value, to_lang, preset_id)
     if not any(ch.isalnum() for ch in text):
         return ""
-    if _is_zh_lang(to_lang) and re.search(r"[ぁ-ゖ]", source):
-        if re.sub(r"[\W_]", "", text) == re.sub(r"[\W_]", "", source):
+    if _is_zh_lang(to_lang) and (
+        re.sub(r"[\W_]", "", text).casefold() == re.sub(r"[\W_]", "", source).casefold()
+    ):
+        # Shared Han text, names, and identifiers can legitimately be retained.
+        words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)*", source)
+        has_dialogue_words = len(source.split()) >= 2 and len(words) >= 2 and (
+            any(word.islower() for word in words) or source.rstrip().endswith(("?", "!", "？", "！"))
+        )
+        if has_jp_kana(source) or has_hangul(source) or (not has_cjk(source) and has_dialogue_words):
             return ""
     source_turns = _extract_dual_speaker_turns(source)
     if source_turns and len(_extract_dual_speaker_turns(text) or []) != len(source_turns):

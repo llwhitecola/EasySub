@@ -494,8 +494,7 @@ def is_english_clean(text: str) -> bool:
 def detect_foreign_track_lang(texts_or_subs: list[Any]) -> str:
     """
     Fast local language identification for the foreign (`en`) subtitle track.
-    Returns ISO code: 'ja', 'ko', 'ru', 'th', 'ar', 'hi', 'el', 'he', 'fr', 'de', 'es', 'pt', 'it', 'vi', 'tr', or 'en'.
-    Returns '' if there are no recognizable foreign letters.
+    Returns an ISO language code, or '' when the sample is inconclusive.
     """
     samples: list[str] = []
     for item in texts_or_subs:
@@ -547,8 +546,6 @@ def detect_foreign_track_lang(texts_or_subs: list[Any]) -> str:
         return "tr"
 
     words = re.findall(r"[a-z\u00c0-\u024f\u1e00-\u1eff']+", low)
-    if not words:
-        return "en"
     lang_stopwords: dict[str, set[str]] = {
         "en": {"the", "you", "and", "that", "this", "what", "with", "have", "for", "not", "are", "was", "but", "from", "they", "don't", "i'm", "it's"},
         "fr": {"les", "des", "est", "une", "dans", "pour", "pas", "que", "qui", "sur", "avec", "mais", "nous", "vous", "c'est", "qu'il", "je", "suis"},
@@ -556,6 +553,7 @@ def detect_foreign_track_lang(texts_or_subs: list[Any]) -> str:
         "es": {"que", "los", "las", "por", "para", "con", "una", "pero", "como", "está", "qué", "todo", "más", "esto", "eso", "nos", "muy", "hay"},
         "pt": {"não", "uma", "com", "para", "está", "você", "isso", "mais", "como", "mas", "dos", "das", "seu", "sua", "muito", "tem", "foi"},
         "it": {"che", "non", "per", "una", "con", "sono", "della", "questo", "questa", "anche", "come", "più", "mio", "mia", "tutto", "bene"},
+        "id": {"apa", "yang", "kamu", "saya", "kita", "kami", "sedang", "sudah", "belum", "tidak", "bukan", "bisa", "harus", "pergi", "sekarang", "kenapa", "bagaimana", "mereka", "dengan", "sini", "sana", "untuk"},
     }
     scores = {code: sum(1 for w in words if w in sw) for code, sw in lang_stopwords.items()}
     if "ß" in low or any(ch in low for ch in "äöü"):
@@ -567,12 +565,9 @@ def detect_foreign_track_lang(texts_or_subs: list[Any]) -> str:
     if "œ" in low or "ç" in low:
         scores["fr"] += 2
 
-    best_lang, best_sc = max(scores.items(), key=lambda kv: kv[1])
-    if best_sc == 0:
-        return "en"
-    if best_lang != "en" and best_sc >= max(2, scores["en"] + 1):
-        return best_lang
-    return "en"
+    ranked = sorted(scores, key=scores.get, reverse=True)
+    best, runner_up = ranked[:2]
+    return best if scores[best] >= 2 and scores[best] > scores[runner_up] else ""
 
 
 def foreign_visual_units(text: str) -> int:
@@ -906,6 +901,35 @@ def _looks_like_japanese_srt(items: list[dict[str, Any]]) -> bool:
     return True
 
 
+def _restore_kanji_only_bilingual_srt(items: list[dict[str, Any]], original_texts: list[str]) -> None:
+    """Use consistently ordered Chinese/Japanese cue pairs to resolve ambiguous Han lines."""
+    if not any(row["zh"] and _is_japanese_line(row["en"]) for row in items):
+        return
+
+    zh_indices: set[int] = set()
+    candidates: list[tuple[dict[str, Any], list[str]]] = []
+    for row, text in zip(items, original_texts):
+        if row.get("credit") or row.get("lyric"):
+            continue
+        lines = [line.strip() for line in clean_subtitle_tags(text).splitlines() if line.strip()]
+        if len(lines) != 2:
+            continue
+        if row["zh"] and row["en"]:
+            if not _is_japanese_line(row["en"]) or set(lines) != {row["zh"], row["en"]}:
+                return
+            zh_indices.add(lines.index(row["zh"]))
+        elif not row["en"] and all(is_chinese_clean(line) for line in lines):
+            if not any(line.startswith(("-", "－", "–", "—")) for line in lines):
+                candidates.append((row, lines))
+
+    if len(zh_indices) == 1:
+        zh_idx = zh_indices.pop()
+        for row, lines in candidates:
+            japanese = lines[1 - zh_idx]
+            if not _ZH_EXCLUSIVE_GRAMMAR_RE.search(japanese):
+                row["zh"], row["en"] = lines[zh_idx], japanese
+
+
 def parse_srt_timestamp(ts: str) -> int:
     """Parse SRT/VTT timestamp like 00:01:23,456 or 01:23.456 to milliseconds."""
     ts = str(ts or "").strip().replace(",", ".")
@@ -1008,6 +1032,7 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
             for item, text_body in zip(items, original_texts):
                 item["zh"], item["en"] = split_bilingual_lines(text_body, lang_hint="ja")
             return items
+        _restore_kanji_only_bilingual_srt(items, original_texts)
         _reconcile_kanji_only_lines_in_japanese_track(items)
         auto_res = merge_internal_bilingual_lines(
             items, tolerance_ms=250, time_base="union", match_mode="smart", preview_only=False
@@ -1521,6 +1546,24 @@ def _sdh_person_tag(inner: str) -> str:
     return name
 
 
+def _is_sdh_speaker_prefix(match: re.Match[str]) -> bool:
+    text = match.string
+    before = text[:match.start()].rsplit("\n", 1)[-1]
+    before = _CJK_SDH_TAG_RE.sub("", before).rstrip()
+    if before and not re.search(r"[。！？!?…]$|(?:^|\s)[-－–—]$", before):
+        return False
+    after = text[match.end():].split("\n", 1)[0]
+    return any(char.isalnum() for char in _CJK_SDH_TAG_RE.sub("", after))
+
+
+def _sdh_speaker_prefix_names(text: str) -> list[str]:
+    return [
+        _sdh_person_tag(match[0][1:-1].strip())
+        for match in _CJK_SDH_TAG_RE.finditer(text)
+        if _is_sdh_speaker_prefix(match)
+    ]
+
+
 def _japanese_sdh_speakers(subtitles: list[dict[str, Any]]) -> set[str]:
     if detect_foreign_track_lang(subtitles) != "ja":
         return set()
@@ -1529,16 +1572,13 @@ def _japanese_sdh_speakers(subtitles: list[dict[str, Any]]) -> set[str]:
         if _is_top_pos(row) or row.get("credit") or row.get("motion") or row.get("lyric"):
             continue
         foreign = (row.get("en") or "").strip()
-        if not _CJK_SDH_TAG_RE.sub("", foreign).strip(" -　－"):
-            continue
-        tags = [_sdh_person_tag(m[0][1:-1].strip()) for m in _CJK_SDH_TAG_RE.finditer(foreign)]
+        tags = _sdh_speaker_prefix_names(foreign)
         speakers.update(filter(None, tags))
         if any(tags):
             mandarin = (row.get("zh") or "").strip()
-            if _CJK_SDH_TAG_RE.sub("", mandarin).strip(" -　－"):
-                tags_zh = [_sdh_person_tag(m[0][1:-1].strip()) for m in _CJK_SDH_TAG_RE.finditer(mandarin)]
-                if len(tags) == len(tags_zh):
-                    speakers.update(z for j, z in zip(tags, tags_zh) if j and z)
+            tags_zh = _sdh_speaker_prefix_names(mandarin)
+            if len(tags) == len(tags_zh):
+                speakers.update(z for j, z in zip(tags, tags_zh) if j and z)
     return speakers
 
 
@@ -2531,13 +2571,14 @@ def _clean_sdh_fields(
         if not clean_inline:
             return text
 
+        standalone_tags = bool(_SDH_FULL_LINE_RE.fullmatch(text))
         replaced = False
 
         def strip_cjk_tag(match: re.Match[str]) -> str:
             nonlocal replaced
             inner = match[0][1:-1].strip()
             name = _sdh_person_tag(inner)
-            if name and name in known_speakers:
+            if name in known_speakers and (standalone_tags or _is_sdh_speaker_prefix(match)):
                 replaced = True
                 return "\n"
             if _is_cjk_sound_tag(inner) or (
@@ -2551,7 +2592,7 @@ def _clean_sdh_fields(
 
         result = _CJK_SDH_TAG_RE.sub(strip_cjk_tag, text)
         if foreign and not (known_speakers or has_jp_kana(text) or has_hangul(text)):
-            if not _SDH_FULL_LINE_RE.fullmatch(text):
+            if not standalone_tags:
                 result = _SDH_INLINE_TAG_RE.sub(
                     lambda m: m[0] if has_cjk(m[0]) else " ", result
                 )
