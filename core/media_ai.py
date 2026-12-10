@@ -21,10 +21,14 @@ import httpx
 import numpy as np
 
 from core.subtitles import (
+    detect_foreign_track_lang,
     has_cjk,
+    has_hangul,
+    has_jp_kana,
+    is_chinese_clean,
     is_credits_or_watermark,
     is_foreign_lang_annotated,
-    is_pure_sdh_noise,
+    is_sdh_sound_cue,
 )
 
 ProgressCallback = Callable[[str, int], None]
@@ -300,6 +304,24 @@ def _load_local_whisper_model(model_size: str, progress: ProgressCallback | None
         raise RuntimeError(f"无法加载本地 Whisper 模型 ({model_size}): {last_err}")
 
 
+_WHISPER_ZH_LANG_CODES = {"zh", "chinese", "yue", "cantonese", "zho", "chi"}
+
+
+def _is_whisper_zh_segment(source_lang: str, detected_lang: str, text: str) -> bool:
+    """Accurately assign Whisper segments to `zh` vs `en` without misclassifying Japanese Kanji as Chinese."""
+    src = (source_lang or "auto").strip().lower()
+    if src in ("zh", "zh-cn", "zh-tw", "yue"):
+        return True
+    if src != "auto":
+        return False
+    det = (detected_lang or "").strip().lower()
+    if det:
+        if det in _WHISPER_ZH_LANG_CODES or det.startswith("zh"):
+            return not (has_jp_kana(text) or has_hangul(text))
+        return False
+    return is_chinese_clean(text)
+
+
 def transcribe_video(
     video_path: str | Path,
     config: dict[str, Any],
@@ -310,14 +332,16 @@ def transcribe_video(
     config:
       - engine: 'local' | 'api'
       - model_size: 'tiny' | 'base' | 'small' | 'medium' (for local)
-      - source_lang: 'en' | 'zh' | 'auto'
+      - source_lang: 'auto' | 'en' | 'ja' | 'ko' | 'zh' | 'yue' | 'fr' | 'de' | 'es' | 'ru' | ...
       - api_base: e.g. 'https://api.openai.com/v1'
       - api_key: str
       - api_model: e.g. 'whisper-1'
     """
     engine = config.get("engine", "local")
-    source_lang = config.get("source_lang", "en")
-    lang_arg = None if source_lang == "auto" else source_lang
+    source_lang = (config.get("source_lang") or "auto").strip()
+    whisper_lang_map = {"zh-cn": "zh", "zh-tw": "zh"}
+    norm_src = whisper_lang_map.get(source_lang.lower(), source_lang.lower())
+    lang_arg = None if norm_src == "auto" else norm_src
 
     with tempfile.TemporaryDirectory(prefix="easysub_asr_") as tmp_dir:
         wav_path = Path(tmp_dir) / "audio_16k.wav"
@@ -342,7 +366,8 @@ def transcribe_video(
                 "model": api_model,
                 "response_format": "verbose_json",
             }
-            if lang_arg:
+            # OpenAI Whisper API supports ISO-639-1 two-letter codes; omit non-ISO-639-1 like 'yue' for auto-detect
+            if lang_arg and len(lang_arg) == 2:
                 data["language"] = lang_arg
 
             with wav_path.open("rb") as f, httpx.Client(timeout=300.0) as client:
@@ -355,11 +380,12 @@ def transcribe_video(
                 resp.raise_for_status()
                 payload = resp.json()
 
+            api_detected_lang = str(payload.get("language") or "")
             segments = payload.get("segments") or []
             cues: list[dict[str, Any]] = []
             if not segments and payload.get("text"):
                 txt = payload["text"].strip()
-                is_zh = has_cjk(txt)
+                is_zh = _is_whisper_zh_segment(norm_src, api_detected_lang, txt)
                 cues.append(
                     {
                         "id": 1,
@@ -377,7 +403,7 @@ def transcribe_video(
                     continue
                 s_ms = int(round(float(seg.get("start", 0.0)) * 1000))
                 e_ms = int(round(float(seg.get("end", 0.0)) * 1000))
-                is_zh = source_lang == "zh" or (source_lang == "auto" and has_cjk(txt))
+                is_zh = _is_whisper_zh_segment(norm_src, api_detected_lang, txt)
                 cues.append(
                     {
                         "id": len(cues) + 1,
@@ -396,21 +422,28 @@ def transcribe_video(
         model = _load_local_whisper_model(model_size, progress=progress)
 
         if progress:
-            progress("正在进行 AI 语音识别与自动断句打轴…", 25)
+            progress("正在进行 AI 多语种语音识别与自动断句打轴…", 25)
 
         with wave.open(str(wav_path), "rb") as wf:
             pcm_bytes = wf.readframes(wf.getnframes())
         audio_np = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
 
+        # Ensure compatibility across faster-whisper versions if 'yue' isn't supported on older tiny/base models
+        effective_lang = lang_arg
+        if effective_lang == "yue":
+            supported = getattr(model, "supported_languages", None)
+            if isinstance(supported, (list, tuple, set)) and "yue" not in supported:
+                effective_lang = None
+
         segments_gen, info = model.transcribe(
             audio_np,
-            language=lang_arg,
+            language=effective_lang,
             beam_size=4,
             vad_filter=True,
             vad_parameters={"min_silence_duration_ms": 420},
         )
 
-        detected_lang = getattr(info, "language", source_lang) or source_lang
+        detected_lang = str(getattr(info, "language", "") or "")
         cues = []
         for seg in segments_gen:
             txt = (seg.text or "").strip()
@@ -418,7 +451,7 @@ def transcribe_video(
                 continue
             s_ms = int(round(seg.start * 1000))
             e_ms = int(round(seg.end * 1000))
-            is_zh = detected_lang.startswith("zh") or has_cjk(txt)
+            is_zh = _is_whisper_zh_segment(norm_src, detected_lang, txt)
             cues.append(
                 {
                     "id": len(cues) + 1,
@@ -440,12 +473,84 @@ def transcribe_video(
 # ---------------------------------------------------------------------------
 
 
-def _translate_batch_google_clients5(texts: list[str], to_lang: str) -> list[str]:
+LANGUAGE_META: dict[str, dict[str, str]] = {
+    "zh-CN": {"name": "简体中文", "desc": "地道精炼的简体中文影视字幕", "google": "zh-CN", "mymemory": "zh-CN", "tag": "ZH"},
+    "zh": {"name": "简体中文", "desc": "地道精炼的简体中文影视字幕", "google": "zh-CN", "mymemory": "zh-CN", "tag": "ZH"},
+    "zh-TW": {"name": "繁體中文", "desc": "地道自然的繁體中文影視字幕（符合台灣/港澳影視慣用詞彙）", "google": "zh-TW", "mymemory": "zh-TW", "tag": "ZH-TW"},
+    "en": {"name": "英语 (English)", "desc": "natural, concise English movie subtitles", "google": "en", "mymemory": "en", "tag": "EN"},
+    "ja": {"name": "日语 (日本語)", "desc": "自然で簡潔な日本語の映像字幕", "google": "ja", "mymemory": "ja", "tag": "JA"},
+    "ko": {"name": "韩语 (한국어)", "desc": "자연스럽고 간결한 한국어 영상 자막", "google": "ko", "mymemory": "ko", "tag": "KO"},
+    "fr": {"name": "法语 (Français)", "desc": "sous-titres français naturels et concis", "google": "fr", "mymemory": "fr", "tag": "FR"},
+    "de": {"name": "德语 (Deutsch)", "desc": "natürliche, prägnante deutsche Untertitel", "google": "de", "mymemory": "de", "tag": "DE"},
+    "es": {"name": "西班牙语 (Español)", "desc": "subtítulos en español naturales y concisos", "google": "es", "mymemory": "es", "tag": "ES"},
+    "ru": {"name": "俄语 (Русский)", "desc": "естественные и лаконичные русские субтитры", "google": "ru", "mymemory": "ru", "tag": "RU"},
+    "pt": {"name": "葡萄牙语 (Português)", "desc": "legendas em português naturais e concisas", "google": "pt", "mymemory": "pt", "tag": "PT"},
+    "it": {"name": "意大利语 (Italiano)", "desc": "sottotitoli in italiano naturali e concisi", "google": "it", "mymemory": "it", "tag": "IT"},
+    "th": {"name": "泰语 (ไทย)", "desc": "คำบรรยายภาษาไทยที่เป็นธรรมชาติและกระชับ", "google": "th", "mymemory": "th", "tag": "TH"},
+    "vi": {"name": "越南语 (Tiếng Việt)", "desc": "phụ đề tiếng Việt tự nhiên, ngắn gọn", "google": "vi", "mymemory": "vi", "tag": "VI"},
+    "ar": {"name": "阿拉伯语 (العربية)", "desc": "ترجمة عربية طبيعية وموجزة للأفلام", "google": "ar", "mymemory": "ar", "tag": "AR"},
+    "id": {"name": "印尼语 (Bahasa Indonesia)", "desc": "subtitle Bahasa Indonesia yang alami dan ringkas", "google": "id", "mymemory": "id", "tag": "ID"},
+    "hi": {"name": "印地语 (हिन्दी)", "desc": "स्वाभाविक और संक्षिप्त हिंदी फ़िल्म उपशीर्षक", "google": "hi", "mymemory": "hi", "tag": "HI"},
+    "tr": {"name": "土耳其语 (Türkçe)", "desc": "doğal ve özlü Türkçe film altyazıları", "google": "tr", "mymemory": "tr", "tag": "TR"},
+    "el": {"name": "希腊语 (Ελληνικά)", "desc": "φυσικοί και συνοπτικοί ελληνικοί υπότιτλοι", "google": "el", "mymemory": "el", "tag": "EL"},
+    "he": {"name": "希伯来语 (עברית)", "desc": "כתוביות בעברית טבעיות ותמציתיות", "google": "iw", "mymemory": "he", "tag": "HE"},
+    "yue": {"name": "粤语 (粵語)", "desc": "地道自然的粵語影視字幕", "google": "zh-TW", "mymemory": "zh-TW", "tag": "YUE"},
+}
+
+
+def _normalize_zh_target(raw_variant: str | None) -> str:
+    v = (raw_variant or "zh-CN").strip()
+    if v.lower() in ("zh-tw", "zh-hk", "cht", "tc"):
+        return "zh-TW"
+    return "zh-CN"
+
+
+def _resolve_translation_langs(
+    direction: str,
+    cfg: dict[str, Any],
+    sample_foreign_texts: list[Any] | None = None,
+) -> tuple[str, str]:
+    """
+    Resolve `(src_lang, dst_lang)` ISO codes for any Foreign <-> Chinese workflow.
+    When `foreign_lang == 'auto'`, inspects `sample_foreign_texts` to identify Japanese, Korean,
+    French, German, Spanish, Russian, Thai, Arabic, English, etc. automatically!
+    """
+    raw_fl = str(cfg.get("foreign_lang") or "auto").strip()
+    zh_code = _normalize_zh_target(cfg.get("zh_variant"))
+    detected_fl = ""
+    if raw_fl in ("", "auto") and sample_foreign_texts:
+        detected_fl = detect_foreign_track_lang(sample_foreign_texts)
+
+    effective_fl = detected_fl if raw_fl in ("", "auto") else raw_fl
+    if direction == "en_to_zh":
+        return (effective_fl or "auto"), zh_code
+    # Chinese -> Foreign (`zh_to_en`): default to 'en' only when auto-detect finds no existing foreign lines
+    return zh_code, (effective_fl or "en")
+
+
+def _lang_meta(code: str) -> dict[str, str]:
+    if code in LANGUAGE_META:
+        return LANGUAGE_META[code]
+    low = (code or "").lower()
+    for k, v in LANGUAGE_META.items():
+        if k.lower() == low:
+            return v
+    return {"name": code or "外语", "desc": f"natural, concise {code or 'foreign'} subtitles", "google": code or "en", "mymemory": code or "en", "tag": (code or "ORIG").upper()}
+
+
+def _is_zh_lang(code: str) -> bool:
+    return (code or "").lower().startswith("zh")
+
+
+def _translate_batch_google_clients5(
+    texts: list[str], to_lang: str, src_lang: str = "auto"
+) -> list[str]:
     """
     Fast, zero-config batch translation via Google clients5 JSON array endpoint.
-    Passing repeated ('q', line) parameters returns an exact 1-to-1 translated array!
+    Supports auto-detect or explicit source language and any target language (zh-CN, zh-TW, ja, ko, en, fr, ...).
     """
-    target = "zh-CN" if to_lang == "zh" else "en"
+    target = _lang_meta(to_lang)["google"]
+    source = "auto" if src_lang in ("", "auto") else _lang_meta(src_lang)["google"]
     results: list[str] = []
     timeout = httpx.Timeout(connect=4.0, read=12.0, write=8.0, pool=4.0)
     headers = {
@@ -457,10 +562,10 @@ def _translate_batch_google_clients5(texts: list[str], to_lang: str) -> list[str
     with httpx.Client(timeout=timeout, headers=headers) as client:
         chunk_size = 25
         for i in range(0, len(texts), chunk_size):
-            chunk = texts[i : i + chunk_size]
+            chunk = [re.sub(r"\s+", " ", line).strip() for line in texts[i : i + chunk_size]]
             params: list[tuple[str, str]] = [
                 ("client", "dict-chrome-ex"),
-                ("sl", "auto"),
+                ("sl", source),
                 ("tl", target),
             ]
             for line in chunk:
@@ -484,16 +589,24 @@ def _translate_batch_google_clients5(texts: list[str], to_lang: str) -> list[str
     return results
 
 
-def _translate_batch_mymemory(texts: list[str], to_lang: str) -> list[str]:
+def _translate_batch_mymemory(
+    texts: list[str], to_lang: str, src_lang: str = "auto"
+) -> list[str]:
     from concurrent.futures import ThreadPoolExecutor
 
-    langpair = "en|zh-CN" if to_lang == "zh" else "zh-CN|en"
+    resolved_src = src_lang
+    if resolved_src in ("", "auto"):
+        resolved_src = detect_foreign_track_lang(texts) or ("en" if _is_zh_lang(to_lang) else "zh-CN")
+    src_mm = _lang_meta(resolved_src)["mymemory"]
+    dst_mm = _lang_meta(to_lang)["mymemory"]
+    langpair = f"{src_mm}|{dst_mm}"
     timeout = httpx.Timeout(connect=4.0, read=10.0, write=6.0, pool=4.0)
 
     def fetch_one(client: httpx.Client, text: str) -> str:
+        clean_q = re.sub(r"\s+", " ", text).strip()
         resp = client.get(
             "https://api.mymemory.translated.net/get",
-            params={"q": text, "langpair": langpair},
+            params={"q": clean_q, "langpair": langpair},
         )
         resp.raise_for_status()
         data = resp.json()
@@ -522,6 +635,11 @@ def parse_glossary_pairs(glossary_raw: str) -> list[tuple[str, str]]:
     return pairs
 
 
+_SPACE_FREE_GLOSSARY_RE = re.compile(
+    r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\u0e00-\u0e7f]"
+)
+
+
 def _apply_glossary_placeholders(
     texts: list[str], pairs: list[tuple[str, str]]
 ) -> list[str]:
@@ -532,8 +650,13 @@ def _apply_glossary_placeholders(
         cur = t
         for idx, (src, _dst) in enumerate(pairs):
             placeholder = f"[[EZG{idx}]]"
-            if re.match(r"^[A-Za-z0-9_ ]+$", src):
-                cur = re.sub(rf"\b{re.escape(src)}\b", placeholder, cur, flags=re.IGNORECASE)
+            if not _SPACE_FREE_GLOSSARY_RE.search(src) and re.search(r"\w", src, flags=re.UNICODE):
+                cur = re.sub(
+                    rf"(?<!\w){re.escape(src)}(?!\w)",
+                    placeholder,
+                    cur,
+                    flags=re.IGNORECASE | re.UNICODE,
+                )
             else:
                 cur = cur.replace(src, placeholder)
         masked.append(cur)
@@ -561,14 +684,44 @@ def _restore_glossary_placeholders(
 
 TRANSLATION_AGENT_PRESETS: dict[str, dict[str, str]] = {
     "us_drama": {
-        "name": "🎬 美剧 / 好莱坞大片精翻 Agent (默认推荐)",
+        "name": "🎬 影视剧集 / 院线大片精翻 Agent (通用默认)",
         "prompt": (
-            "你是一位拥有十年经验的顶级影视双语字幕组译制总监（人人/衣柜字幕组标准）。\n"
+            "你是一位拥有十年经验的顶级多语种影视双语字幕组译制总监（人人/衣柜/追新番/凤凰天使标准）。\n"
             "【译制准则】\n"
-            "1. 口语化与去翻译腔：对白必须符合人物身份、情绪与说话口吻，干脆利落，严禁生硬欧化长句或逐词死译。\n"
-            "2. 语境指代精准还原：必须结合前后文（prev_context / next_context）判断人称代词（区分 you=你/你们/您，it/they 具体指代）及英语省略句的隐含宾语。\n"
-            "3. 跨行断句顺畅衔接：当一句完整英文被拆成上下两行字幕时，两行译文单独可读、连读更要自然顺畅，绝不生硬倒装。\n"
+            "1. 口语化与去翻译腔：对白必须贴合人物身份、情绪与说话口吻，干脆利落，严禁生硬翻译腔或逐词死译。\n"
+            "2. 语境与省略精准还原：必须结合前后文（prev_context / next_context）补全隐含主语、宾语及代词具体指代，准确区分尊称与平称（您/你/你们）。\n"
+            "3. 跨行断句顺畅衔接：当一句完整外语被拆成上下两行字幕时，两行译文单独可读、连读更要自然顺畅，绝不生硬倒装。\n"
             "4. 语速与阅读舒适度：参考每行时长（dur），短促呼喊（<1.2s）译文务必精炼有力（2~6字）；单行中文尽量控制在 22 字以内，句内停顿优先用单个空格代替逗号，句末不加句号。"
+        ),
+    },
+    "jp_anime_drama": {
+        "name": "🌸 日剧 / 日本动漫 / 剧场版精翻 Agent",
+        "prompt": (
+            "你是一位专精日剧、日本院线电影与番剧动画的资深日语字幕译制总监（追新番/诸神/北宇治字幕组标准）。\n"
+            "【译制准则】\n"
+            "1. 主语补全与省略还原：日语大量省略主语与宾语，必须严密结合前后文（prev_context / next_context）判定动作发出者与对象，杜绝主客体颠倒或悬空无主句。\n"
+            "2. 敬语分寸与角色口癖：精准捕捉「です/ます/敬语/谦让语」与常体切换背后的上下级、前后辈及心理距离；合理转化自称与称谓（俺/僕/私/あたし、〜さん/君/ちゃん/様/先輩/先生），切忌生硬音译“桑/酱”刷屏，也不可抹平角色鲜明口癖与终助词（ね/よ/な/わ/ぞ/ぜ）的微妙语气。\n"
+            "3. 严防日文汉字“假朋友”：警惕和制汉语望文生义（如「大丈夫=没关系」「勉強=学习」「手紙=信」「娘=女儿/姑娘」「愛人=情人」「邪魔=打扰」「必死=拼命」「怪我=受伤」「人間=人类」等）。\n"
+            "4. 参考时长控制字数，单行中文凝练自然，句内停顿优先用单个空格代替逗号，句末不加句号。"
+        ),
+    },
+    "kr_drama_variety": {
+        "name": "🎭 韩剧 / 韩国电影 / 韩综精翻 Agent",
+        "prompt": (
+            "你是一位专精韩剧、韩国类型电影与韩综的资深韩语字幕译制总监（凤凰天使/女汉子字幕组标准）。\n"
+            "【译制准则】\n"
+            "1. 尊卑语体与关系张力：敏锐区分韩语敬语（합쇼체/해요체）与半语（해체）的情感分寸，在长幼、财阀/职场上下级、恋人亲疏转折处用恰当的中文措辞（「您/你」、祈使与委婉语气）自然还原。\n"
+            "2. 韩式亲属与社会称谓本地化：结合人物真实关系自然处理「오빠(哥/欧巴)/언니(姐)/형(哥)/누나(姐)/선배(前辈)/아저씨(大叔)/선생님(老师/医生/先生)」及「-씨/-님/-아/-야」，符合中文观众听感且保留韩剧地道人情味。\n"
+            "3. 情绪感叹与省略补全：鲜活还原「아이구/어머/대박/설마/진짜/세상에」等韩语高频感叹词、反问与吐槽节奏，结合上下文补全韩语常省的主语，句内停顿优先用空格，句末不加句号。"
+        ),
+    },
+    "euro_arthouse": {
+        "name": "🎞️ 欧洲与多语种电影节佳作 Agent (法/德/西/俄)",
+        "prompt": (
+            "你是一位专精欧洲三大电影节艺术片与法、德、西、俄、意等多语种剧集的资深影视译者。\n"
+            "【译制准则】\n"
+            "1. 礼貌代词与语法指代：精准区分欧洲语言的尊称与亲昵称呼（如法语 tu/vous、德语 du/Sie、西语 tú/usted、俄语 ты/вы），利用阴阳性与格位变形准确锁定代词指代对象。\n"
+            "2. 文艺质感与习语传神：对白兼具文学克制感与生活真实感，地域俚语、宗教历史典故与双关语传神达意，绝不译成生硬机翻腔；中文句内停顿优先用空格，句末不加句号。"
         ),
     },
     "scifi_epic": {
@@ -582,39 +735,82 @@ TRANSLATION_AGENT_PRESETS: dict[str, dict[str, str]] = {
         ),
     },
     "doc_tech": {
-        "name": "🎓 纪录片 / TED 科普学术 Agent (BBC / 科技 / 访谈)",
+        "name": "🎓 纪录片 / 科普学术 Agent (BBC / NHK / TED)",
         "prompt": (
-            "你是一位资深自然历史纪录片（BBC/国家地理）与前沿科技访谈译者。\n"
+            "你是一位资深自然人文纪录片（BBC/NHK/国家地理）与前沿科技学术访谈译者。\n"
             "【译制准则】\n"
-            "1. 科学严谨与信达雅：专业学科术语、技术名词与数据逻辑必须精准无误，必要时保留规范英文缩写。\n"
-            "2. 旁白叙述语调沉稳克制、凝练优美，长定语从句按中文叙事习惯拆解重排，逻辑因果清晰易懂。"
+            "1. 科学严谨与信达雅：专业学科术语、历史地理专名、技术名词与数据逻辑必须精准无误，必要时保留国际通用规范缩写。\n"
+            "2. 旁白叙述语调沉稳克制、凝练优美，长复句按中文叙事习惯拆解重排，逻辑因果清晰易懂。"
         ),
     },
     "sitcom_humor": {
-        "name": "😂 情景喜剧 / 综艺脱口秀 Agent (老友记 / 生活大爆炸)",
+        "name": "😂 情景喜剧 / 综艺脱口秀本地化 Agent",
         "prompt": (
-            "你是一位专精英语情景喜剧、脱口秀与真人秀的本地化字幕译者。\n"
+            "你是一位专精多语种情景喜剧、脱口秀与真人秀综艺的本地化字幕译者。\n"
             "【译制准则】\n"
-            "1. 包袱与情绪优先：敏锐捕捉美式反讽、自嘲、双关、俚语与吐槽节奏，用鲜活接地气的现代自然中文还原笑点。\n"
+            "1. 包袱与情绪优先：敏锐捕捉原文反讽、自嘲、谐音双关、俚语与吐槽节奏，用鲜活接地气的现代自然中文还原笑点。\n"
             "2. 台词灵动轻快、贴近真实日常聊天，适度意译但绝不生造违和烂梗。"
         ),
     },
     "anime_game": {
-        "name": "⚔️ 动漫 / 剧情向游戏热血 Agent",
+        "name": "⚔️ 二次元热血番 / 剧情向 3A 游戏 Agent",
         "prompt": (
-            "你是一位资深动画剧集与 3A 剧情游戏本地化译者。\n"
+            "你是一位资深动画剧集（日漫/欧美动画）与 3A 剧情游戏本地化译者。\n"
             "【译制准则】\n"
-            "1. 鲜明展现角色性格反差、口癖与情绪爆发力；技能、阵营与招式名称兼具美感与气势。\n"
+            "1. 鲜明展现角色性格反差、中二/热血张力、口癖与情绪爆发力；技能、阵营、咏唱与招式名称兼具美感与气势。\n"
             "2. 战斗与快节奏过场台词短促有张力，绝不拖泥带水。"
         ),
     },
     "custom": {
         "name": "✍️ 自定义专属翻译 Agent 提示词",
         "prompt": (
-            "你是一位资深影视双语字幕翻译专家。请结合完整上下文语境，将台词翻译得自然、准确、精炼，贴合人物口吻，句末不加句号。"
+            "你是一位资深多语种影视双语字幕翻译专家。请结合完整上下文语境，将台词翻译得自然、准确、精炼，贴合人物口吻，句末不加句号。"
         ),
     },
 }
+
+
+def _build_language_pair_guidance(src_lang: str, to_lang: str, preset_id: str) -> str:
+    """
+    Automatically inject source/target language-specific linguistic rules even when the user
+    leaves the persona preset on the default universal drama mode!
+    """
+    notes: list[str] = []
+    s = (src_lang or "").lower()
+    t = (to_lang or "").lower()
+
+    if s == "ja" and preset_id != "jp_anime_drama":
+        notes.append(
+            "【日语原声专项准则】结合上下文补全日语省略的主语/宾语；准确把握敬语与常体切换、自称/称谓（さん/君/ちゃん/先輩/先生）及终助词语气；严防和制汉语“假朋友”（如大丈夫/勉強/手紙/邪魔/怪我等）望文生义。"
+        )
+    elif s == "ko" and preset_id != "kr_drama_variety":
+        notes.append(
+            "【韩语原声专项准则】结合上下文补全韩语省略的主语；自然体现韩语敬语与半语的尊卑亲疏切换，地道处理亲属与职场称谓（오빠/언니/형/누나/선배/-씨/-님）及韩式感叹语气。"
+        )
+    elif s in ("fr", "de", "es", "ru", "pt", "it") and preset_id != "euro_arthouse":
+        lang_lbl = _lang_meta(s)["name"]
+        notes.append(
+            f"【{lang_lbl}原声专项准则】注意礼貌尊称与亲昵第二人称区分（您/你），结合词性与格位变形精准锁定代词指代，消除欧化长从句翻译腔。"
+        )
+
+    if t == "zh-tw":
+        notes.append(
+            "【繁體中文用字要求】必須輸出地道自然的繁體中文（採用台灣/港澳影視字幕慣用詞彙與正體字，切忌簡體字混入或生硬字對字直轉）。"
+        )
+    elif not _is_zh_lang(t):
+        dst_lbl = _lang_meta(to_lang)["name"]
+        if t == "ja":
+            notes.append(
+                "【日文字幕输出要求】输出自然地道的日语影视台词，符合人物性别、身份与敬语/常体语境，单行简练，句末不加「。」。"
+            )
+        elif t == "ko":
+            notes.append(
+                "【韩文字幕输出要求】输出自然地道的韩语影视台词，符合人物关系对应的敬语（해요체/합쇼체）或半语（해체）语境，断句紧凑自然。"
+            )
+        else:
+            notes.append(f"【外语字幕输出要求】输出地道、自然、符合母语影视对白习惯的 {dst_lbl} 字幕，简洁紧凑。")
+
+    return ("\n" + "\n".join(notes)) if notes else ""
 
 
 def _strip_reasoning_and_parse_json(raw_content: str) -> dict[str, Any]:
@@ -776,28 +972,50 @@ def test_llm_api_connection(api_base: str, api_key: str, model: str) -> dict[str
         return {"ok": False, "error": f"无法连接到 API 服务器：{exc}"}
 
 
-def _resolve_agent_persona_prompt(cfg: dict[str, Any]) -> str:
+def _resolve_agent_persona_prompt(
+    cfg: dict[str, Any], src_lang: str = "auto", to_lang: str = "zh-CN"
+) -> str:
     preset_id = str(cfg.get("preset") or "us_drama")
     custom_prompt = str(cfg.get("custom_prompt") or "").strip()
+    lang_guidance = _build_language_pair_guidance(src_lang, to_lang, preset_id)
     if preset_id == "custom" and custom_prompt:
-        return custom_prompt
+        return f"{custom_prompt}{lang_guidance}"
     base_prompt = TRANSLATION_AGENT_PRESETS.get(preset_id, TRANSLATION_AGENT_PRESETS["us_drama"])["prompt"]
+    full_prompt = f"{base_prompt}{lang_guidance}"
     if custom_prompt and preset_id != "custom":
-        return f"{base_prompt}\n【用户补充要求】\n{custom_prompt}"
-    return base_prompt
+        return f"{full_prompt}\n【用户补充要求】\n{custom_prompt}"
+    return full_prompt
 
 
 def _mine_existing_bilingual_anchors(subtitles: list[dict[str, Any]], max_anchors: int = 16) -> list[str]:
     """
-    Extract reference bilingual lines containing proper nouns from already-translated rows
-    in the current subtitle table so the Agent automatically learns existing character/place names!
+    Extract reference bilingual lines containing proper nouns across English, European/Cyrillic,
+    Japanese (Katakana names / honorifics / bracketed terms), and Korean (honorific/vocative names)
+    from already-translated rows so the Agent automatically learns existing character/place names!
     """
-    prop_re = re.compile(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})*\b")
+    latin_cyr_prop_re = re.compile(
+        r"\b[A-Z\u00c0-\u00d6\u00d8-\u00de\u0410-\u042f\u0401][a-z\u00df-\u00f6\u00f8-\u00ff\u0430-\u044f\u0451]{2,}"
+        r"(?:\s+[A-Z\u00c0-\u00d6\u00d8-\u00de\u0410-\u042f\u0401][a-z\u00df-\u00f6\u00f8-\u00ff\u0430-\u044f\u0451]{2,})*\b"
+    )
+    jp_prop_re = re.compile(
+        r"(?:[\u30a1-\u30fa][\u30a1-\u30fc・]{1,12}"
+        r"|[\u4e00-\u9fff\u3041-\u3096\u30a1-\u30fa]{1,6}(?:さん|くん|君|ちゃん|様|さま|先生|先輩|殿)"
+        r"|[「『][^」』]{2,12}[」』])"
+    )
+    ko_prop_re = re.compile(
+        r"[가-힣]{2,5}\s*(?:씨|님|선배|선생님|교수님|박사님|팀장님|부장님|대표님|형|오빠|언니|누나)"
+    )
     skip_common = {
         "The", "This", "That", "What", "When", "Where", "Why", "How", "Who",
         "You", "They", "There", "Here", "Yes", "Not", "But", "And", "For",
         "Stay", "Come", "Don", "Are", "His", "Her", "Our", "All", "Now",
+        "Les", "Des", "Une", "Dans", "Pour", "Mais", "Vous", "Nous",
+        "Der", "Die", "Das", "Und", "Nicht", "Ich", "Sie", "Wir",
+        "Los", "Las", "Por", "Para", "Con", "Una", "Pero", "Como",
+        "Что", "Как", "Это", "Она", "Они", "Мне", "Нет", "Все",
     }
+    skip_jp_katakana = {"ホント", "ダメ", "マジ", "ウソ", "イヤ", "ムリ", "チョット", "ハハ", "エエ"}
+
     seen_terms: set[str] = set()
     anchors: list[str] = []
     for row in subtitles:
@@ -805,7 +1023,11 @@ def _mine_existing_bilingual_anchors(subtitles: list[dict[str, Any]], max_anchor
         en = (row.get("en") or "").strip()
         if not zh or not en or len(en) > 95 or len(zh) > 45:
             continue
-        found = [m for m in prop_re.findall(en) if m not in skip_common]
+        found: list[str] = [m for m in latin_cyr_prop_re.findall(en) if m not in skip_common]
+        if has_jp_kana(en) or has_cjk(en):
+            found.extend(m for m in jp_prop_re.findall(en) if m not in skip_jp_katakana)
+        if has_hangul(en):
+            found.extend(ko_prop_re.findall(en))
         new_terms = [t for t in found if t.lower() not in seen_terms]
         if new_terms:
             for t in new_terms:
@@ -820,6 +1042,7 @@ def _agent_stage1_discover_brief(
     client: httpx.Client,
     subtitles: list[dict[str, Any]],
     indices_to_translate: list[int],
+    src_lang: str,
     to_lang: str,
     api_base: str,
     api_key: str,
@@ -840,7 +1063,7 @@ def _agent_stage1_discover_brief(
     # Sample up to 26 lines evenly across the untranslated script
     step = max(1, total_t // 26)
     sampled_indices = indices_to_translate[::step][:26]
-    src_field = "en" if to_lang == "zh" else "zh"
+    src_field = "en" if _is_zh_lang(to_lang) else "zh"
     sampled_lines = [
         (subtitles[i].get(src_field) or "").strip()
         for i in sampled_indices
@@ -853,17 +1076,20 @@ def _agent_stage1_discover_brief(
         else ""
     )
     user_ctx_block = f"\n【用户提供的影片背景】{story_context}" if story_context else ""
-    target_lang_name = "简体中文" if to_lang == "zh" else "English"
+    src_lang_name = "自动检测外语" if src_lang in ("", "auto") else _lang_meta(src_lang)["name"]
+    target_lang_name = _lang_meta(to_lang)["name"]
 
     sys_msg = (
-        "你是影视字幕译前审片与术语建档 Agent。请快速通读以下剧本抽样台词，输出紧凑 JSON 对象：\n"
+        f"你是多语种影视字幕译前审片与术语建档 Agent（源语言：{src_lang_name} ➔ 目标语言：{target_lang_name}）。\n"
+        "请快速通读以下剧本抽样台词，输出紧凑 JSON 对象：\n"
         "{\n"
-        '  "brief": "一句话概括影片题材、人物关系与对话基调（50字内）",\n'
-        f'  "glossary": {{"原文专有名词或人名": "{target_lang_name}统一标准译名"}}\n'
+        '  "brief": "一句话概括影片语种、题材、人物关系/敬语辈分与对话基调（60字内）",\n'
+        f'  "glossary": {{"原文专有名词或人名词干（不含助词后缀）": "{target_lang_name}统一标准译名"}}\n'
         "}\n"
-        "注意：glossary 仅收录高把握的人名、地名、家族、组织或核心设定词（最多 15 项）；若已有参考译名必须严格一致！"
+        "注意：glossary 仅收录高把握的人名、地名、家族、组织或核心设定词（最多 15 项）；"
+        "日语/韩语词条请去掉「は/が/を/이/가/은/는」等语法助词仅保留专名词干；若已有参考译名必须严格一致！"
     )
-    user_msg = f"【抽样台词】\n" + "\n".join(sampled_lines) + anchor_block + user_ctx_block
+    user_msg = "【抽样台词】\n" + "\n".join(sampled_lines) + anchor_block + user_ctx_block
 
     try:
         raw = _post_chat_completion(
@@ -896,20 +1122,31 @@ def _agent_stage1_discover_brief(
         return "", user_glossary
 
 
+_SPACE_PAUSE_DRAMA_PRESETS = {
+    "us_drama",
+    "jp_anime_drama",
+    "kr_drama_variety",
+    "euro_arthouse",
+    "scifi_epic",
+}
+
+
 def _polish_subtitle_output_line(text: str, to_lang: str, preset_id: str) -> str:
     t = (text or "").strip()
     # Strip any echoed duration tag like '[1.5s] '
     t = re.sub(r"^\[\d+(?:\.\d+)?s\]\s*", "", t).strip()
-    if to_lang == "zh":
+    if _is_zh_lang(to_lang):
         t = re.sub(r"[。\.]+([\"”』」]?)$", r"\1", t)
         if has_cjk(t):
             t = t.replace("?", "？").replace("!", "！")
-        if preset_id in ("us_drama", "scifi_epic"):
+        if preset_id in _SPACE_PAUSE_DRAMA_PRESETS:
             t = re.sub(r"[，、；]+([\"”』」]?)$", r"\1", t)
             t = re.sub(r"[，、]", " ", t)
             t = re.sub(r"\s+", " ", t).strip()
             if has_cjk(t):
                 t = re.sub(r"([！？])\s+(?!-(?![-\d]))", r"\1", t)
+    elif (to_lang or "").lower() == "ja":
+        t = re.sub(r"。(?=[」』）\"]*$)", "", t).strip()
     return t
 
 
@@ -925,11 +1162,13 @@ def translate_single_cue_with_context(
     """
     cfg = config or {}
     src_field = "en" if direction == "en_to_zh" else "zh"
-    to_lang = "zh" if direction == "en_to_zh" else "en"
     target_row = subtitles[row_idx]
     src_txt = (target_row.get(src_field) or "").strip()
     if not src_txt:
         return ""
+
+    sample_for = [src_txt] + [(r.get("en") or "") for r in subtitles[:60]] if direction == "en_to_zh" else subtitles
+    src_lang, to_lang = _resolve_translation_langs(direction, cfg, sample_foreign_texts=sample_for)
 
     provider = cfg.get("provider", "free")
     llm_key = (cfg.get("llm_key") or "").strip()
@@ -938,9 +1177,10 @@ def translate_single_cue_with_context(
     preset_id = str(cfg.get("preset") or "us_drama")
 
     if provider == "llm" and (llm_key or "127.0.0.1" in llm_base or "localhost" in llm_base):
-        persona = _resolve_agent_persona_prompt(cfg)
+        persona = _resolve_agent_persona_prompt(cfg, src_lang=src_lang, to_lang=to_lang)
         glossary_pairs = parse_glossary_pairs(str(cfg.get("glossary") or ""))
         story_ctx = str(cfg.get("story_context") or "").strip()
+        for_tag = _lang_meta(src_lang if direction == "en_to_zh" else to_lang)["tag"]
 
         neighbors: list[str] = []
         for k in range(max(0, row_idx - 3), min(len(subtitles), row_idx + 4)):
@@ -949,7 +1189,7 @@ def translate_single_cue_with_context(
             else:
                 r = subtitles[k]
                 neighbors.append(
-                    f"[上下文 #{k+1}] EN: {(r.get('en') or '').strip()} | ZH: {(r.get('zh') or '').strip()}"
+                    f"[上下文 #{k+1}] {for_tag}: {(r.get('en') or '').strip()} | ZH: {(r.get('zh') or '').strip()}"
                 )
 
         gloss_str = (
@@ -958,7 +1198,7 @@ def translate_single_cue_with_context(
             else ""
         )
         ctx_str = f"\n【影片背景】{story_ctx}" if story_ctx else ""
-        target_desc = "地道精炼的简体中文字幕" if to_lang == "zh" else "natural concise English subtitle"
+        target_desc = _lang_meta(to_lang)["desc"]
         sys_msg = (
             f"{persona}{ctx_str}{gloss_str}\n"
             f"请结合上下相邻台词的语境与已有译名，仅将标记为 >>> [目标句] 的原文翻译为{target_desc}。\n"
@@ -982,7 +1222,10 @@ def translate_single_cue_with_context(
             if out:
                 return _polish_subtitle_output_line(out, to_lang, preset_id)
 
-    res_list = translate_texts_list([src_txt], direction=direction, config=cfg)
+    effective_cfg = dict(cfg)
+    if direction == "zh_to_en" and str(effective_cfg.get("foreign_lang") or "auto") in ("", "auto"):
+        effective_cfg["foreign_lang"] = to_lang
+    res_list = translate_texts_list([src_txt], direction=direction, config=effective_cfg)
     return _polish_subtitle_output_line(res_list[0] if res_list else "", to_lang, preset_id)
 
 
@@ -999,7 +1242,7 @@ def _translate_batch_llm(
     preset_id: str = "us_drama",
 ) -> list[str]:
     """Standalone list translator via LLM (used for helper phrase/split tasks)."""
-    target_desc = "地道、自然、简练的简体中文影视字幕" if to_lang == "zh" else "natural, concise English movie subtitles"
+    target_desc = _lang_meta(to_lang)["desc"]
     results: list[str] = [""] * len(texts)
     chunk_size = 20
     persona = persona_prompt or TRANSLATION_AGENT_PRESETS["us_drama"]["prompt"]
@@ -1054,7 +1297,11 @@ def translate_texts_list(
         return []
     cfg = config or {}
     provider = cfg.get("provider", "free")
-    to_lang = "zh" if direction == "en_to_zh" else "en"
+    src_lang, to_lang = _resolve_translation_langs(
+        direction,
+        cfg,
+        sample_foreign_texts=source_texts if direction == "en_to_zh" else None,
+    )
     glossary_pairs = parse_glossary_pairs(str(cfg.get("glossary") or ""))
     preset_id = str(cfg.get("preset") or "us_drama")
 
@@ -1071,7 +1318,7 @@ def translate_texts_list(
                 llm_model,
                 glossary_pairs=glossary_pairs,
                 progress=progress,
-                persona_prompt=_resolve_agent_persona_prompt(cfg),
+                persona_prompt=_resolve_agent_persona_prompt(cfg, src_lang=src_lang, to_lang=to_lang),
                 story_context=str(cfg.get("story_context") or "").strip(),
                 preset_id=preset_id,
             )
@@ -1085,7 +1332,7 @@ def translate_texts_list(
         try:
             if progress:
                 progress(f"正在通过{fn_name}处理 ({len(source_texts)} 句)…", 45)
-            raw_trans = fn(prepared_texts, to_lang)
+            raw_trans = fn(prepared_texts, to_lang, src_lang=src_lang)
             if len(raw_trans) == len(source_texts):
                 return _restore_glossary_placeholders(raw_trans, glossary_pairs)
         except Exception as exc:
@@ -1104,8 +1351,9 @@ def translate_subtitles(
 ) -> list[dict[str, Any]]:
     """
     Translate missing (or all) bilingual fields across subtitles.
+    Supports any Foreign Language (English, Japanese, Korean, French, German, Spanish, Russian, etc.) <-> Simplified/Traditional Chinese.
     When provider == 'llm', runs the 3-Stage SubTranslationAgent:
-      Stage 1 -> Film Synopsis & Existing Bilingual Proper-Noun Auto-Discovery
+      Stage 1 -> Multi-Language Film Synopsis & Existing Bilingual Proper-Noun Auto-Discovery
       Stage 2 -> Sliding-Window (prev 4 + target 18 w/ duration + next 3 lookahead) Context Translation
       Stage 3 -> Missing-Line Self-Check Retry & Cinema Typography Polish
     """
@@ -1113,7 +1361,6 @@ def translate_subtitles(
     provider = cfg.get("provider", "free")
     src_field = "en" if direction == "en_to_zh" else "zh"
     dst_field = "zh" if direction == "en_to_zh" else "en"
-    to_lang = "zh" if direction == "en_to_zh" else "en"
     preset_id = str(cfg.get("preset") or "us_drama")
 
     updated = [dict(item) for item in subtitles]
@@ -1131,7 +1378,7 @@ def translate_subtitles(
             continue
         if not overwrite_existing and is_credits_or_watermark(src_txt):
             continue
-        if direction == "en_to_zh" and is_pure_sdh_noise(src_txt):
+        if direction == "en_to_zh" and is_sdh_sound_cue(src_txt):
             continue
         if skip_foreign_notes and direction == "zh_to_en" and is_foreign_lang_annotated(src_txt):
             continue
@@ -1141,6 +1388,14 @@ def translate_subtitles(
     if not source_texts:
         return updated
 
+    sample_for = source_texts if direction == "en_to_zh" else updated
+    src_lang, to_lang = _resolve_translation_langs(direction, cfg, sample_foreign_texts=sample_for)
+    effective_cfg = dict(cfg)
+    if direction == "zh_to_en" and str(effective_cfg.get("foreign_lang") or "auto") in ("", "auto"):
+        effective_cfg["foreign_lang"] = to_lang
+    elif direction == "en_to_zh" and str(effective_cfg.get("foreign_lang") or "auto") in ("", "auto") and src_lang != "auto":
+        effective_cfg["foreign_lang"] = src_lang
+
     if provider == "llm":
         llm_base = (cfg.get("llm_base") or "https://api.deepseek.com/v1").strip()
         llm_key = (cfg.get("llm_key") or "").strip()
@@ -1148,11 +1403,12 @@ def translate_subtitles(
         if not llm_key and "127.0.0.1" not in llm_base and "localhost" not in llm_base:
             raise ValueError("使用 AI 大模型精翻时，请先填写 API Key（或切换为“免配置极速翻译”）。")
 
-        persona_prompt = _resolve_agent_persona_prompt(cfg)
+        persona_prompt = _resolve_agent_persona_prompt(effective_cfg, src_lang=src_lang, to_lang=to_lang)
         story_context = str(cfg.get("story_context") or "").strip()
         agent_mode = bool(cfg.get("agent_mode", True))
         user_glossary = parse_glossary_pairs(str(cfg.get("glossary") or ""))
         existing_anchors = _mine_existing_bilingual_anchors(updated, max_anchors=16)
+        for_tag = _lang_meta(src_lang if direction == "en_to_zh" else to_lang)["tag"]
 
         with httpx.Client(timeout=100.0, trust_env=not _prefer_direct_no_proxy(llm_base)) as client:
             discovered_brief = ""
@@ -1164,6 +1420,7 @@ def translate_subtitles(
                     client,
                     subtitles=updated,
                     indices_to_translate=indices_to_translate,
+                    src_lang=src_lang,
                     to_lang=to_lang,
                     api_base=llm_base,
                     api_key=llm_key or "ollama",
@@ -1186,7 +1443,7 @@ def translate_subtitles(
             if existing_anchors:
                 anchor_section = "\n【本片既有双语参考句】：" + " | ".join(existing_anchors[:6])
 
-            target_desc = "简体中文影视字幕" if to_lang == "zh" else "English movie subtitles"
+            target_desc = _lang_meta(to_lang)["desc"]
             sys_prompt = (
                 f"{persona_prompt}{brief_section}{gloss_section}{anchor_section}\n\n"
                 "【输出格式铁律】\n"
@@ -1211,7 +1468,7 @@ def translate_subtitles(
                     p_en = (pr.get("en") or "").strip()
                     p_zh = (pr.get("zh") or "").strip()
                     if p_en or p_zh:
-                        prev_ctx.append(f"#{pi+1} EN: {p_en} | ZH: {p_zh}")
+                        prev_ctx.append(f"#{pi+1} {for_tag}: {p_en} | ZH: {p_zh}")
 
                 next_ctx = []
                 for ni in range(last_row_i + 1, min(len(updated), last_row_i + 4)):
@@ -1275,7 +1532,7 @@ def translate_subtitles(
                 for r_idx in missed_positions[:25]:
                     try:
                         retry_txt = translate_single_cue_with_context(
-                            updated, r_idx, direction=direction, config=cfg
+                            updated, r_idx, direction=direction, config=effective_cfg
                         )
                         if retry_txt:
                             updated[r_idx][dst_field] = retry_txt
@@ -1290,7 +1547,7 @@ def translate_subtitles(
         progress(f"准备翻译 {len(source_texts)} 句台词…", 15)
 
     translated_list = translate_texts_list(
-        source_texts, direction=direction, config=cfg, progress=progress
+        source_texts, direction=direction, config=effective_cfg, progress=progress
     )
 
     for idx, trans_text in zip(indices_to_translate, translated_list):

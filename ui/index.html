@@ -217,7 +217,7 @@
             <div class="script-tools">
               <label class="search" id="searchBox">
                 <svg class="i"><use href="#i-search"/></svg>
-                <input id="inpSearch" type="text" placeholder="筛选中文或英文台词" spellcheck="false" />
+                <input id="inpSearch" type="text" placeholder="筛选中文或外语台词" spellcheck="false" />
                 <button type="button" id="btnClearSearch" aria-label="清除筛选"><svg class="i"><use href="#i-close"/></svg></button>
               </label>
               <button class="btn btn-sm" id="btnFind" type="button" aria-pressed="false" data-tip="批量查找和替换" data-keys="Ctrl H"><svg class="i"><use href="#i-replace"/></svg>替换</button>
@@ -228,8 +228,8 @@
               <button class="magic" type="button" data-do="fix" data-tip="智能精修：长句分割、双人拆句、断句孤行、听障音效、时间重叠、漏译，一次处理"><i class="orb-dot"><i class="orb"></i></i>智能精修</button>
               <button type="button" data-do="lyrics" data-tip="歌词特效工坊：导演级四角渐变、叙事动效与 ♪ 音符插曲行批量打标"><svg class="i"><use href="#i-music"/></svg><span>歌词特效</span></button>
               <button type="button" data-do="punct" data-tip="美剧标点清洗：句中逗号改空格，去句末句号，清除中文问号与叹号"><svg class="i"><use href="#i-punct"/></svg><span>标点清洗</span></button>
-              <button type="button" data-do="pair" data-tip="合并中英行：把分开的中文行、英文行按时间配成双语"><svg class="i"><use href="#i-pair"/></svg><span>合并中英</span></button>
-              <button type="button" data-do="swap" data-tip="纠偏分栏：自动把填反的中英文归位"><svg class="i"><use href="#i-swap"/></svg><span>中英纠偏</span></button>
+              <button type="button" data-do="pair" data-tip="合并双语行：把分开的中文行、外语行按时间配成双语"><svg class="i"><use href="#i-pair"/></svg><span>合并双语</span></button>
+              <button type="button" data-do="swap" data-tip="纠偏分栏：自动把填反的中文与外语（英/日/韩等）归位"><svg class="i"><use href="#i-swap"/></svg><span>中外纠偏</span></button>
               <button type="button" data-do="sort" data-tip="按开始时间重新排序"><svg class="i"><use href="#i-sort"/></svg><span>排序</span></button>
               <button class="danger" type="button" data-do="clear" data-tip="清空全部字幕，可以撤销"><svg class="i"><use href="#i-trash"/></svg><span>清空</span></button>
             </div>
@@ -245,7 +245,7 @@
               <button class="icon-btn" id="btnFindClose" type="button" aria-label="关闭查找" data-tip="关闭" data-keys="Esc"><svg class="i"><use href="#i-close"/></svg></button>
               <input class="field field-sm" id="inpReplace" type="text" placeholder="替换为（留空则删除）" spellcheck="false" />
               <div class="seg" id="findScope" role="radiogroup" aria-label="查找范围">
-                <button type="button" role="radio" data-value="both">全部</button><button type="button" role="radio" data-value="zh">中文</button><button type="button" role="radio" data-value="en">英文</button>
+                <button type="button" role="radio" data-value="both">全部</button><button type="button" role="radio" data-value="zh">中文</button><button type="button" role="radio" data-value="en">外语</button>
               </div>
               <button class="btn btn-sm" id="btnReplaceAll" type="button">全部替换</button>
             </div>
@@ -253,10 +253,10 @@
             <div class="script-sub">
               <div class="chips" id="filterChips" role="radiogroup" aria-label="筛选字幕">
                 <button type="button" role="radio" aria-checked="true" data-value="all">全部 <b class="num">0</b></button>
-                <button type="button" role="radio" aria-checked="false" data-value="missing" data-tip="中文或英文还空着">缺译 <b class="num">0</b></button>
+                <button type="button" role="radio" aria-checked="false" data-value="missing" data-tip="中文或外语还空着">缺译 <b class="num">0</b></button>
                 <button type="button" role="radio" aria-checked="false" data-value="overlap" data-tip="和前一句时间重叠">重叠 <b class="num">0</b></button>
                 <button type="button" role="radio" aria-checked="false" data-value="short" data-tip="显示时间不足 0.75 秒">过短 <b class="num">0</b></button>
-                <button type="button" role="radio" aria-checked="false" data-value="long" data-tip="中文超过 28 字或英文超过 84 字符">过长 <b class="num">0</b></button>
+                <button type="button" role="radio" aria-checked="false" data-value="long" data-tip="中文超过 28 字或外语超宽（英文 84 字符 / 日韩 42 字）">过长 <b class="num">0</b></button>
               </div>
               <label class="switch" data-tip="点选某一句时，画面跳到它的开头"><input type="checkbox" id="chkSeek" checked /><span>点选跳转</span></label>
             </div>
@@ -311,10 +311,10 @@
               <header class="sp-head"><h4>版式</h4></header>
               <div class="sp-row">
                 <div class="seg" id="orderSeg" role="radiogroup" aria-label="双语上下位置">
-                  <button type="button" role="radio" data-value="zh_top">上中下英</button><button type="button" role="radio" data-value="en_top">上英下中</button>
+                  <button type="button" role="radio" data-value="zh_top">上中下外</button><button type="button" role="radio" data-value="en_top">上外下中</button>
                 </div>
                 <div class="seg" id="langSeg" role="radiogroup" aria-label="显示语言">
-                  <button type="button" role="radio" data-value="bilingual">双语</button><button type="button" role="radio" data-value="zh_only">仅中文</button><button type="button" role="radio" data-value="en_only">仅英文</button>
+                  <button type="button" role="radio" data-value="bilingual">双语</button><button type="button" role="radio" data-value="zh_only">仅中文</button><button type="button" role="radio" data-value="en_only">仅外语</button>
                 </div>
                 <label class="switch"><input type="checkbox" id="chkBox" /><span>黑底衬条</span></label>
               </div>
@@ -409,25 +409,25 @@
         <div class="side-body">
           <div data-pane="open">
             <h3>打开一份字幕或工程</h3>
-            <p class="lead">支持 SRT、ASS、SSA、VTT、TXT，以及 EasySub 工程（JSON，会连同样式一起恢复）。双语字幕会自动拆成中英两栏，把中英写成两条独立事件的文件也会自动合并。</p>
+            <p class="lead">支持 SRT、ASS、SSA、VTT、TXT（自动识别 UTF-8、GBK、Big5、日语 Shift-JIS、韩语 EUC-KR 等编码），以及 EasySub 工程（JSON）。中外双语字幕（英/日/韩/法/德/西/俄等）会自动拆成两栏，双轨独立事件也会自动合并。</p>
             <button class="btn btn-primary btn-lg" type="button" id="btnPickReplace"><svg class="i"><use href="#i-file"/></svg>选择字幕文件</button>
             <p class="hint">会替换当前列表，可以撤销。也可以把文件直接拖进窗口。</p>
           </div>
           <div data-pane="merge" hidden>
             <h3>把第二份单语字幕合进来</h3>
-            <p class="lead">先打开一份中文或英文字幕，再选另一种语言的那一份，按时间自动对齐成双语。<span id="mergeState"></span></p>
+            <p class="lead">先打开一份中文或外语（英/日/韩/欧等）字幕，再选另一种语言的那一份，按时间自动对齐成双语。<span id="mergeState"></span></p>
             <div class="grid-3">
               <label class="lbl"><span>匹配方式</span><select class="field" id="selMergeAlign"><option value="time" selected>按时间重叠（推荐）</option><option value="strict_time">起止误差严格匹配</option><option value="index">按行号逐句配对</option></select></label>
-              <label class="lbl"><span>合并后的时间</span><select class="field" id="selMergeBase"><option value="union" selected>取并集（覆盖最长）</option><option value="en">以英文为准（原盘轴）</option><option value="zh">以中文为准</option><option value="primary">保留第一份的时间</option></select></label>
+              <label class="lbl"><span>合并后的时间</span><select class="field" id="selMergeBase"><option value="union" selected>取并集（覆盖最长）</option><option value="en">以外语为准（原盘轴）</option><option value="zh">以中文为准</option><option value="primary">保留第一份的时间</option></select></label>
               <label class="lbl"><span>允许误差（毫秒）</span><input class="field num" id="numMergeTol" type="number" min="0" max="5000" step="50" value="800" /></label>
             </div>
             <button class="btn btn-primary btn-lg" type="button" id="btnPickMerge"><svg class="i"><use href="#i-layers"/></svg>选择第二份字幕</button>
           </div>
           <div data-pane="pair" hidden>
-            <h3>把表里分开的中英行配成双语</h3>
-            <p class="lead">适合中文、英文各占一行的列表，不要求严格交替。建议先看预览报告，再执行合并。</p>
+            <h3>把表里分开的中文与外语行配成双语</h3>
+            <p class="lead">适合中文、外语各占一行的列表，不要求严格交替。建议先看预览报告，再执行合并。</p>
             <div class="grid-3">
-              <label class="lbl"><span>合并后的时间</span><select class="field" id="selPairBase"><option value="union" selected>取并集（覆盖最长）</option><option value="zh">以中文行为准</option><option value="en">以英文行为准</option></select></label>
+              <label class="lbl"><span>合并后的时间</span><select class="field" id="selPairBase"><option value="union" selected>取并集（覆盖最长）</option><option value="zh">以中文行为准</option><option value="en">以外语行为准</option></select></label>
               <label class="lbl"><span>匹配方式</span><select class="field" id="selPairMode"><option value="tolerance" selected>起止误差匹配（推荐）</option><option value="overlap">时间段重叠匹配</option></select></label>
               <label class="lbl"><span>允许误差（毫秒）</span><input class="field num" id="numPairTol" type="number" min="0" max="3000" step="25" value="200" /></label>
             </div>
@@ -436,9 +436,9 @@
           </div>
           <div data-pane="paste" hidden>
             <h3>粘贴台词或译文</h3>
-            <textarea class="field" id="txtPaste" rows="8" spellcheck="false" placeholder="每行一句。一行中文、一行英文交替时会自动成对。&#10;导入后播放视频，按 F3 和 F4 就能完成打轴。"></textarea>
+            <textarea class="field" id="txtPaste" rows="8" spellcheck="false" placeholder="每行一句。一行中文、一行外语（英/日/韩等）交替时会自动成对。&#10;导入后播放视频，按 F3 和 F4 就能完成打轴。"></textarea>
             <div class="row-acts between">
-              <select class="field" id="selPasteMode"><option value="auto_pair">智能识别（中英交替成对）</option><option value="zh_only">全部作为中文</option><option value="en_only">全部作为英文</option></select>
+              <select class="field" id="selPasteMode"><option value="auto_pair">智能识别（中外交替成对）</option><option value="zh_only">全部作为中文</option><option value="en_only">全部作为外语</option></select>
               <label class="switch"><input type="checkbox" id="chkPasteMerge" /><span>逐行填入现有列表，保留时间轴</span></label>
               <button class="btn btn-primary" type="button" id="btnPasteGo" data-tip="生成字幕行" data-keys="Ctrl Enter">生成字幕</button>
             </div>
@@ -465,7 +465,7 @@
             <div class="grid-3">
               <label class="lbl"><span>识别方式</span><select class="field" id="aiAsrEngine"><option value="local">本地离线（免费）</option><option value="api">云端 OpenAI 兼容接口</option></select></label>
               <label class="lbl" id="wrapLocalModel"><span>模型精度</span><select class="field" id="aiAsrModelSize"><option value="tiny">Tiny：极速预览，约 75 MB</option><option value="base" selected>Base：日常推荐</option><option value="small">Small：更准，适合口音复杂</option><option value="medium">Medium：影视级，耗时较长</option></select></label>
-              <label class="lbl"><span>原声语言</span><select class="field" id="aiAsrLang"><option value="en" selected>英语</option><option value="zh">中文</option><option value="auto">自动检测</option></select></label>
+              <label class="lbl"><span>原声语言</span><select class="field" id="aiAsrLang"><option value="auto" selected>自动检测语种（推荐）</option><option value="en">英语 (English)</option><option value="ja">日语 (日本語)</option><option value="ko">韩语 (한국어)</option><option value="zh">中文 (普通话)</option><option value="yue">粤语 (粵語)</option><option value="fr">法语 (Français)</option><option value="de">德语 (Deutsch)</option><option value="es">西班牙语 (Español)</option><option value="ru">俄语 (Русский)</option><option value="pt">葡萄牙语 (Português)</option><option value="it">意大利语 (Italiano)</option><option value="th">泰语 (ไทย)</option><option value="vi">越南语 (Tiếng Việt)</option><option value="ar">阿拉伯语 (العربية)</option><option value="id">印尼语 (Indonesia)</option><option value="hi">印地语 (हिन्दी)</option><option value="tr">土耳其语 (Türkçe)</option></select></label>
             </div>
             <div class="grid-3" id="wrapAsrApi" hidden>
               <label class="lbl"><span>接口地址</span><input class="field" id="aiAsrApiBase" type="text" spellcheck="false" placeholder="https://api.openai.com/v1" /></label>
@@ -475,10 +475,14 @@
           </section>
 
           <section class="box" id="secTrans">
-            <div class="box-head"><h4>双语翻译</h4><label class="switch"><input type="checkbox" id="aiOverwrite" /><span>覆盖已有译文（默认只补空行）</span></label></div>
+            <div class="box-head"><h4>多语种双语翻译</h4><label class="switch"><input type="checkbox" id="aiOverwrite" /><span>覆盖已有译文（默认只补空行）</span></label></div>
             <div class="grid-2">
-              <div class="lbl"><span>翻译方向</span><div class="seg seg-fill seg-tall" id="aiTransDir" role="radiogroup" aria-label="翻译方向"><button type="button" role="radio" data-value="en_to_zh">英文译中文</button><button type="button" role="radio" data-value="zh_to_en">中文译英文</button></div></div>
+              <div class="lbl"><span>翻译方向</span><div class="seg seg-fill seg-tall" id="aiTransDir" role="radiogroup" aria-label="翻译方向"><button type="button" role="radio" data-value="en_to_zh">外语译中文</button><button type="button" role="radio" data-value="zh_to_en">中文译外语</button></div></div>
               <label class="lbl"><span>翻译引擎</span><select class="field" id="aiTransProvider"><option value="free" selected>免配置极速翻译（开箱即用）</option><option value="llm">AI 影视精翻 Agent（DeepSeek、OpenAI、千问）</option></select></label>
+            </div>
+            <div class="grid-2">
+              <label class="lbl"><span>外语语种</span><select class="field" id="aiTransLang"><option value="auto" selected>自动识别外语（英 / 日 / 韩 / 欧 / 亚）</option><option value="en">英语 (English)</option><option value="ja">日语 (日本語 · 日剧/动漫)</option><option value="ko">韩语 (한국어 · 韩剧/韩综)</option><option value="fr">法语 (Français)</option><option value="de">德语 (Deutsch)</option><option value="es">西班牙语 (Español)</option><option value="ru">俄语 (Русский)</option><option value="pt">葡萄牙语 (Português)</option><option value="it">意大利语 (Italiano)</option><option value="th">泰语 (ไทย)</option><option value="vi">越南语 (Tiếng Việt)</option><option value="ar">阿拉伯语 (العربية)</option><option value="id">印尼语 (Indonesia)</option><option value="hi">印地语 (हिन्दी)</option><option value="tr">土耳其语 (Türkçe)</option></select></label>
+              <label class="lbl"><span>中文用字</span><select class="field" id="aiZhVariant"><option value="zh-CN" selected>简体中文</option><option value="zh-TW">繁體中文（台灣 / 港澳慣用）</option></select></label>
             </div>
 
             <div class="provs" id="provChips">
@@ -500,7 +504,7 @@
               </div>
               <div class="grid-2 agent-row">
                 <div class="lbl"><span class="lbl-row">翻译 Agent 人设<button class="link" type="button" id="btnPrompt">查看和微调提示词</button></span>
-                  <select class="field" id="aiTransPreset" aria-label="翻译 Agent 人设"><option value="us_drama" selected>美剧、好莱坞大片（默认）</option><option value="scifi_epic">科幻、奇幻史诗（沙丘、权游、星战）</option><option value="doc_tech">纪录片、科普学术（BBC、TED、访谈）</option><option value="sitcom_humor">情景喜剧、综艺脱口秀</option><option value="anime_game">动漫、剧情向游戏</option><option value="custom">自定义提示词</option></select></div>
+                  <select class="field" id="aiTransPreset" aria-label="翻译 Agent 人设"><option value="us_drama" selected>影视剧集、院线大片（通用默认）</option><option value="jp_anime_drama">日剧、日本动漫、剧场版（敬语/主语补全/口癖）</option><option value="kr_drama_variety">韩剧、韩国电影、韩综（尊卑语体/亲疏称谓）</option><option value="euro_arthouse">欧洲与多语种电影节佳作（法/德/西/俄）</option><option value="scifi_epic">科幻、奇幻史诗（沙丘、权游、星战）</option><option value="doc_tech">纪录片、科普学术（BBC、NHK、TED、访谈）</option><option value="sitcom_humor">情景喜剧、综艺脱口秀</option><option value="anime_game">二次元热血番、剧情向 3A 游戏</option><option value="custom">自定义提示词</option></select></div>
                 <label class="switch" data-tip="先通读全片统一人名术语，再结合上下各 4 句和每句时长翻译"><input type="checkbox" id="aiAgentMode" checked /><span>三阶段 Agent：全片术语自学习 + 上下文精翻</span></label>
               </div>
               <div class="lbl" id="wrapPrompt" hidden><span>提示词（选内置人设时作为补充要求，选“自定义”时完全接管）</span><pre class="prompt-base" id="promptBase"></pre><textarea class="field" id="aiCustomPrompt" rows="3" spellcheck="false" placeholder="例如：保持冷峻克制的硬汉台词风格，军事呼号保留简写"></textarea></div>
@@ -508,7 +512,7 @@
 
             <div class="grid-2">
               <label class="lbl"><span>影片背景（选填，翻译更准）</span><input class="field" id="aiContext" type="text" spellcheck="false" placeholder="例如：《沙丘2》，保罗与弗雷曼人对抗哈克南家族" /></label>
-              <label class="lbl"><span>人名与专有名词（选填，逗号分隔）</span><input class="field" id="aiGlossary" type="text" spellcheck="false" placeholder="Spice=香料, Paul=保罗, Harkonnen=哈克南" /></label>
+              <label class="lbl"><span>人名与专有名词（选填，逗号分隔）</span><input class="field" id="aiGlossary" type="text" spellcheck="false" placeholder="フリーレン=芙莉莲, 도현=道贤, Spice=香料" /></label>
             </div>
             <div class="agent tmdb-panel">
               <div class="box-head"><h4>TMDB 影视背景</h4><label class="switch"><input id="aiTmdbAutoMatch" type="checkbox" checked /><span>打开文件时自动匹配</span></label></div>
@@ -547,7 +551,7 @@
     <div class="sheet">
       <header class="sheet-head"><h2 id="ttlExport">导出字幕</h2><span class="head-note" id="exportCount"></span><button class="icon-btn modal-x" type="button" data-close aria-label="关闭"><svg class="i"><use href="#i-close"/></svg></button></header>
       <div class="sheet-body stack">
-        <div class="seg seg-fill seg-tall" id="exportLang" role="radiogroup" aria-label="导出语言"><button type="button" role="radio" data-value="bilingual">中英双语</button><button type="button" role="radio" data-value="zh_only">仅中文</button><button type="button" role="radio" data-value="en_only">仅英文</button></div>
+        <div class="seg seg-fill seg-tall" id="exportLang" role="radiogroup" aria-label="导出语言"><button type="button" role="radio" data-value="bilingual">双语字幕</button><button type="button" role="radio" data-value="zh_only">仅中文</button><button type="button" role="radio" data-value="en_only">仅外语</button></div>
         <div class="outs">
           <button class="out" type="button" id="expAss" data-autofocus><span class="out-ext num">ASS</span><span class="out-txt"><b>特效字幕 <em class="exp-lang">双语</em></b><small>保留字体、字宽、颜色、描边和柔边。PotPlayer、VLC、MPV 都能正常显示。</small></span><svg class="i"><use href="#i-export"/></svg></button>
           <button class="out" type="button" id="expSup"><span class="out-ext num">SUP</span><span class="out-txt"><b>蓝光图形字幕</b><small>把样式压成图像，播放设备不装字体也完全一致。芝杜、Infuse、Plex、蓝光机适用。</small></span><svg class="i"><use href="#i-disc"/></svg></button>
@@ -567,7 +571,7 @@
           <div class="grid-3">
             <label class="lbl"><span>分辨率</span><select class="field" id="supRes"><option value="1080p" selected>1080p（1920×1080）</option><option value="4k">4K UHD（3840×2160）</option><option value="720p">720p（1280×720）</option></select></label>
             <label class="lbl"><span>帧率</span><select class="field" id="supFps"><option value="23.976" selected>23.976（电影、美剧）</option><option value="24">24.000（数字母版）</option><option value="25">25.000（PAL、英剧）</option><option value="29.97">29.97（NTSC）</option><option value="50">50.000</option><option value="59.94">59.94（高帧率）</option></select></label>
-            <label class="lbl"><span>当前字幕的语种</span><select class="field" id="supLang"><option value="bilingual" selected>中英双语</option><option value="zh_only">仅中文</option><option value="en_only">仅英文</option></select></label>
+            <label class="lbl"><span>当前字幕的语种</span><select class="field" id="supLang"><option value="bilingual" selected>双语字幕</option><option value="zh_only">仅中文</option><option value="en_only">仅外语</option></select></label>
           </div>
           <label class="lbl"><span>渲染引擎</span><select class="field" id="supRenderer">
             <option value="libass" selected>FFmpeg · libass</option>
@@ -606,7 +610,7 @@
           <label class="fix"><div class="fix-txt"><b>智能分割长句</b><small id="fixLongNote">按语法意群、声波气口与词义锚点拆开超长句，倒装与快语速句自动转为平衡折行</small></div><span class="switch"><input type="checkbox" id="fixSplitLong" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>清除制作组署名</b><small id="fixCreditsNote">删除片头片尾“翻译/校对/时间轴/仅供交流”等单语署名行</small></div><span class="switch"><input type="checkbox" id="fixCredits" /></span></label>
           <label class="fix"><div class="fix-txt"><b>修平时间重叠</b><small>修剪前后打架的时间，播放时不再上下跳闪</small></div><span class="switch"><input type="checkbox" id="fixOverlap" checked /></span></label>
-          <label class="fix"><div class="fix-txt"><b>AI 补全漏译</b><small>把仍缺中文或英文的对白自动翻译补齐，使用 AI 面板里的引擎</small></div><span class="switch"><input type="checkbox" id="fixFill" /></span></label>
+          <label class="fix"><div class="fix-txt"><b>AI 补全漏译</b><small>把仍缺中文或外语的对白自动识别语种并翻译补齐，使用 AI 面板里的引擎</small></div><span class="switch"><input type="checkbox" id="fixFill" /></span></label>
           <label class="fix fix-sub" id="fixSkipRow" hidden><div class="fix-txt"><b>跳过外语标注行</b><small>例如“(哈克南语)”“(弗雷曼语)”</small></div><span class="switch"><input type="checkbox" id="fixSkipForeign" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>顺带清洗标点与笔误</b><small>逗号改空格、去句末句号、清除中文！？并修常见笔误</small></div><span class="switch"><input type="checkbox" id="fixPunct" /></span></label>
         </div>

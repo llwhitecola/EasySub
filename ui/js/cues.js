@@ -244,7 +244,7 @@ export async function translateCue(idx) {
   if (!cue) return;
   if (isMotion(cue)) return toast("请在中文栏编辑跟随标注");
   if (!trimmed(cue.en) && !trimmed(cue.zh)) {
-    toast("先在中文或英文任意一栏填上内容，再点智能补全");
+    toast("先在中文或外语任意一栏填上内容，再点智能补全");
     return;
   }
   const sent = [...state.subtitles];
@@ -320,17 +320,28 @@ export async function splitLongCues({ quiet = false } = {}) {
   return `拆了 ${res.split_count} 处`;
 }
 
-const CJK = /[一-鿿]/;
+const CJK = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+const KANA_OR_HANGUL = /[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/;
+const stripBookQuotes = (s) => String(s || "").replace(/[《〈][^》〉]{1,24}[》〉]/g, "");
+const isChineseColText = (s) => CJK.test(s || "") && !KANA_OR_HANGUL.test(stripBookQuotes(s));
+const isForeignColText = (s) => {
+  const t = String(s || "");
+  if (KANA_OR_HANGUL.test(stripBookQuotes(t))) return true;
+  return /\p{L}/u.test(t) && !CJK.test(t);
+};
+
 export function fixSwappedColumns({ quiet = false } = {}) {
-  const wrong = state.subtitles.filter((c) => !CJK.test(c.zh || "") && CJK.test(c.en || ""));
+  const wrong = state.subtitles.filter(
+    (c) => (isChineseColText(c.en) && !isChineseColText(c.zh)) || (isForeignColText(c.zh) && !trimmed(c.en)),
+  );
   if (!wrong.length) {
-    if (!quiet) toast("中英文分栏都正确，没有需要纠正的");
+    if (!quiet) toast("中外双语分栏都正确，没有需要纠正的");
     return "都正确";
   }
-  pushHistory("中英纠偏");
+  pushHistory("中外纠偏");
   for (const c of wrong) [c.zh, c.en] = [c.en, c.zh];
   emit("cues", {});
-  toast(`已纠正 ${wrong.length} 句填反的中英文`, { type: "success", action: undoAction() });
+  toast(`已纠正 ${wrong.length} 句填反的中外双语`, { type: "success", action: undoAction() });
   return `改了 ${wrong.length} 句`;
 }
 

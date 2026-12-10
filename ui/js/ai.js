@@ -15,11 +15,13 @@ let presetPrompts = null;
 const FIELDS = {
   asr_engine: ["aiAsrEngine", "local"],
   asr_model_size: ["aiAsrModelSize", "base"],
-  asr_source_lang: ["aiAsrLang", "en"],
+  asr_source_lang: ["aiAsrLang", "auto"],
   asr_api_base: ["aiAsrApiBase", "https://api.openai.com/v1"],
   asr_api_key: ["aiAsrApiKey", ""],
   asr_api_model: ["aiAsrApiModel", "whisper-1"],
   trans_provider: ["aiTransProvider", "free"],
+  trans_foreign_lang: ["aiTransLang", "auto"],
+  trans_zh_variant: ["aiZhVariant", "zh-CN"],
   trans_preset: ["aiTransPreset", "us_drama"],
   trans_agent_mode: ["aiAgentMode", true],
   trans_custom_prompt: ["aiCustomPrompt", ""],
@@ -91,7 +93,7 @@ function syncVisibility() {
 
   const hint = byId("aiHint");
   if (asr && !state.mediaLoaded) hint.textContent = "需要先打开一个视频或音频文件。";
-  else if (!asr && !state.subtitles.length) hint.textContent = "需要先有一份中文或英文字幕。";
+  else if (!asr && !state.subtitles.length) hint.textContent = "需要先有一份中文或外语字幕。";
   else if (asr && state.subtitles.length && !state.isDemo) hint.textContent = `会替换当前的 ${state.subtitles.length} 句字幕，完成后可以撤销。`;
   else hint.textContent = "";
 }

@@ -206,8 +206,14 @@ export function cueAt(ms, top = false) {
 
 /* ---------- quality checks shown as filters ---------- */
 export const LIMITS = { zhMax: 28, enMax: 84, minMs: 750 };
+const FULLWIDTH_RE = /[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff01-\uff60]/g;
 export const zhLen = (cue) => trimmed(cue.zh).replace(/\s+/g, "").length;
-export const enLen = (cue) => trimmed(cue.en).length;
+export const enLen = (cue) => {
+  const t = trimmed(cue.en);
+  if (!t) return 0;
+  const fw = t.match(FULLWIDTH_RE)?.length || 0;
+  return t.length + fw;
+};
 
 export function cueIssues(cue) {
   const out = [];

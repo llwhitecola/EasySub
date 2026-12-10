@@ -71,11 +71,11 @@ async function pairRows(previewOnly, btn) {
     report.scrollTop = 0;
     if (previewOnly) return;
     if (!res.matched_count) {
-      toast("没有找到能配对的中英行，可以调大允许误差，或改用重叠匹配");
+      toast("没有找到能配对的中外双语行，可以调大允许误差，或改用重叠匹配");
       return;
     }
-    replaceCues(res.subtitles, "合并中英行");
-    toast(`已合并 ${res.matched_count} 组中英字幕`, { type: "success", action: undoAction() });
+    replaceCues(res.subtitles, "合并双语行");
+    toast(`已合并 ${res.matched_count} 组双语字幕`, { type: "success", action: undoAction() });
   });
 }
 

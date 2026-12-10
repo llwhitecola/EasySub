@@ -40,6 +40,7 @@ from core.subtitles import (
     _find_best_orphan_neighbor,
     clean_credits_and_watermarks,
     clean_sdh_and_hearing_tags,
+    detect_foreign_track_lang,
     diagnose_bilingual_issues,
     export_ass,
     export_srt,
@@ -157,11 +158,13 @@ def load_settings() -> dict[str, Any]:
     defaults = {
         "asr_engine": "local",
         "asr_model_size": "base",
-        "asr_source_lang": "en",
+        "asr_source_lang": "auto",
         "asr_api_base": "https://api.openai.com/v1",
         "asr_api_key": "",
         "asr_api_model": "whisper-1",
         "trans_provider": "free",
+        "trans_foreign_lang": "auto",
+        "trans_zh_variant": "zh-CN",
         "trans_preset": "us_drama",
         "trans_agent_mode": True,
         "trans_context": "",
@@ -195,6 +198,8 @@ def _build_trans_cfg(settings: dict[str, Any], film_metadata: object = None) -> 
         story_context = "\n\n".join(filter(None, (story_context, translation_context(film_metadata))))
     return {
         "provider": provider,
+        "foreign_lang": settings.get("trans_foreign_lang", "auto"),
+        "zh_variant": settings.get("trans_zh_variant", "zh-CN"),
         "preset": settings.get("trans_preset", "us_drama"),
         "agent_mode": bool(settings.get("trans_agent_mode", True)),
         "story_context": story_context,
@@ -204,6 +209,39 @@ def _build_trans_cfg(settings: dict[str, Any], film_metadata: object = None) -> 
         "llm_key": settings.get("llm_key", ""),
         "llm_model": settings.get("llm_model", ""),
     }
+
+
+_EXPORT_PAIR_LABELS: dict[str, tuple[str, str]] = {
+    "en": ("中英双语", "英文字幕"),
+    "ja": ("中日双语", "日文字幕"),
+    "ko": ("中韩双语", "韩文字幕"),
+    "fr": ("中法双语", "法文字幕"),
+    "de": ("中德双语", "德文字幕"),
+    "es": ("中西双语", "西语字幕"),
+    "ru": ("中俄双语", "俄文字幕"),
+    "pt": ("中葡双语", "葡语字幕"),
+    "it": ("中意双语", "意语字幕"),
+    "th": ("中泰双语", "泰文字幕"),
+    "vi": ("中越双语", "越语字幕"),
+    "ar": ("中阿双语", "阿语字幕"),
+    "id": ("中印双语", "印尼字幕"),
+    "hi": ("中印双语", "印地字幕"),
+    "tr": ("中土双语", "土语字幕"),
+}
+
+
+def _resolve_export_lang_suffix(
+    lang_mode: str, subtitles: list[dict[str, Any]], settings: dict[str, Any] | None = None
+) -> str:
+    s = settings or {}
+    if lang_mode == "zh_only":
+        return "繁体中字" if str(s.get("trans_zh_variant") or "").lower() == "zh-tw" else "中文字幕"
+    fl = detect_foreign_track_lang(subtitles)
+    if not fl:
+        cfg_fl = str(s.get("trans_foreign_lang") or "auto").strip().lower()
+        fl = "en" if cfg_fl in ("", "auto") else cfg_fl
+    bi_lbl, for_lbl = _EXPORT_PAIR_LABELS.get(fl, ("双语字幕", "外语字幕"))
+    return for_lbl if lang_mode == "en_only" else bi_lbl
 
 
 def load_custom_presets() -> list[dict[str, Any]]:
@@ -628,7 +666,7 @@ class DesktopBridgeApi:
         has_en = bool((cue.get("en") or "").strip())
         has_zh = bool((cue.get("zh") or "").strip())
         if not has_en and not has_zh:
-            return {"ok": False, "error": "请先输入中文或英文任意一栏"}
+            return {"ok": False, "error": "请先输入中文或外语任意一栏"}
         direction = "en_to_zh" if (has_en and not has_zh) else ("zh_to_en" if (has_zh and not has_en) else "en_to_zh")
         try:
             out_txt = translate_single_cue_with_context(
@@ -1110,7 +1148,7 @@ class DesktopBridgeApi:
                     asr_cfg = {
                         "engine": settings.get("asr_engine", "local"),
                         "model_size": settings.get("asr_model_size", "base"),
-                        "source_lang": settings.get("asr_source_lang", "en"),
+                        "source_lang": settings.get("asr_source_lang", "auto"),
                         "api_base": settings.get("asr_api_base", ""),
                         "api_key": settings.get("asr_api_key", ""),
                         "api_model": settings.get("asr_api_model", "whisper-1"),
@@ -1129,6 +1167,20 @@ class DesktopBridgeApi:
                     direction = options.get("direction", "en_to_zh")
                     overwrite = bool(options.get("overwrite", False))
                     trans_cfg = _build_trans_cfg(settings, options.get("film_metadata"))
+                    if workflow_type == "asr_and_translate" and subs:
+                        non_motion = [r for r in subs if not r.get("motion")]
+                        has_for_asr = any((r.get("en") or "").strip() for r in non_motion)
+                        has_zh_asr = any((r.get("zh") or "").strip() for r in non_motion)
+                        if has_for_asr and not has_zh_asr:
+                            direction = "en_to_zh"
+                            asr_lang = str(settings.get("asr_source_lang") or "auto").strip().lower()
+                            if (
+                                str(trans_cfg.get("foreign_lang") or "auto") in ("", "auto")
+                                and asr_lang not in ("", "auto", "zh", "zh-cn", "zh-tw", "yue")
+                            ):
+                                trans_cfg["foreign_lang"] = asr_lang
+                        elif has_zh_asr and not has_for_asr:
+                            direction = "zh_to_en"
                     subs = translate_subtitles(
                         subs,
                         direction=direction,
@@ -1193,11 +1245,7 @@ class DesktopBridgeApi:
         if not STATE.window:
             return {"ok": False}
 
-        suffix_label = {
-            "bilingual": "中英双语",
-            "zh_only": "中文字幕",
-            "en_only": "英文字幕",
-        }.get(lang_mode, "双语")
+        suffix_label = _resolve_export_lang_suffix(lang_mode, subtitles, load_settings())
 
         stem = STATE.video_path.stem if STATE.video_path else default_stem
         default_dir = str(STATE.video_path.parent) if STATE.video_path else os.path.expanduser("~")
@@ -1288,11 +1336,7 @@ class DesktopBridgeApi:
             return {"ok": False, "error": "跟随标注的动态位置请使用 ASS 导出"}
         dll = load_settings().get("sup_vsfiltermod_dll") if renderer == "vsfiltermod" else None
 
-        suffix_label = {
-            "bilingual": "中英双语",
-            "zh_only": "中文字幕",
-            "en_only": "英文字幕",
-        }.get(lang_mode, "双语")
+        suffix_label = _resolve_export_lang_suffix(lang_mode, subtitles, load_settings())
         stem = STATE.video_path.stem if STATE.video_path else default_stem
         default_dir = str(STATE.video_path.parent) if STATE.video_path else os.path.expanduser("~")
         suggested = f"{stem}.{suffix_label}.{resolution}.sup"

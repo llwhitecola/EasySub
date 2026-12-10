@@ -26,6 +26,10 @@ const ZH_FONTS = [
 ];
 const EN_FONTS = [
   ["ITCAvantGardePro-Demi", "ITC Avant Garde（美剧默认）"],
+  ["Yu Gothic UI", "Yu Gothic UI（日剧 / 动漫）"],
+  ["Meiryo", "Meiryo メイリオ（日语清晰）"],
+  ["Malgun Gothic", "Malgun Gothic（韩剧 / 韩综）"],
+  ["Source Han Sans CN", "思源黑体（多语种百搭）"],
   ["【嵐】蜘蛛体", "【嵐】蜘蛛体（歌词）"],
   ["Cronos Pro", "Cronos Pro（天空英语）"],
   ["Avenir Next W1G", "Avenir Next W1G"],
@@ -320,7 +324,7 @@ function buildLangCard(lang) {
   root.append(
     h(
       "header", {},
-      u.title = h("b", {}, lang === "zh" ? "中文" : "英文"),
+      u.title = h("b", {}, lang === "zh" ? "中文" : "外语"),
       h("div", { class: "lang-toggles" }, u.bold, u.italic),
     ),
     u.font.root,
@@ -359,7 +363,7 @@ function syncControls() {
   byId("chkBox").checked = Boolean(s.box_mode);
   ui.margin.set(s.margin_v);
   const assSpacing = s.line_gap_mode === "ass_margin";
-  const gapLabel = assSpacing ? "上下行高度差" : "中英间距";
+  const gapLabel = assSpacing ? "上下行高度差" : "双语间距";
   const gapName = $(".fader-head span", ui.gap.root);
   gapName.textContent = gapLabel;
   gapName.dataset.tip = assSpacing ? "原 ASS 的上下行距底高度之差，以 1920×1080 脚本像素计。" : INK_GAP_TIP;
@@ -470,7 +474,7 @@ export function initStyles() {
   };
   ui.margin = fader("faderMargin", { label: "距底高度", min: 0, max: 400 }, "margin_v");
   ui.gap = fader("faderGap", {
-    label: "中英间距",
+    label: "双语间距",
     min: -30,
     max: 28,
     tip: INK_GAP_TIP,

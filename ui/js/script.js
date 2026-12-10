@@ -48,7 +48,7 @@ function makeRow() {
     </div>
     <div class="row-lines">
       <label><input class="ln zh" type="text" spellcheck="false" placeholder="中文台词" aria-label="中文台词" /><i class="ruler"></i></label>
-      <label><input class="ln en" type="text" spellcheck="false" placeholder="English line" aria-label="英文台词" /><i class="ruler"></i></label>
+      <label><input class="ln en" type="text" spellcheck="false" placeholder="外语台词（英 / 日 / 韩 / 多语种）" aria-label="外语台词" /><i class="ruler"></i></label>
     </div>
     <div class="row-meta"><span class="dur num"></span><span class="flag"></span></div>
     <div class="row-ops">
@@ -101,7 +101,7 @@ function bindRow(row, idx, pos) {
   setVal(r.zh, cue.zh || "");
   setVal(r.en, cue.en || "");
   r.en.readOnly = isMotion(cue);
-  r.en.placeholder = isMotion(cue) ? "跟随标注" : "English line";
+  r.en.placeholder = isMotion(cue) ? "跟随标注" : "外语台词（英 / 日 / 韩 / 多语种）";
   bindMeta(row, cue, idx);
   row.classList.toggle("selected", idx === state.selectedIdx);
   row.classList.toggle("playing", idx === playingIdx);
@@ -144,7 +144,7 @@ function bindMeta(row, cue, idx) {
   r.zh.classList.toggle("too-long", zl > LIMITS.zhMax);
   r.en.classList.toggle("too-long", el > LIMITS.enMax);
   r.zh.dataset.tip = zl > LIMITS.zhMax ? `中文 ${zl} 字，单行可能放不下，建议拆成两句` : "";
-  r.en.dataset.tip = el > LIMITS.enMax ? `英文 ${el} 字符，单行可能放不下，建议拆成两句` : "";
+  r.en.dataset.tip = el > LIMITS.enMax ? `外语行偏长（${trimmed(cue.en).length} 字），单行可能放不下，建议拆成两句` : "";
   if (idx === state.selectedIdx) paintRulers(r, cue);
 }
 
@@ -273,12 +273,12 @@ function paintStats() {
   const meter = byId("bilingualMeter");
   meter.style.setProperty("--p", String(pct / 100));
   $("b", meter).textContent = dialog ? `${pct}%` : "0%";
-  meter.dataset.tip = !dialog ? "还没有字幕" : both === dialog ? `${dialog} 句对白，中英都齐了` : `还有 ${dialog - both} 句没配齐，点一下跳过去`;
+  meter.dataset.tip = !dialog ? "还没有字幕" : both === dialog ? `${dialog} 句对白，双语都齐了` : `还有 ${dialog - both} 句没配齐，点一下跳过去`;
   if (lastPct >= 0 && lastPct < 100 && pct === 100 && dialog > 0) {
     meter.classList.remove("cheer");
     void meter.offsetWidth;
     meter.classList.add("cheer");
-    emit("status", "中英都齐了");
+    emit("status", "双语都齐了");
   }
   lastPct = dialog ? pct : -1;
   byId("tabScriptCount").textContent = n.all ? String(n.all) : "";
@@ -432,7 +432,7 @@ function bindEvents() {
     const field = e.target.classList.contains("zh") ? "zh" : "en";
     if (cue[field] === e.target.value) return;
     if (!editedSinceFocus) {
-      pushHistory(field === "zh" ? "编辑中文" : "编辑英文", capture());
+      pushHistory(field === "zh" ? "编辑中文" : "编辑外语", capture());
       editedSinceFocus = true;
     }
     cue[field] = e.target.value;
@@ -557,7 +557,7 @@ function bindEvents() {
       selectCue(i, { seek: true, focus: trimmed(c.zh) ? "en" : "zh" });
       return;
     }
-    if (n) toast("每一句都中英齐全");
+    if (n) toast("每一句都双语齐全");
   });
   byId("btnNewCue").addEventListener("click", () => addCueAt(state.currentTimeMs));
 }

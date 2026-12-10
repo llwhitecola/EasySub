@@ -9,7 +9,7 @@ import { followTask, taskRunning } from "./tasks.js";
 import { gapHint } from "./subs-render.js";
 import { resolveCueStyle } from "./cue-style.js";
 
-const LANG_LABEL = { bilingual: "双语", zh_only: "仅中文", en_only: "仅英文" };
+const LANG_LABEL = { bilingual: "双语", zh_only: "仅中文", en_only: "仅外语" };
 let lang = "bilingual";
 let langSeg;
 

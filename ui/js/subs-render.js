@@ -68,7 +68,7 @@ const quoteFontFamily = (name) => `"${String(name).replace(/["\\]/g, "")}"`;
 export function fontStack(name) {
   const names = fontFamilyNames(name);
   if (name === "ITCAvantGardePro-Demi") names.push("Century Gothic");
-  return [...names, "WenQuanYi Micro Hei", "Microsoft YaHei", "Segoe UI"]
+  return [...names, "WenQuanYi Micro Hei", "Microsoft YaHei", "Yu Gothic UI", "Malgun Gothic", "Segoe UI"]
     .map(quoteFontFamily)
     .join(", ") + ", sans-serif";
 }
@@ -105,7 +105,7 @@ function metrics(stack, weight, italic) {
 }
 
 /* ---------- line wrapping (syntactic balanced + ASS WrapStyle 0 fallback) ---------- */
-const CJK_TEST = /[\u3400-\u9fff\uf900-\ufaff]/;
+const CJK_TEST = /[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff]/;
 const EN_OPENERS = new Set([
   "yeah", "yes", "yep", "no", "nope", "nah", "well", "oh", "ah", "uh", "um", "er",
   "hm", "hmm", "hey", "hi", "okay", "ok", "alright", "right", "sure", "look", "listen", "wait",
@@ -135,10 +135,10 @@ const EN_PREP = new Set([
 ]);
 const ZH_CONN_RE = /^(?:但是|不过|可是|然而|所以|因此|于是|因为|由于|既然|如果|要是|假如|除非|虽然|尽管|哪怕|就算|而且|并且|或者|还是|然后|接着|结果|毕竟|其实|否则|不然|只要|只有|无论|不管)/;
 const ZH_OPENER_RE = /^(?:对|是|好|嗯|哦|噢|喂|嘿|嗨|行|没错|是的|好的|你看|听着|等等|其实|不过|但是|所以)[，,。！!？?\s]*$/;
-const ZH_ATTACHED_RE = /^[的了着过地得吗呢吧啊呀哇哦嘛啦呗们”）》】」』"')\]}.,，。？！?!；;、：:]/;
+const ZH_ATTACHED_RE = /^[的了着过地得吗呢吧啊呀哇哦嘛啦呗们はがをにでへとものやねよなわぞぜかさっんーぁぃぅぇぉゃゅょァィゥェォャュョッ”）》】」』"')\]}.,，。？！?!；;、：:]/;
 const ABBREV_RE = /\b(?:mr|mrs|ms|dr|prof|st|capt|lt|gen|col|sgt|jr|sr|vs|etc)\.$/i;
 
-const cleanWord = (w) => w.replace(/^[^A-Za-z0-9']+|[^A-Za-z0-9']+$/g, "").toLowerCase();
+const cleanWord = (w) => w.replace(/^[^\p{L}\p{N}']+|[^\p{L}\p{N}']+$/gu, "").toLowerCase();
 const comfortPlayWidth = (text, marginLR) =>
   Math.min(Math.max(600, PLAY_W - marginLR), CJK_TEST.test(text) ? 1820 : 1600);
 

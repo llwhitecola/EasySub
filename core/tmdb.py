@@ -25,7 +25,8 @@ RELEASE_TAG = re.compile(
 EPISODE = re.compile(
     r"(?<![a-z0-9])s(\d{1,3})[ ._-]*e(\d{1,4})(?!\d)"
     r"|(?<!\w)(\d{1,3})x(\d{1,4})(?!\w)"
-    r"|第\s*(\d{1,3})\s*季[ ._-]*第\s*(\d{1,4})\s*[集话話]",
+    r"|第\s*(\d{1,3})\s*[季期][ ._-]*第\s*(\d{1,4})\s*[集话話回]"
+    r"|(?:시즌|제)\s*(\d{1,3})\s*기?[ ._-]*제?\s*(\d{1,4})\s*화",
     re.I,
 )
 YEAR = re.compile(r"(?:\s|[([])((?:18[89]\d|19\d{2}|20\d{2}))[)\]]?\s*$")
@@ -40,7 +41,14 @@ def parse_media_name(name: str, *, filename: bool = True) -> dict[str, Any]:
     if filename:
         name = FILE_EXT.sub("", re.split(r"[/\\]", name)[-1])
         name = re.sub(r"^(?:\s*\[[^\]]+\])+\s*", "", name) or name
-        name = re.sub(r"\.(?:zh(?:-cn|-tw)?|chi|chs|cht|zho|en|eng|jpn|forced|sdh)$", "", name, flags=re.I)
+        name = re.sub(
+            r"(?:\.(?:zh(?:-cn|-tw|-hk)?|chi|chs|cht|zho|en|eng|ja|jp|jpn|ko|kr|kor|"
+            r"fr|fra|fre|de|deu|ger|es|spa|ru|rus|pt|por|it|ita|th|tha|vi|vie|ar|ara|"
+            r"id|ind|hi|hin|tr|tur|yue|中[英日韩法德西俄葡意泰越阿外]双语|双语字幕|中文字幕|繁体中字|外语字幕|forced|sdh|cc))+$",
+            "",
+            name,
+            flags=re.I,
+        )
     technical = RELEASE_TAG.search(name) if filename else None
     if technical:
         name = name[:technical.start()]
@@ -179,7 +187,7 @@ def _wikidata_names(qid: str) -> list[str]:
         response = httpx.get(
             "https://www.wikidata.org/w/api.php",
             params={"action": "wbgetentities", "ids": qid, "props": "labels|aliases",
-                    "languages": "zh-hans|zh|en", "format": "json"},
+                    "languages": "zh-hans|zh-hant|zh|en|ja|ko", "format": "json"},
             headers={"User-Agent": USER_AGENT}, timeout=3.5,
         )
         response.raise_for_status()

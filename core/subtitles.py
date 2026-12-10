@@ -18,9 +18,17 @@ from core.lyrics_fx import (
     is_valid_gradient,
 )
 
-# Regex to detect CJK characters (Chinese/Japanese/Korean ideographs)
+# Regex to detect CJK Han ideographs, Japanese Kana, Korean Hangul, and world alphabetic scripts
 CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf\uf900-\ufaff]")
-LATIN_RE = re.compile(r"[A-Za-z]")
+JP_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff\u31f0-\u31ff\uff66-\uff9f]")
+KO_HANGUL_RE = re.compile(r"[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f\ua960-\ua97f\ud7b0-\ud7ff]")
+LATIN_RE = re.compile(r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff]")
+FOREIGN_ALPHA_RE = re.compile(
+    r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff\u0370-\u03ff\u0400-\u052f\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f]"
+)
+FULLWIDTH_CHAR_RE = re.compile(
+    r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff01-\uff60]"
+)
 ASS_TAG_RE = re.compile(r"\{[^}]*\}")
 ASS_DRAWING_SPAN_RE = re.compile(
     r"\{[^}]*\\p[1-9]\d*(?![a-zA-Z])[^}]*\}.*?(?:\{[^}]*\\p0(?![a-zA-Z0-9])[^}]*\}|(?=\{[^}]*\\r[^}]*\})|$)",
@@ -320,8 +328,43 @@ DEFAULT_PRESETS: list[dict[str, Any]] = [
 ]
 
 
+def _score_legacy_decoded_text(text: str, enc: str) -> float:
+    """Heuristic quality score for disambiguating legacy 8-bit subtitle encodings (GB18030/Big5/CP932/CP949/CP1251)."""
+    sample = text[:6000]
+    if not sample:
+        return 0.0
+    score = 0.0
+    # Penalize replacement chars, control chars, and Private Use Area mojibake
+    bad_chars = len(re.findall(r"[\ufffd\ue000-\uf8ff\x00-\x08\x0b\x0c\x0e-\x1f]", sample))
+    score -= bad_chars * 40.0
+    fw_kana_n = len(re.findall(r"[\u3040-\u309f\u30a0-\u30ff]", sample))
+    hw_kana_n = len(re.findall(r"[\uff66-\uff9f]", sample))
+    hangul_n = len(re.findall(r"[\uac00-\ud7a3]", sample))
+    cjk_n = len(CJK_RE.findall(sample))
+    cyr_n = len(re.findall(r"[\u0410-\u044f\u0401\u0451]", sample))
+    zh_common_n = len(re.findall(r"[的了是在不有和人这中大为上个国我以要他时来用们生到作地于出就分对成会可主发年动同工也能下过子说产种面而方后多定行学法所民得经十三之进着等部度家电力里如水化高自二理起小物现实加量都两体制机当使点从业本去把性好应开它合还因由其些然前外天政四日那社义事平形相全表间样与关各重新线内数正心反你明看原又么利比或但质气第向道命此变条只没结解问意建月公无系军很情者最立代想已通并提直题党程展五果料象员革位入常文总次品式活设及管特件长求老头基资边流路级少图山统接知较将组见计别她手角期根论运农指几九区强放决西被干做必战先回则任取据处队南给色光门即保治北造百规热领七海口东导器压志世金增争济阶油思术极交受联什认六共权收证改清己美再采转更单风切打白教速花带安场身车例真务具万每目至达走积示议声报斗完类八离华名确才科张信马节话米整空元况今集温传土许步群广石记需段研界拉林律叫且究观越织装影算低持音众书布复容儿须际商非验连断深难近矿千周委素技备半办青省列习响约支般史感劳便团往酸历市克何除消构府称太准精值号率族维划选标写存候毛亲快效斯院查江型眼王按格养易置派层片始却专状育厂京识适属圆包火住调满县局照参红细引听该铁价严這們會來個說過發後時經對開還學點現應關問實長見間樣體機當與動進種兩從無開裡話準備隨發]", sample))
+    if enc == "cp932":
+        score += fw_kana_n * 5.2 + cjk_n * 1.4 - hw_kana_n * 3.5
+    elif enc == "cp949":
+        ko_common_n = len(re.findall(r"[이가은는을를에도의와과로만고하다요니서지나어아기리시주보그저내우안못잘더거게네데면스드트프크츠브즈르므느녕세반갑습선배님정말오늘]", sample))
+        ko_spaces = len(re.findall(r"[\uac00-\ud7a3]\s+[\uac00-\ud7a3]", sample))
+        score += ko_common_n * 6.5 + ko_spaces * 4.0 + (hangul_n - ko_common_n) * 0.4 + cjk_n * 0.4
+    elif enc in ("gb18030", "big5"):
+        score += zh_common_n * 4.8 + (cjk_n - zh_common_n) * 0.4 + fw_kana_n * 0.8
+        # Rare CJK Extension A / uncommon Hanzi burst is classic Shift-JIS/CP949 decoded as GB18030 mojibake
+        ext_a_n = len(re.findall(r"[\u3400-\u4dbf]", sample))
+        score -= ext_a_n * 6.0
+    elif enc == "cp1251":
+        cyr_lower_n = len(re.findall(r"[а-яё]", sample))
+        weird_case_n = len(re.findall(r"[а-яё][А-ЯЁ]|[А-ЯЁ]{3,}[а-яё]", sample))
+        long_nonspace_runs = len(re.findall(r"[^\x00-\x7f\s]{18,}", sample))
+        rare_sym_n = len(re.findall(r"[\u0080-\u00bf\u2018-\u203a\u0402-\u040f\u0452-\u045f]", sample))
+        score += cyr_lower_n * 2.2 + (cyr_n - cyr_lower_n) * 0.8 - weird_case_n * 10.0 - long_nonspace_runs * 25.0 - rare_sym_n * 6.0
+    return score
+
+
 def read_text_auto_encoding(file_path: str | Path) -> str:
-    """Read text file automatically detecting UTF-8/BOM/UTF-16/GB18030."""
+    """Read text file automatically detecting UTF-8/BOM/UTF-16/GB18030/Big5/Shift-JIS(CP932)/EUC-KR(CP949)/CP1251."""
     raw = Path(file_path).read_bytes()
     if raw.startswith(b"\xef\xbb\xbf"):
         try:
@@ -354,12 +397,29 @@ def read_text_auto_encoding(file_path: str | Path) -> str:
             except UnicodeDecodeError:
                 pass
 
-    for enc in ("utf-8", "gb18030", "big5", "latin-1"):
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+
+    best_text: str | None = None
+    best_score = -1e18
+    for enc in ("gb18030", "big5", "cp932", "cp949", "cp1251"):
         try:
-            return raw.decode(enc)
+            decoded = raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    return raw.decode("utf-8", errors="replace")
+        sc = _score_legacy_decoded_text(decoded, enc)
+        if sc > best_score:
+            best_score = sc
+            best_text = decoded
+    if best_text is not None:
+        return best_text
+
+    try:
+        return raw.decode("latin-1")
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace")
 
 
 _MUSIC_SYMBOL_RE = re.compile(r"[♪♫♬♩]")
@@ -374,7 +434,29 @@ def _is_top_pos(item: dict[str, Any]) -> bool:
 
 
 def has_cjk(text: str) -> bool:
-    return bool(CJK_RE.search(text))
+    return bool(CJK_RE.search(text or ""))
+
+
+def has_jp_kana(text: str) -> bool:
+    return bool(JP_KANA_RE.search(text or ""))
+
+
+def has_hangul(text: str) -> bool:
+    return bool(KO_HANGUL_RE.search(text or ""))
+
+
+def _is_japanese_line(text: str) -> bool:
+    """
+    True when `text` is Japanese (contains Hiragana/Katakana grammar or vocabulary),
+    while excluding Chinese sentences that merely quote a short Japanese title in 《...》.
+    """
+    t = text or ""
+    if not JP_KANA_RE.search(t):
+        return False
+    outside_book_quotes = re.sub(r"[《〈][^》〉]{1,24}[》〉]", "", t)
+    if not JP_KANA_RE.search(outside_book_quotes) and len(CJK_RE.findall(outside_book_quotes)) >= 3:
+        return False
+    return True
 
 
 def is_ass_vector_drawing(text: str) -> bool:
@@ -383,17 +465,123 @@ def is_ass_vector_drawing(text: str) -> bool:
 
 
 def is_chinese_clean(text: str) -> bool:
-    """Strictly contains CJK ideographs."""
-    return bool(CJK_RE.search(text))
+    """Contains Chinese Han ideographs and is NOT Japanese (Kana) or Korean (Hangul)."""
+    t = text or ""
+    return bool(CJK_RE.search(t)) and not _is_japanese_line(t) and not has_hangul(t)
+
+
+def is_foreign_clean(text: str) -> bool:
+    """
+    True for any non-Chinese foreign subtitle text:
+    - Japanese (Hiragana / Katakana, with or without Kanji)
+    - Korean (Hangul, with or without Hanja)
+    - Alphabetic world scripts (English, French, German, Spanish, Russian, Thai, Arabic, etc.) without Chinese Hanzi.
+    Excludes ASS vector drawing paths.
+    """
+    t = text or ""
+    if not t or is_ass_vector_drawing(t):
+        return False
+    if _is_japanese_line(t) or has_hangul(t):
+        return True
+    return bool(FOREIGN_ALPHA_RE.search(t)) and not bool(CJK_RE.search(t))
 
 
 def is_english_clean(text: str) -> bool:
-    """Contains Latin letters [A-Za-z], NO CJK ideographs, and is NOT an ASS vector drawing path."""
-    return (
-        bool(LATIN_RE.search(text))
-        and not bool(CJK_RE.search(text))
-        and not is_ass_vector_drawing(text)
-    )
+    """Backward-compatible foreign-track text detector (supports English, Japanese, Korean, and world scripts)."""
+    return is_foreign_clean(text)
+
+
+def detect_foreign_track_lang(texts_or_subs: list[Any]) -> str:
+    """
+    Fast local language identification for the foreign (`en`) subtitle track.
+    Returns ISO code: 'ja', 'ko', 'ru', 'th', 'ar', 'hi', 'el', 'he', 'fr', 'de', 'es', 'pt', 'it', 'vi', 'tr', or 'en'.
+    Returns '' if there are no recognizable foreign letters.
+    """
+    samples: list[str] = []
+    for item in texts_or_subs:
+        s = ((item.get("en") if isinstance(item, dict) else item) or "").strip()
+        if s:
+            samples.append(s)
+            if len(samples) >= 80:
+                break
+    if not samples:
+        return ""
+    blob = "\n".join(samples)
+
+    kana_n = len(JP_KANA_RE.findall(blob))
+    hangul_n = len(KO_HANGUL_RE.findall(blob))
+    if kana_n >= 2 and kana_n >= hangul_n:
+        return "ja"
+    if hangul_n >= 2:
+        return "ko"
+
+    cyr_n = len(re.findall(r"[\u0400-\u052f]", blob))
+    thai_n = len(re.findall(r"[\u0e00-\u0e7f]", blob))
+    arab_n = len(re.findall(r"[\u0600-\u06ff]", blob))
+    deva_n = len(re.findall(r"[\u0900-\u097f]", blob))
+    greek_n = len(re.findall(r"[\u0370-\u03ff]", blob))
+    hebr_n = len(re.findall(r"[\u0590-\u05ff]", blob))
+    script_counts = [
+        (cyr_n, "ru"),
+        (thai_n, "th"),
+        (arab_n, "ar"),
+        (deva_n, "hi"),
+        (greek_n, "el"),
+        (hebr_n, "he"),
+    ]
+    top_n, top_code = max(script_counts, key=lambda x: x[0])
+    if top_n >= 3:
+        return top_code
+
+    if kana_n >= 1:
+        return "ja"
+    if hangul_n >= 1:
+        return "ko"
+    if not LATIN_RE.search(blob):
+        return ""
+
+    low = blob.lower()
+    if re.search(r"[\u0103\u0111\u01a1\u01b0\u1ea0-\u1ef9]", low):
+        return "vi"
+    if re.search(r"[\u011f\u0131\u015f]", low):
+        return "tr"
+
+    words = re.findall(r"[a-z\u00c0-\u024f\u1e00-\u1eff']+", low)
+    if not words:
+        return "en"
+    lang_stopwords: dict[str, set[str]] = {
+        "en": {"the", "you", "and", "that", "this", "what", "with", "have", "for", "not", "are", "was", "but", "from", "they", "don't", "i'm", "it's"},
+        "fr": {"les", "des", "est", "une", "dans", "pour", "pas", "que", "qui", "sur", "avec", "mais", "nous", "vous", "c'est", "qu'il", "je", "suis"},
+        "de": {"der", "die", "das", "und", "nicht", "ich", "ist", "sie", "wir", "mit", "auf", "ein", "eine", "dem", "den", "sich", "auch", "noch"},
+        "es": {"que", "los", "las", "por", "para", "con", "una", "pero", "como", "está", "qué", "todo", "más", "esto", "eso", "nos", "muy", "hay"},
+        "pt": {"não", "uma", "com", "para", "está", "você", "isso", "mais", "como", "mas", "dos", "das", "seu", "sua", "muito", "tem", "foi"},
+        "it": {"che", "non", "per", "una", "con", "sono", "della", "questo", "questa", "anche", "come", "più", "mio", "mia", "tutto", "bene"},
+    }
+    scores = {code: sum(1 for w in words if w in sw) for code, sw in lang_stopwords.items()}
+    if "ß" in low or any(ch in low for ch in "äöü"):
+        scores["de"] += 2
+    if "¿" in low or "¡" in low or "ñ" in low:
+        scores["es"] += 3
+    if "ã" in low or "õ" in low:
+        scores["pt"] += 3
+    if "œ" in low or "ç" in low:
+        scores["fr"] += 2
+
+    best_lang, best_sc = max(scores.items(), key=lambda kv: kv[1])
+    if best_sc == 0:
+        return "en"
+    if best_lang != "en" and best_sc >= max(2, scores["en"] + 1):
+        return best_lang
+    return "en"
+
+
+def foreign_visual_units(text: str) -> int:
+    """Visual width units for the secondary/foreign track (fullwidth JP/KR/CJK chars count as 2 ASCII units)."""
+    t = (text or "").strip()
+    if not t:
+        return 0
+    fw = len(FULLWIDTH_CHAR_RE.findall(t))
+    return len(t) + fw
 
 
 def cjk_ratio(text: str) -> float:
@@ -432,9 +620,24 @@ _EN_CONTRACTION_RE = re.compile(
 
 def _is_substantial_en_clause(en_part: str, *, has_explicit_sep: bool = False) -> bool:
     en = en_part.strip()
-    if not is_english_clean(en):
+    if not is_foreign_clean(en):
         return False
-    words = re.findall(r"[A-Za-z]+(?:'[A-Za-z]+)?", en)
+    # Japanese clause (Kana-bearing)
+    if _is_japanese_line(en):
+        clean_jp = re.sub(r"[\s\W_]+", "", en)
+        return len(clean_jp) >= (2 if has_explicit_sep else 3)
+    # Korean clause (Hangul-bearing)
+    if has_hangul(en):
+        clean_ko = re.sub(r"[\s\W_]+", "", en)
+        return len(clean_ko) >= (2 if has_explicit_sep else 3)
+    # Non-Latin alphabetic script (Cyrillic, Thai, Arabic, Greek, Devanagari, etc.)
+    if not LATIN_RE.search(en):
+        alpha_tokens = re.findall(r"[^\W\d_]+", en, flags=re.UNICODE)
+        if "\u0e00" <= max(en) <= "\u0e7f" or any("\u0e00" <= ch <= "\u0e7f" for ch in en):
+            return len(re.sub(r"\s+", "", en)) >= 4
+        return len(alpha_tokens) >= (1 if has_explicit_sep else 2) and len(en) >= 3
+
+    words = re.findall(r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff]+(?:'[A-Za-z\u00c0-\u024f\u1e00-\u1eff]+)?", en)
     if not words:
         return False
     ends_sent_punct = en.rstrip("\"'”’)]}").endswith((".", "?", "!", "…"))
@@ -448,84 +651,129 @@ def _is_substantial_en_clause(en_part: str, *, has_explicit_sep: bool = False) -
     return has_contraction or bool(non_particle_lower) or (ends_sent_punct and any(w.islower() for w in words))
 
 
+_NON_CJK_FOREIGN_SPAN_RE = re.compile(
+    r"[A-Za-z\u00c0-\u024f\u1e00-\u1eff\u0370-\u03ff\u0400-\u052f\u0590-\u05ff\u0600-\u06ff\u0900-\u097f\u0e00-\u0e7f\uac00-\ud7af]"
+)
+
+
 def _try_split_flattened_same_line(line: str) -> tuple[str, str] | None:
     """
-    Split a single line where Chinese and English translations were flattened onto one line
-    (e.g. '别怕 Don't be afraid.' or '晚上好 / Good evening'), while NEVER splitting natural
-    code-switching like '你拿到 VIP 卡了吗？', '我刚去了 New York City', or '我最爱看 Lord of the Rings'.
+    Split a single line where Chinese and Foreign translations were flattened onto one line
+    (e.g. '别怕 Don't be afraid.', '晚上好 / Good evening', '你好 / おはようございます', '谢谢 사랑해'),
+    while NEVER splitting natural code-switching like '你拿到 VIP 卡了吗？',
+    '我刚去了 New York City', '我最爱看 Lord of the Rings', or '你看过《ぼっち・ざ・ろっく》吗？'.
     """
-    if not (has_cjk(line) and LATIN_RE.search(line)):
+    if not has_cjk(line):
+        return None
+    if not (_NON_CJK_FOREIGN_SPAN_RE.search(line) or has_jp_kana(line)):
         return None
 
     # 1) Explicit bilingual separator: ' / ', ' | ', ' || ', '\t'
     sep_parts = re.split(r"\s*(?:\|\||\|)\s*|\s+/\s+|\t+", line)
     if len(sep_parts) == 2:
         p0, p1 = sep_parts[0].strip(), sep_parts[1].strip()
-        if has_cjk(p0) and not LATIN_RE.search(p0) and _is_substantial_en_clause(p1, has_explicit_sep=True):
+        if (
+            is_chinese_clean(p0)
+            and not _NON_CJK_FOREIGN_SPAN_RE.search(p0)
+            and _is_substantial_en_clause(p1, has_explicit_sep=True)
+        ):
             return p0, p1
-        if has_cjk(p1) and not LATIN_RE.search(p1) and _is_substantial_en_clause(p0, has_explicit_sep=True):
+        if (
+            is_chinese_clean(p1)
+            and not _NON_CJK_FOREIGN_SPAN_RE.search(p1)
+            and _is_substantial_en_clause(p0, has_explicit_sep=True)
+        ):
             return p1, p0
 
-    # 2) Unseparated bipartite line: all CJK must sit strictly on one side and all Latin on the other!
+    # 1b) Space-separated Chinese + Japanese (Kana-bearing) on one line (e.g. '早上好　おはようございます')
+    if has_jp_kana(line):
+        ws_parts = re.split(r"(?:\u3000+|\s{2,})", line, maxsplit=1)
+        if len(ws_parts) == 2:
+            a, b = ws_parts[0].strip(), ws_parts[1].strip()
+            if is_chinese_clean(a) and _is_substantial_en_clause(b, has_explicit_sep=True):
+                return a, b
+            if is_chinese_clean(b) and _is_substantial_en_clause(a, has_explicit_sep=True):
+                return b, a
+        return None
+
+    # 2) Unseparated bipartite line: all CJK must sit strictly on one side and all foreign script on the other!
     cjk_matches = list(CJK_RE.finditer(line))
-    lat_matches = list(LATIN_RE.finditer(line))
-    if not cjk_matches or not lat_matches:
+    for_matches = list(_NON_CJK_FOREIGN_SPAN_RE.finditer(line))
+    if not cjk_matches or not for_matches:
         return None
     first_cjk, last_cjk = cjk_matches[0].start(), cjk_matches[-1].end()
-    first_lat, last_lat = lat_matches[0].start(), lat_matches[-1].end()
+    first_for, last_for = for_matches[0].start(), for_matches[-1].end()
 
     cjk_char_count = len(cjk_matches)
-    # Case A: [Chinese] + [English]
-    if last_cjk < first_lat:
-        # Include any trailing CJK/sentence punctuation attached to the Chinese segment
+    # Case A: [Chinese] + [Foreign]
+    if last_cjk < first_for:
         m_tail = re.match(r"^[。？！，、；：…—”’）》】?!.\s]*", line[last_cjk:])
         cut = last_cjk + (m_tail.end() if m_tail else 0)
-        # Do not swallow leading quote/bracket belonging to English
         zh_part = line[:cut].strip()
         en_part = line[cut:].strip()
         zh_valid = cjk_char_count >= 2 or (cjk_char_count == 1 and bool(re.search(r"[？?！!]", zh_part)))
-        if zh_valid and not LATIN_RE.search(zh_part) and _is_substantial_en_clause(en_part):
+        if zh_valid and not _NON_CJK_FOREIGN_SPAN_RE.search(zh_part) and _is_substantial_en_clause(en_part):
             return zh_part, en_part
 
-    # Case B: [English] + [Chinese]
-    if last_lat < first_cjk:
-        # Include any leading CJK opening punctuation/dash attached to the Chinese segment
+    # Case B: [Foreign] + [Chinese]
+    if last_for < first_cjk:
         prefix_before_cjk = line[:first_cjk]
         m_lead_zh = re.search(r"[（《【“‘「『—\s]*$", prefix_before_cjk)
         cut = m_lead_zh.start() if m_lead_zh else first_cjk
         en_part = line[:cut].strip()
         zh_part = line[cut:].strip()
         zh_valid = cjk_char_count >= 2 or (cjk_char_count == 1 and bool(re.search(r"[？?！!]", zh_part)))
-        if zh_valid and not LATIN_RE.search(zh_part) and _is_substantial_en_clause(en_part):
+        if zh_valid and not _NON_CJK_FOREIGN_SPAN_RE.search(zh_part) and _is_substantial_en_clause(en_part):
             return zh_part, en_part
 
     return None
 
 
+_ASS_FOREIGN_STYLE_HINT_RE = re.compile(
+    r"(?:^|[\s_\-])(?:eng|en|jpn|jp|jap|kor|kr|ko|fra|fr|deu|ger|de|spa|esp|es|rus|ru|ita|it|por|pt|tha|th|vie|vi|ara|ar|orig|foreign|sub)(?:$|[\s_\-])",
+    re.IGNORECASE,
+)
+_ASS_ZH_STYLE_HINT_RE = re.compile(
+    r"(?:^|[\s_\-])(?:zh|chs|cht|chi|cn|zho|sc|tc)(?:$|[\s_\-])|中文|简|繁",
+    re.IGNORECASE,
+)
+
+
 def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, str]:
     """
-    Intelligently split a subtitle block into (zh, en).
-    lang_hint can be 'auto', 'zh', 'en'.
+    Intelligently split a subtitle block into (zh, en) where `zh` is Chinese and `en` is any foreign language.
+    lang_hint can be 'auto', 'zh' ('zh-CN'/'zh-TW'), or 'en'/'foreign'/any foreign ISO code ('ja', 'ko', 'fr', etc.).
     """
-    # Check explicit ASS inline style reset (e.g. 中文\N{\rEng - ITC...}English) first
+    # Check explicit ASS inline style reset (e.g. 中文\N{\rEng - ITC...}English or 中文\N{\rJP}日本語) first
     if lang_hint == "auto":
         reset_match = re.split(r"\\[Nn]\s*\{\\r([^}\\]*)[^}]*\}", raw_text, maxsplit=1)
         if len(reset_match) == 3:
             first_part = clean_subtitle_tags(reset_match[0])
             reset_style_name = reset_match[1].strip().lower()
             second_part = clean_subtitle_tags(reset_match[2])
-            if "eng" in reset_style_name or "en_" in reset_style_name or (has_cjk(first_part) and not has_cjk(second_part)):
+            if (
+                "eng" in reset_style_name
+                or "en_" in reset_style_name
+                or _ASS_FOREIGN_STYLE_HINT_RE.search(reset_style_name)
+                or (is_chinese_clean(first_part) and is_foreign_clean(second_part))
+            ):
                 return first_part, second_part
-            if "zh" in reset_style_name or "chs" in reset_style_name or (has_cjk(second_part) and not has_cjk(first_part)):
+            if (
+                "zh" in reset_style_name
+                or "chs" in reset_style_name
+                or _ASS_ZH_STYLE_HINT_RE.search(reset_style_name)
+                or (is_chinese_clean(second_part) and is_foreign_clean(first_part))
+            ):
                 return second_part, first_part
 
     cleaned = clean_subtitle_tags(raw_text)
     if not cleaned:
         return "", ""
 
-    if lang_hint == "zh":
+    norm_hint = (lang_hint or "auto").strip().lower()
+    if norm_hint in ("zh", "zh-cn", "zh-tw", "chs", "cht"):
         return " ".join(line.strip() for line in cleaned.splitlines() if line.strip()), ""
-    if lang_hint == "en":
+    if norm_hint != "auto":
         return "", " ".join(line.strip() for line in cleaned.splitlines() if line.strip())
 
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
@@ -536,19 +784,19 @@ def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, 
             return same_line_pair
         if is_chinese_clean(line):
             return line, ""
-        if is_english_clean(line):
+        if is_foreign_clean(line):
             return "", line
-        # Pure numbers/symbols (e.g. '1999', '...', '♪'): keep in primary zh slot rather than misclassifying as English
+        # Pure numbers/symbols (e.g. '1999', '...', '♪'): keep in primary zh slot rather than misclassifying as foreign
         return line, ""
 
-    # Multi-line cue: separate lines with CJK vs strict English vs neutral symbols
+    # Multi-line cue: separate Chinese lines vs Foreign lines (English / Japanese / Korean / European / etc.)
     zh_lines: list[str] = []
     en_lines: list[str] = []
     neutral_lines: list[str] = []
     for ln in lines:
         if is_chinese_clean(ln):
             zh_lines.append(ln)
-        elif is_english_clean(ln):
+        elif is_foreign_clean(ln):
             en_lines.append(ln)
         else:
             neutral_lines.append(ln)
@@ -569,9 +817,64 @@ def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, 
 
     # All lines same language: keep together
     joined = _join_lang_lines(lines)
-    if is_english_clean(joined):
+    if is_foreign_clean(joined):
         return "", joined
     return joined, ""
+
+
+_ZH_EXCLUSIVE_GRAMMAR_RE = re.compile(r"[的了吗呢吧这那们着没还说对把被给让在很哪谁怎为什么因为所以虽然但是已经]")
+
+
+def _reconcile_kanji_only_lines_in_japanese_track(items: list[dict[str, Any]]) -> None:
+    """
+    In a pure single-language Japanese subtitle file (where most cues sit in `en` with Kana,
+    and there is no parallel Chinese track), short all-Kanji Japanese utterances like
+    '先生！', '本当？', '了解', '東京駅', '約束' lack Kana and initially land in `zh`.
+    Reassign those non-overlapping Kanji-only utterances to `en` so the entire Japanese track stays unified!
+    """
+    if len(items) < 3:
+        return
+    jp_kana_cues = 0
+    zh_only_indices: list[int] = []
+    bi_cues = 0
+    for idx, it in enumerate(items):
+        if it.get("credit"):
+            continue
+        zh = (it.get("zh") or "").strip()
+        en = (it.get("en") or "").strip()
+        if zh and en:
+            bi_cues += 1
+        elif en and not zh and has_jp_kana(en):
+            jp_kana_cues += 1
+        elif zh and not en and has_cjk(zh):
+            zh_only_indices.append(idx)
+
+    if bi_cues > 0 or jp_kana_cues < 2 or not zh_only_indices:
+        return
+    zh_grammar_cues = sum(
+        1 for i in zh_only_indices if _ZH_EXCLUSIVE_GRAMMAR_RE.search(items[i].get("zh") or "")
+    )
+    if jp_kana_cues < len(zh_only_indices) or zh_grammar_cues * 3 > jp_kana_cues:
+        return
+
+    for idx in zh_only_indices:
+        row = items[idx]
+        zh = (row.get("zh") or "").strip()
+        if _ZH_EXCLUSIVE_GRAMMAR_RE.search(zh) or len(CJK_RE.findall(zh)) > 12:
+            continue
+        # Ensure it does NOT overlap any adjacent foreign cue (which would indicate a dual-track file)
+        s_ms, e_ms = int(row["start_ms"]), int(row["end_ms"])
+        overlaps_foreign = False
+        for nb in range(max(0, idx - 3), min(len(items), idx + 4)):
+            if nb == idx or not (items[nb].get("en") or "").strip():
+                continue
+            ov = min(e_ms, int(items[nb]["end_ms"])) - max(s_ms, int(items[nb]["start_ms"]))
+            if ov > -200:
+                overlaps_foreign = True
+                break
+        if not overlaps_foreign:
+            row["en"] = zh
+            row["zh"] = ""
 
 
 def parse_srt_timestamp(ts: str) -> int:
@@ -668,8 +971,9 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
             ev_item["pos"] = "top_right"
         items.append(ev_item)
 
-    # Automatically merge dual-track SRTs where CN and EN are separate blocks at matching/overlapping timestamps
+    # Automatically merge dual-track SRTs where CN and Foreign are separate blocks at matching/overlapping timestamps
     if lang_hint == "auto" and len(items) >= 2:
+        _reconcile_kanji_only_lines_in_japanese_track(items)
         auto_res = merge_internal_bilingual_lines(
             items, tolerance_ms=250, time_base="union", match_mode="smart", preview_only=False
         )
@@ -893,6 +1197,7 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
     raw_events.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
     reindex_subtitles(raw_events)
     if lang_hint == "auto" and len(raw_events) >= 2:
+        _reconcile_kanji_only_lines_in_japanese_track(raw_events)
         auto_res = merge_internal_bilingual_lines(
             raw_events, tolerance_ms=250, time_base="union", match_mode="smart", preview_only=False
         )
@@ -944,18 +1249,20 @@ def parse_plain_text(
             cursor_ms += default_duration_ms + 200
         return items
 
-    # Auto pair adjacent ZH + EN lines
+    # Auto pair adjacent ZH + Foreign lines (English / Japanese / Korean / European / etc.)
     i = 0
     while i < len(lines):
         cur = lines[i]
-        cur_cjk = has_cjk(cur)
+        cur_zh = is_chinese_clean(cur)
+        cur_for = is_foreign_clean(cur)
         if i + 1 < len(lines):
             nxt = lines[i + 1]
-            nxt_cjk = has_cjk(nxt)
-            if mode == "alternating" or (cur_cjk != nxt_cjk):
-                zh = cur if cur_cjk else nxt
-                en = nxt if cur_cjk else cur
-                if mode == "alternating" and cur_cjk == nxt_cjk:
+            nxt_zh = is_chinese_clean(nxt)
+            nxt_for = is_foreign_clean(nxt)
+            if mode == "alternating" or (cur_zh and nxt_for) or (cur_for and nxt_zh):
+                zh = cur if cur_zh else nxt
+                en = nxt if cur_zh else cur
+                if mode == "alternating" and cur_zh == nxt_zh:
                     zh, en = cur, nxt
                 items.append(
                     {
@@ -970,7 +1277,7 @@ def parse_plain_text(
                 i += 2
                 continue
 
-        zh, en = (cur, "") if cur_cjk else ("", cur)
+        zh, en = ("", cur) if (cur_for and not cur_zh) else (cur, "")
         items.append(
             {
                 "id": len(items) + 1,
@@ -1004,7 +1311,8 @@ def load_subtitle_file(file_path: str | Path, lang_hint: str = "auto") -> list[d
     # Fallback: check if content looks like SRT anyway
     if "-->" in content:
         return parse_srt_or_vtt(content, lang_hint=lang_hint)
-    mode = "zh_only" if lang_hint == "zh" else ("en_only" if lang_hint == "en" else "auto_pair")
+    norm_hint = (lang_hint or "auto").strip().lower()
+    mode = "zh_only" if norm_hint in ("zh", "zh-cn", "zh-tw") else ("en_only" if norm_hint != "auto" else "auto_pair")
     return parse_plain_text(content, mode=mode)
 
 
@@ -1125,11 +1433,20 @@ def is_pure_sdh_noise(text: str) -> bool:
     return bool(_SDH_FULL_LINE_RE.match(t))
 
 
+_SDH_ACOUSTIC_JP_KO_RE = re.compile(
+    r"(?:ため息|溜め息|笑い|笑う|微笑|苦笑|失笑|拍手|足音|物音|音楽|歌声|泣き声|すすり泣き|"
+    r"せき|咳|咳払い|くしゃみ|歓声|悲鳴|叫び声|怒鳴り声|ざわめき|どよめき|ドア|ノック|"
+    r"銃声|爆発|雷鳴|雨音|風音|電話|着信音|ベル|サイレン|クラクション|息切れ|吐息|呻き声|うめき声|"
+    r"한숨|웃음|미소|박수|발소리|발자국|음악|노래|울음|흐느낌|기침|재채기|환호|비명|외침|"
+    r"웅성|문\s*닫|문\s*여|노크|총성|폭발|천둥|빗소리|바람\s*소리|전화|벨\s*소리|사이렌|경적|신음|숨소리|효과음)"
+)
+
+
 def is_sdh_sound_cue(text: str) -> bool:
     """
-    Identify acoustic/hearing-impaired SDH cues like '(sighs)', '[door slams]', '[music playing]', '♪'
+    Identify acoustic/hearing-impaired SDH cues like '(sighs)', '[door slams]', '（ため息）', '[한숨]', '♪'
     that have NO spoken translation, while returning False for genuine on-screen title/location cards
-    like '[Three Years Later]' or '（三年后）' so those can still pair across languages!
+    like '[Three Years Later]', '（三年后）', '[서울역]', or '（東京）' so those can still pair across languages!
     """
     t = (text or "").strip()
     if not t:
@@ -1142,15 +1459,20 @@ def is_sdh_sound_cue(text: str) -> bool:
     inner = re.sub(r"[\s♪♫♬\-\–\—\(\)\[\]（）【】]+", " ", t).strip()
     if not inner:
         return True
+    if _SDH_ACOUSTIC_JP_KO_RE.search(inner):
+        return True
+    if has_jp_kana(inner) or has_hangul(inner):
+        return False
     if has_cjk(inner):
         return bool(_SDH_ACOUSTIC_ZH_RE.search(inner))
     if _SDH_ACOUSTIC_EN_RE.search(inner):
         return True
-    # Lowercase-only English parentheticals like '(softly)', '[hesitates]' are stage directions,
+    # Lowercase-only bicameral parentheticals like '(softly)', '[hesitates]', '(soupir)' are stage directions,
     # whereas capitalized cards like '[Three Years Later]' or '[London, 1940]' are on-screen signs!
     if re.search(r"\d", inner):
         return False
-    return inner == inner.lower()
+    has_bicameral = any(ch.isalpha() and ch.upper() != ch.lower() for ch in inner)
+    return has_bicameral and inner == inner.lower()
 
 
 def is_credits_or_watermark(text: str) -> bool:
@@ -1495,7 +1817,7 @@ def merge_internal_bilingual_lines(
     unmatched_en = [i for i in en_candidates if i not in used_en]
 
     report_lines: list[str] = [
-        f"扫描完成：检测到有效单语中文行 {len(cn_candidates)} 条，有效单语英文行 {len(en_candidates)} 条（允许误差: ±{tol}ms）"
+        f"扫描完成：检测到有效单语中文行 {len(cn_candidates)} 条，有效单语外语行 {len(en_candidates)} 条（允许误差: ±{tol}ms）"
     ]
 
     for k, (ci, ei) in enumerate(pairs[:80], start=1):
@@ -1508,14 +1830,14 @@ def merge_internal_bilingual_lines(
         zh_short = (cr.get("zh") or "")[:18]
         en_short = (er.get("en") or "")[:22]
         report_lines.append(
-            f"✓ 配对 #{k}: 行{ci + 1}[中] + 行{ei + 1}[英] ➔ {format_ass_timestamp(ns)}~{format_ass_timestamp(ne)} | {zh_short} / {en_short}"
+            f"✓ 配对 #{k}: 行{ci + 1}[中] + 行{ei + 1}[外] ➔ {format_ass_timestamp(ns)}~{format_ass_timestamp(ne)} | {zh_short} / {en_short}"
         )
     if len(pairs) > 80:
         report_lines.append(f"…（其余 {len(pairs) - 80} 组成功配对已省略展示）")
 
     for ui in (unmatched_cn + unmatched_en)[:25]:
         ur = subtitles[ui]
-        tag = "中" if ui in unmatched_cn else "英"
+        tag = "中" if ui in unmatched_cn else "外"
         txt = ((ur.get("zh") or ur.get("en")) or "")[:22]
         report_lines.append(
             f"⚠ 未配对: 行{ui + 1}[{tag}] ({format_ass_timestamp(ur['start_ms'])}) 时间误差超出阈值 | {txt}"
@@ -1524,7 +1846,7 @@ def merge_internal_bilingual_lines(
     time_base_label = {
         "union": "取两者并集 (覆盖最长)",
         "zh": "以中文行时间为准",
-        "en": "以英文行时间为准",
+        "en": "以外语行时间为准",
     }.get(time_base, time_base)
     report_lines.append(
         f"\n汇总：成功配对 {len(pairs)} 组 | 未配对单语行 {len(unmatched_cn) + len(unmatched_en)} 条 | 时间基准：{time_base_label}"
@@ -1978,7 +2300,7 @@ def is_overlong_cue(
     if (bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en):
         return False
     zh_len = len(re.sub(r"\s+", "", zh))
-    en_len = len(en)
+    en_len = foreign_visual_units(en)
     return zh_len > zh_max or en_len > en_max
 
 
@@ -2021,7 +2343,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
             credit_row_count += 1
             continue
 
-        if (en and not zh and is_pure_sdh_noise(en) and not _has_music_symbol(en)) or (
+        if (en and not zh and is_sdh_sound_cue(en) and not _has_music_symbol(en)) or (
             zh and not en and is_sdh_sound_cue(zh) and not _has_music_symbol(zh)
         ):
             pure_sdh_row_count += 1
@@ -2140,9 +2462,9 @@ def clean_sdh_and_hearing_tags(
                     zh = new_zh
 
         if en:
-            if is_pure_sdh_noise(en) and not _has_music_symbol(en):
+            if is_sdh_sound_cue(en) and not _has_music_symbol(en):
                 en = ""
-            elif clean_inline:
+            elif clean_inline and not (_SDH_FULL_LINE_RE.match(en) and not is_sdh_sound_cue(en)):
                 new_en = _SDH_INLINE_TAG_RE.sub(
                     lambda m: m.group(0) if _has_music_symbol(m.group(0)) else " ", en
                 ).lstrip()
@@ -2155,7 +2477,7 @@ def clean_sdh_and_hearing_tags(
                 new_en = re.sub(r"\s+-(?![-\d])\s*$", "", new_en).strip()
                 if new_en.startswith("-") and " - " not in new_en[1:]:
                     new_en = re.sub(r"^-\s*", "", new_en).strip()
-                if is_pure_sdh_noise(new_en) and not _has_music_symbol(new_en):
+                if is_sdh_sound_cue(new_en) and not _has_music_symbol(new_en):
                     new_en = ""
                 if new_en != en:
                     cleaned_inline += 1
@@ -2206,13 +2528,14 @@ def _smart_split_long_sentence_by_hint(
             return p1, p2
 
     ratio_first = max(0.12, min(0.88, ratio_first))
-    if not is_english_long:
-        # CJK splitting guided by punctuation + ratio
+    is_space_free_script = (not is_english_long) or _is_japanese_line(txt) or (has_cjk(txt) and txt.count(" ") <= 1)
+    if is_space_free_script:
+        # CJK / Japanese splitting guided by punctuation + clause particles + ratio
         n = len(txt)
         target = n * ratio_first
         best_cut = max(1, min(n - 1, int(round(target))))
         best_score = -1e9
-        for m in re.finditer(r"([，,。？！?!；;、\s]+)", txt):
+        for m in re.finditer(r"([，,。？！?!；;、…\s　]+|(?:けれど|けど|から|ので|のに)(?=[^\s]))", txt):
             cut = m.end()
             if 1 <= cut <= n - 1:
                 sc = 4.0 - abs(cut - target) / max(1.0, n) * 12.0
@@ -2221,7 +2544,7 @@ def _smart_split_long_sentence_by_hint(
                     best_cut = cut
         return txt[:best_cut].strip(), txt[best_cut:].strip()
 
-    # English word-boundary splitting with semantic token matching against hint_first!
+    # Alphabetic / Korean word-boundary splitting with semantic token matching against hint_first!
     words = txt.split()
     if len(words) < 2:
         return txt, ""
@@ -2229,7 +2552,7 @@ def _smart_split_long_sentence_by_hint(
     stop_words = {"the", "a", "an", "to", "of", "in", "on", "at", "is", "are", "was", "were"}
     hint_tokens = {
         w
-        for w in re.findall(r"[a-z0-9']+", (hint_first or "").lower())
+        for w in re.findall(r"[\w']+", (hint_first or "").lower(), flags=re.UNICODE)
         if len(w) >= 2 or w in {"i"}
     }
 
@@ -2247,8 +2570,8 @@ def _smart_split_long_sentence_by_hint(
 
         # 2) Semantic overlap with hint_first (words in hint_first should land in left_str, NOT right_str!)
         if hint_tokens:
-            left_toks = set(re.findall(r"[a-z0-9']+", left_str.lower()))
-            right_toks = set(re.findall(r"[a-z0-9']+", right_str.lower()))
+            left_toks = set(re.findall(r"[\w']+", left_str.lower(), flags=re.UNICODE))
+            right_toks = set(re.findall(r"[\w']+", right_str.lower(), flags=re.UNICODE))
             for ht in hint_tokens:
                 weight = 1.2 if ht in stop_words else 3.2
                 if ht in left_toks:
@@ -2642,7 +2965,7 @@ _SPEAKER_TURN_SPLIT_RE = re.compile(
     r"(?:\s+|(?<=[!！?？。.;；”\"'』」])\s*)-(?![-\d])\s*(?=\S)"
 )
 _UNPREFIXED_SECOND_SPEAKER_RE = re.compile(
-    r"(?<=[!！?？。.”\"'』」])\s+-(?![-\d])\s*(?=[A-Z\u4e00-\u9fff\"“‘'])"
+    r"(?<=[!！?？。.”\"'』」])\s+-(?![-\d])\s*(?=[A-Z\u00c0-\u024f\u0400-\u04ff\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af\"“‘'「『])"
 )
 
 
@@ -3138,7 +3461,75 @@ def _extract_waveform_pause_valleys(
 
 
 def _clean_en_word_token(word: str) -> str:
-    return re.sub(r"^[^A-Za-z0-9']+|[^A-Za-z0-9']+$", "", word).lower()
+    return re.sub(r"^[^\w']+|[^\w']+$", "", word, flags=re.UNICODE).lower()
+
+
+_JP_ATTACHED_RIGHT_CHARS = set("はがをにでへとものやねよなわぞぜかさっんーぁぃぅぇぉゃゅょァィゥェォャュョッー、。！？?!…」』）)]}")
+_KO_CLAUSE_ENDINGS = ("는데", "지만", "니까", "어서", "아서", "해서", "면서", "거든", "잖아", "더라도", "다면", "라면")
+
+
+def _rank_jp_split_points(
+    text: str,
+    target_ratio: float = 0.5,
+    pause_valleys: list[tuple[float, float]] | None = None,
+    top_k: int = 5,
+) -> list[tuple[float, int, str, str, float]]:
+    """Rank natural clause/bunsetsu split points for space-free Japanese subtitle lines."""
+    n = len(text)
+    punct_cuts: dict[int, tuple[int, float]] = {}
+    for m in re.finditer(
+        r"([?!？！。…]+[\"'”’』」）】]*\s*|[，、,;:]+\s*|[\s　]+|(?:けれど|けど|から|ので|のに|たら|なら|ても)(?![はがをにでへと]))",
+        text,
+    ):
+        tok = m.group(0)
+        cut = m.end()
+        if not (2 <= cut <= n - 2):
+            continue
+        if re.search(r"[?!？！。…]", tok):
+            punct_cuts[cut] = (2, 92.0)
+        elif re.search(r"[，、,;:\s　]", tok):
+            punct_cuts[cut] = (1, 56.0)
+        else:
+            punct_cuts[cut] = (1, 46.0)
+
+    scored: list[tuple[float, int, str, str, float]] = []
+    for cut in range(2, n - 1):
+        if cut in punct_cuts:
+            tier, base = punct_cuts[cut]
+        else:
+            if text[cut - 1].isspace() or text[cut].isspace():
+                continue
+            if text[cut] in _JP_ATTACHED_RIGHT_CHARS or text[cut - 1] in "（《【「『“‘\"'([{":
+                continue
+            # Prefer breaking at Kana -> Kanji / Katakana bunsetsu transition rather than inside Kanji compounds
+            prev_c, next_c = text[cut - 1], text[cut]
+            if "\u3040" <= prev_c <= "\u309f" and (CJK_RE.match(next_c) or "\u30a0" <= next_c <= "\u30ff"):
+                tier, base = 0, 26.0
+            elif CJK_RE.match(prev_c) and CJK_RE.match(next_c):
+                continue
+            else:
+                tier, base = 0, 14.0
+        left = text[:cut].strip()
+        right = text[cut:].strip()
+        if len(left) < 3 or len(right) < 3:
+            continue
+        char_ratio = len(left) / float(n)
+        score = base - abs(char_ratio - target_ratio) * 32.0
+        if char_ratio < 0.14 or char_ratio > 0.86:
+            score -= 26.0
+        if pause_valleys:
+            best_v = max(
+                (s * (1.0 - abs(char_ratio - vr) / 0.16) for vr, s in pause_valleys if abs(char_ratio - vr) <= 0.16),
+                default=0.0,
+            )
+            score += best_v * 16.0
+        scored.append((score, tier, left, right, char_ratio))
+
+    if not scored:
+        cut = max(1, min(n - 1, int(round(n * target_ratio))))
+        return [(0.0, 0, text[:cut].strip(), text[cut:].strip(), cut / float(n))]
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return scored[: max(1, top_k)]
 
 
 def _rank_en_split_points(
@@ -3182,6 +3573,9 @@ def _rank_en_split_points(
         if left and right:
             r = len(left) / max(1.0, float(len(left) + len(right)))
             return [(200.0, 3, left, right, r)]
+
+    if _is_japanese_line(text) or (has_cjk(text) and text.count(" ") <= 1):
+        return _rank_jp_split_points(text, target_ratio=target_ratio, pause_valleys=pause_valleys, top_k=top_k)
 
     words = text.split()
     if len(words) < 2:
@@ -3263,7 +3657,10 @@ def _rank_en_split_points(
         else:
             tier = 0
             base = 22.0
-            if is_stammer_or_filler:
+            if has_hangul(prev_stripped) and prev_stripped.endswith(_KO_CLAUSE_ENDINGS) and real_left >= 2 and real_right >= 2:
+                tier = 1
+                base = 48.0
+            elif is_stammer_or_filler:
                 base -= 26.0
             elif w_prev in _EN_TIGHT_LEFT_WORDS or (w_prev in {"you", "it"} and real_left <= 1):
                 base -= 32.0
@@ -3464,7 +3861,7 @@ def _find_tiered_split_point(
         return "", "", 0, 0.5
     ranked = (
         _rank_zh_split_points(t, target_ratio=target_ratio, pause_valleys=pause_valleys, top_k=1)
-        if has_cjk(t)
+        if is_chinese_clean(t)
         else _rank_en_split_points(t, target_ratio=target_ratio, pause_valleys=pause_valleys, top_k=1)
     )
     _, tier, left, right, ratio = ranked[0]
@@ -4424,10 +4821,16 @@ def smart_split_long_subtitles(
                 continue
 
             # Validate both resulting segments are substantial and genuinely shorten the long line
-            if en_txt and (len(en1.split()) < 2 or len(en2.split()) < 2):
-                fast_protected += 1
-                already_protected_ids.add(id(row))
-                continue
+            if en_txt:
+                if _is_japanese_line(en_txt) or (has_cjk(en_txt) and en_txt.count(" ") <= 1):
+                    if len(re.sub(r"\s+", "", en1)) < 3 or len(re.sub(r"\s+", "", en2)) < 3:
+                        fast_protected += 1
+                        already_protected_ids.add(id(row))
+                        continue
+                elif len(en1.split()) < 2 or len(en2.split()) < 2:
+                    fast_protected += 1
+                    already_protected_ids.add(id(row))
+                    continue
             if zh_txt and not _extract_dual_speaker_turns(en_txt):
                 cjk_total = len(CJK_RE.findall(zh_txt))
                 # Never slice mid-word inside a compact <=16-char Chinese clause lacking any comma/space break!
@@ -4719,7 +5122,7 @@ def smart_wrap_subtitle_line(
         )
         return "\\N".join(segs), total_ln
 
-    is_cjk = has_cjk(clean)
+    is_cjk = has_cjk(clean) or has_jp_kana(clean) or has_hangul(clean)
     comfort_w = min(hard_avail_w, 1820.0 if is_cjk else 1600.0)
     est_w = _estimate_text_px_width(clean, fsize, sx)
 
