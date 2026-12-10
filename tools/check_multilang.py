@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from urllib.parse import parse_qs
 from unittest.mock import patch
 
 import httpx
@@ -21,8 +22,10 @@ from core import media_ai, tmdb  # noqa: E402
 from core.subtitles import (  # noqa: E402
     clean_sdh_and_hearing_tags,
     detect_foreign_track_lang,
+    diagnose_bilingual_issues,
     is_overlong_cue,
     is_sdh_sound_cue,
+    load_subtitle_file,
     merge_two_subtitles,
     parse_ass,
     parse_plain_text,
@@ -183,6 +186,133 @@ def check_sdh_and_long_split_multilang() -> None:
     assert split_jp[1]["en"].startswith("いつの日か")
 
 
+def check_japanese_srt_and_smart_cleanup() -> None:
+    dialogue = [
+        "（早生）心配？　ハッ！",
+        "（早生）瑶太！\n（瑶太）来るな！",
+        "（早生）先生！",
+        "（相机卷片声）",
+        "（カメラのフィルムを巻き上げる音）",
+        "（瑶太のうめき声）\n（花梨）瑶太 大丈夫？",
+        "（スマホ：花梨）助けて！",
+        "（東京・三年後）",
+        "♪ （歌声）明日へ",
+        *(["本当にありがとうございます"] * 44),
+    ]
+    content = "\n\n".join(
+        f"{i+1}\n00:00:{i:02},000 --> 00:00:{i:02},900\n{text}"
+        for i, text in enumerate(dialogue)
+    )
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "film.MagicStar.Jpn.srt"
+        path.write_text(content, encoding="utf-8")
+        parsed = load_subtitle_file(path)
+    assert parsed == parse_srt_or_vtt(content)
+    assert len(parsed) == len(dialogue)
+    assert all(not row["zh"] and row["en"] for row in parsed)
+
+    parsed[0]["zh"] = "（早生）担心？哼！"
+    parsed[1]["zh"] = "（早生）瑶太！（瑶太）别过来！"
+    parsed[3]["zh"] = "（相机卷片声）"
+    diag = diagnose_bilingual_issues(parsed)
+    cleaned, stat = clean_sdh_and_hearing_tags(parsed)
+    by_time = {r["start_ms"]: r for r in cleaned}
+    assert diag["pure_sdh_row_count"] == stat["removed_rows"] == 2
+    assert by_time[0]["zh"] == "担心？哼！" and by_time[0]["en"] == "心配？　ハッ！"
+    assert by_time[1000]["zh"] == "- 瑶太！ - 别过来！"
+    assert by_time[1000]["en"] == "- 瑶太！ - 来るな！"
+    assert by_time[2000]["en"] == "先生！"
+    assert by_time[5000]["en"] == "瑶太 大丈夫？"
+    assert by_time[6000]["en"] == dialogue[6]
+    assert by_time[7000]["en"] == dialogue[7]
+    assert by_time[8000]["en"] == dialogue[8] and by_time[8000]["lyric"]
+
+    ass = """[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 1,0:00:01.00,0:00:02.00,默认文泉,,0,0,58,,没事了
+Dialogue: 0,0:00:01.00,0:00:02.00,Eng - ITC,,0,0,15,,大丈夫
+"""
+    pair = parse_ass(ass)
+    assert len(pair) == 1 and pair[0]["zh"] == "没事了" and pair[0]["en"] == "大丈夫"
+
+
+def check_translation_missing_results() -> None:
+    calls: list[tuple[str, list[str]]] = []
+
+    def mock_free(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "clients5.google.com":
+            form = parse_qs(request.content.decode())
+            assert form["sl"] == ["ja"] and form["tl"] == ["zh-CN"]
+            assert request.headers["content-type"] == "application/x-www-form-urlencoded"
+            calls.append(("google", form["q"]))
+            # No IDs. The first item might belong to the second source.
+            return httpx.Response(200, json=["这条批次无法对齐"])
+        line = request.url.params["q"]
+        calls.append(("mymemory", [line]))
+        if line == "危ない！":
+            return httpx.Response(503)
+        return httpx.Response(200, json={"responseData": {"translatedText": "记得我吗？"}})
+
+    orig_client = httpx.Client
+    free_transport = httpx.MockTransport(mock_free)
+    free_rows = [
+        {"en": "覚えてる？", "zh": ""},
+        {"en": "危ない！", "zh": "小心！"},
+    ]
+    stats: dict[str, int] = {}
+    with patch.object(media_ai.httpx, "Client", side_effect=lambda **opts: orig_client(transport=free_transport, **opts)):
+        result = media_ai.translate_subtitles(free_rows, overwrite_existing=True, stats=stats)
+    assert [r["zh"] for r in result] == ["记得我吗？", "小心！"]
+    assert stats == {"translated": 1, "missing": 1} and len(calls) == 3
+
+    with (
+        patch.object(media_ai, "_translate_batch_google_clients5", return_value=["记得我吗？", ""]),
+        patch.object(media_ai, "_translate_batch_mymemory", return_value=["小心！"]) as fallback,
+    ):
+        result = media_ai.translate_texts_list(["覚えてる？", "危ない！"])
+    assert result == ["记得我吗？", "小心！"]
+    assert fallback.call_args.args[0] == ["危ない！"]
+
+    # A missing Kanji-only cue inherits Japanese from the complete track, not just the untranslated subset.
+    with patch.object(media_ai, "_translate_batch_google_clients5", return_value=["没事了"]) as google:
+        kanji_only = media_ai.translate_subtitles([{"en": "うん", "zh": "嗯"}, {"en": "大丈夫", "zh": ""}])
+    assert kanji_only[1]["zh"] == "没事了" and google.call_args.kwargs["src_lang"] == "ja"
+
+    retry_sizes = []
+
+    def mock_llm(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        lines = json.loads(payload["messages"][1]["content"])["target_lines"]
+        retry = "这是补译" in payload["messages"][0]["content"]
+        if not retry:
+            translated = {k: "快跑！" for k, v in lines.items() if "助けて" in v}
+            translated["17"] = []  # Non-string values must not be inserted.
+        else:
+            retry_sizes.append(len(lines))
+            translated = {
+                k: "- 救命！ - 快跑！" if "助けて" in v else "是我"
+                for k, v in lines.items()
+                if "通じない" not in v
+            }
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": json.dumps({"translations": translated}, ensure_ascii=False)}}],
+        })
+
+    llm_rows = [{"en": "私だよ", "zh": ""} for _ in range(28)]
+    llm_rows.extend([
+        {"en": "- 助けて！ - 逃げて！", "zh": ""},
+        {"en": "通じない", "zh": "暂译"},
+    ])
+    llm_transport = httpx.MockTransport(mock_llm)
+    cfg = {"provider": "llm", "llm_base": "http://localhost/v1", "agent_mode": False}
+    with patch.object(media_ai.httpx, "Client", side_effect=lambda **opts: orig_client(transport=llm_transport, **opts)):
+        result = media_ai.translate_subtitles(llm_rows, config=cfg, overwrite_existing=True, stats=stats)
+    assert [r["zh"] for r in result[:28]] == ["是我"] * 28
+    assert result[28]["zh"] == "- 救命！ - 快跑！" and result[29]["zh"] == "暂译"
+    assert stats == {"translated": 29, "missing": 1}
+    assert max(retry_sizes) <= 5 and 1 in retry_sizes
+
+
 def check_whisper_and_translation_agent() -> None:
     # 1) Whisper track assignment must never drop Japanese Kanji lines into `zh`
     assert not media_ai._is_whisper_zh_segment("ja", "ja", "先生、本当に大丈夫ですか？")
@@ -295,6 +425,8 @@ if __name__ == "__main__":
     check_legacy_encodings()
     check_japanese_korean_and_world_parsing()
     check_sdh_and_long_split_multilang()
+    check_japanese_srt_and_smart_cleanup()
+    check_translation_missing_results()
     check_whisper_and_translation_agent()
     check_ui_dom_bindings()
     print("All multi-language encoding, parsing, SDH, split, ASR & Agent translation checks passed.")

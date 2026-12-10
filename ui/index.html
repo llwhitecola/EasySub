@@ -225,7 +225,7 @@
             </div>
 
             <div class="oneclick" id="oneClick" role="toolbar" aria-label="一键整理">
-              <button class="magic" type="button" data-do="fix" data-tip="智能精修：长句分割、双人拆句、断句孤行、听障音效、时间重叠、漏译，一次处理"><i class="orb-dot"><i class="orb"></i></i>智能精修</button>
+              <button class="magic" type="button" data-do="fix" data-tip="智能精修：清理音效和说话人标签、分割长句、修正时间重叠、补全漏译"><i class="orb-dot"><i class="orb"></i></i>智能精修</button>
               <button type="button" data-do="lyrics" data-tip="歌词特效工坊：导演级四角渐变、叙事动效与 ♪ 音符插曲行批量打标"><svg class="i"><use href="#i-music"/></svg><span>歌词特效</span></button>
               <button type="button" data-do="punct" data-tip="美剧标点清洗：句中逗号改空格，去句末句号，清除中文问号与叹号"><svg class="i"><use href="#i-punct"/></svg><span>标点清洗</span></button>
               <button type="button" data-do="pair" data-tip="合并双语行：把分开的中文行、外语行按时间配成双语"><svg class="i"><use href="#i-pair"/></svg><span>合并双语</span></button>
@@ -599,13 +599,13 @@
       <div class="sheet-body">
         <div class="diag">
           <div class="diag-tile" id="diagOrphan"><b class="num">–</b><span>断句孤行</span><small></small></div>
-          <div class="diag-tile" id="diagSdh"><b class="num">–</b><span>听障音效</span><small></small></div>
+          <div class="diag-tile" id="diagSdh"><b class="num">–</b><span>音效与人名标签</span><small></small></div>
           <div class="diag-tile" id="diagOverlap"><b class="num">–</b><span>时间重叠</span><small></small></div>
           <div class="diag-tile" id="diagMissing"><b class="num">–</b><span>待补译文</span><small></small></div>
         </div>
         <div class="fixes" id="fixForm">
           <div class="fix"><div class="fix-txt"><b>断句孤行</b><small id="fixOrphanNote"></small></div><div class="seg" id="fixOrphan" role="radiogroup" aria-label="断句孤行"><button type="button" role="radio" data-value="merge">合并成一句</button><button type="button" role="radio" data-value="ai_split">AI 切分</button><button type="button" role="radio" data-value="none">不处理</button></div></div>
-          <label class="fix"><div class="fix-txt"><b>清除听障音效</b><small>去掉 (grunts)、[sighs]、♪ 等标注，纯音效的空行一并删除</small></div><span class="switch"><input type="checkbox" id="fixSdh" checked /></span></label>
+          <label class="fix"><div class="fix-txt"><b>清除音效与说话人标签</b><small>去掉「（相机卷片声）」「（早生）」等提示，保留对白、场景说明和歌词</small></div><span class="switch"><input type="checkbox" id="fixSdh" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>拆分双人同轴对话</b><small id="fixDualNote">把“- 甲 - 乙”拆成前后两句并去掉“-”，单句孤立“-”一并清除</small></div><span class="switch"><input type="checkbox" id="fixDualSpeaker" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>智能分割长句</b><small id="fixLongNote">按语法意群、声波气口与词义锚点拆开超长句，倒装与快语速句自动转为平衡折行</small></div><span class="switch"><input type="checkbox" id="fixSplitLong" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>清除制作组署名</b><small id="fixCreditsNote">删除片头片尾“翻译/校对/时间轴/仅供交流”等单语署名行</small></div><span class="switch"><input type="checkbox" id="fixCredits" /></span></label>

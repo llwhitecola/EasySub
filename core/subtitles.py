@@ -730,13 +730,14 @@ def _try_split_flattened_same_line(line: str) -> tuple[str, str] | None:
 
 
 _ASS_FOREIGN_STYLE_HINT_RE = re.compile(
-    r"(?:^|[\s_\-])(?:eng|en|jpn|jp|jap|kor|kr|ko|fra|fr|deu|ger|de|spa|esp|es|rus|ru|ita|it|por|pt|tha|th|vie|vi|ara|ar|orig|foreign|sub)(?:$|[\s_\-])",
+    r"(?:^|[\s_\-])(?:eng|en|jpn|jp|ja|jap|kor|kr|ko|fra|fr|deu|ger|de|spa|esp|es|rus|ru|ita|it|por|pt|tha|th|vie|vi|ara|ar|orig|foreign|sub)(?:$|[\s_\-])",
     re.IGNORECASE,
 )
 _ASS_ZH_STYLE_HINT_RE = re.compile(
     r"(?:^|[\s_\-])(?:zh|chs|cht|chi|cn|zho|sc|tc)(?:$|[\s_\-])|中文|简|繁",
     re.IGNORECASE,
 )
+_ASS_JP_OR_EN_TRACK_RE = re.compile(r"(?:^|[\s_-])(?:ja|jp|jpn|eng|en)(?:$|[\s_-])|日本語", re.I)
 
 
 def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, str]:
@@ -877,6 +878,34 @@ def _reconcile_kanji_only_lines_in_japanese_track(items: list[dict[str, Any]]) -
             row["zh"] = ""
 
 
+def _looks_like_japanese_srt(items: list[dict[str, Any]]) -> bool:
+    """Distinguish a Japanese track from a file containing genuinely parallel tracks."""
+    dialogue = [r for r in items if not r.get("credit") and not r.get("lyric")]
+    japanese = [r for r in dialogue if _is_japanese_line(r["en"])]
+    if len(japanese) < 2 or len(japanese) * 4 < len(dialogue) * 3:
+        return False
+    mixed = sum(
+        bool(r["zh"] and r["en"]) and not (is_sdh_sound_cue(r["zh"]) or is_sdh_sound_cue(r["en"]))
+        for r in dialogue
+    )
+    if mixed * 20 > len(dialogue):
+        return False
+    foreign_end = -1
+    other_end = -1
+    for r in sorted(dialogue, key=lambda cue: cue["start_ms"]):
+        if r["zh"] and _ZH_EXCLUSIVE_GRAMMAR_RE.search(r["zh"]):
+            return False
+        if r["en"]:
+            if other_end > r["start_ms"] + 30:
+                return False
+            foreign_end = max(foreign_end, r["end_ms"])
+        elif r["zh"]:
+            if foreign_end > r["start_ms"] + 30:
+                return False
+            other_end = max(other_end, r["end_ms"])
+    return True
+
+
 def parse_srt_timestamp(ts: str) -> int:
     """Parse SRT/VTT timestamp like 00:01:23,456 or 01:23.456 to milliseconds."""
     ts = str(ts or "").strip().replace(",", ".")
@@ -931,6 +960,7 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
 
     blocks = re.split(r"\n\s*\n", content.strip())
     items: list[dict[str, Any]] = []
+    original_texts: list[str] = []
     time_re = re.compile(
         r"(\d{1,2}:\d{2}(?::\d{2})?[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[,.]\d{1,3})"
     )
@@ -956,6 +986,7 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
             end_ms = start_ms + 1500
 
         text_body = "\n".join(lines[time_line_idx + 1 :])
+        original_texts.append(text_body)
         zh, en = split_bilingual_lines(text_body, lang_hint=lang_hint)
         ev_item: dict[str, Any] = {
             "id": len(items) + 1,
@@ -973,6 +1004,10 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
 
     # Automatically merge dual-track SRTs where CN and Foreign are separate blocks at matching/overlapping timestamps
     if lang_hint == "auto" and len(items) >= 2:
+        if _looks_like_japanese_srt(items):
+            for item, text_body in zip(items, original_texts):
+                item["zh"], item["en"] = split_bilingual_lines(text_body, lang_hint="ja")
+            return items
         _reconcile_kanji_only_lines_in_japanese_track(items)
         auto_res = merge_internal_bilingual_lines(
             items, tolerance_ms=250, time_base="union", match_mode="smart", preview_only=False
@@ -1159,6 +1194,8 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
             )
 
             zh, en = split_bilingual_lines(text, lang_hint=lang_hint)
+            if lang_hint == "auto" and not (zh and en) and _ASS_JP_OR_EN_TRACK_RE.search(style_used):
+                zh, en = "", en or zh
             if not zh and not en:
                 continue
 
@@ -1307,6 +1344,8 @@ def load_subtitle_file(file_path: str | Path, lang_hint: str = "auto") -> list[d
     if ext in (".ass", ".ssa"):
         return parse_ass(content, lang_hint=lang_hint)
     if ext in (".srt", ".vtt"):
+        if lang_hint == "auto" and re.search(r"(?:^|[. _-])(?:ja|jp|jpn|japanese)$", path.stem, re.I):
+            lang_hint = "ja"
         return parse_srt_or_vtt(content, lang_hint=lang_hint)
     # Fallback: check if content looks like SRT anyway
     if "-->" in content:
@@ -1382,10 +1421,11 @@ _SDH_ACOUSTIC_ZH_RE = re.compile(
     r"叹气|叹息|喘息|喘气|呼气|吸气|抽气|倒吸气|咳嗽|清嗓|喷嚏|打嗝|呵欠|啜饮|吞咽|"
     r"欢呼|鼓掌|口哨|嘀咕|嘟囔|低语|耳语|低声|闷哼|哼声|嘘声|语塞|结巴|躁动|发抖|"
     r"脚步声|敲门声|开门声|关门声|门把手|铃声|电话铃|警笛|喇叭|汽笛|枪声|上膛|爆炸声|雷声|雨声|风声|水声|嘈杂声|"
+    r"卷片声|摔倒声|殴打声|鼓声|铃音|振动声|讲课声|交谈声|嬉闹声|谈话声|抓住.{1,8}的声音|"
+    r"鼻歌|呼吸颤抖|颤抖的呼吸|切菜声|洗手声|擦萝卜声|手拍手|打拍子|众人安静下来|"
     r"倒地声|碰撞声|撞击声|碎裂声|吱呀|咔嗒|轰鸣|滴答|嗡嗡|沙沙|"
     r"(?:^|[\s、，])(?:笑|哭|嘘|喊|画外音|旁白)(?:$|[\s、，]))"
 )
-_SDH_INLINE_ZH_TAG_RE = re.compile(r"[\(\[（【][^)\]）】]{1,40}[\)\]）】]")
 
 
 def _is_zh_inline_sdh_tag(tag_text: str) -> bool:
@@ -1434,12 +1474,72 @@ def is_pure_sdh_noise(text: str) -> bool:
 
 
 _SDH_ACOUSTIC_JP_KO_RE = re.compile(
-    r"(?:ため息|溜め息|笑い|笑う|微笑|苦笑|失笑|拍手|足音|物音|音楽|歌声|泣き声|すすり泣き|"
-    r"せき|咳|咳払い|くしゃみ|歓声|悲鳴|叫び声|怒鳴り声|ざわめき|どよめき|ドア|ノック|"
-    r"銃声|爆発|雷鳴|雨音|風音|電話|着信音|ベル|サイレン|クラクション|息切れ|吐息|呻き声|うめき声|"
+    r"(?:ため息|溜め息|笑い声|はしゃぎ声|泣き笑い|拍手|手拍子|足音|物音|音楽|歌声|泣き声|すすり泣き|"
+    r"せき込|咳払い|くしゃみ|歓声|悲鳴|叫び声|怒鳴り声|ざわめき|どよめき|ノック|"
+    r"銃声|爆発音|雷鳴|雨音|風音|着信音|振動音|サイレン|クラクション|息切れ|吐息|呻き声|うめき声|話し声|"
+    r"開閉音|チャイム|息遣い|講義の声|ぶ声$|声が続く$|の音がやむ$|"
+    r"の音$|[ぁ-ゖ]音$|"
+    r"^(?:せき|咳|苦笑|失笑|口々に|荒い息|震える息|静まり返る)$|"
     r"한숨|웃음|미소|박수|발소리|발자국|음악|노래|울음|흐느낌|기침|재채기|환호|비명|외침|"
     r"웅성|문\s*닫|문\s*여|노크|총성|폭발|천둥|빗소리|바람\s*소리|전화|벨\s*소리|사이렌|경적|신음|숨소리|효과음)"
 )
+
+_CJK_SDH_TAG_RE = re.compile(r"（[^（）\n]{0,70}）|\([^()\n]{0,70}\)|【[^【】\n]{0,70}】|\[[^\[\]\n]{0,70}\]")
+_SDH_SOURCE_NOTE_RE = re.compile(r"^(?:電話|手机|手機|スマホ|广播|廣播|ラジオ)(?:\s*[:：]|$)")
+_SDH_PERSON_VOICE_RE = re.compile(r"(?:\s*[:：]?\s*(?:小声(?:で)?|の声|的声音))$")
+_SDH_PERSON_NAME_RE = re.compile(
+    r"(?:[\u3400-\u9fff]{1,8}[ぁ-ゖァ-ヺー]{0,6}(?:の[父母兄姉弟妹])?|[ァ-ヺー]{2,12}|おばば)"
+    r"(?:[・･·](?:[\u3400-\u9fff]{1,8}[ぁ-ゖァ-ヺー]{0,6}|[ァ-ヺー]{2,12}))*"
+)
+_SDH_SCENE_LABEL_RE = re.compile(
+    r"(?:東京|大阪|京都|北海道|日本|回想|翌日|前日|昨夜|現[在地]|当時|今朝|放課後|"
+    r"东京|现在|現場|现场|旁白|[年前天](?:後|后|前)$|[駅校港区館店室邸線市町]$)"
+)
+_SDH_PLACE_LABEL_RE = re.compile(r"[\u3400-\u9fffぁ-ゖァ-ヺー]{1,20}(?:駅|校|館|店|室|邸|区|市|町)")
+
+
+def _is_cjk_sound_tag(inner: str) -> bool:
+    if (
+        _SDH_SOURCE_NOTE_RE.match(inner)
+        or _FOREIGN_LANG_PREFIX_RE.match(f"（{inner}）")
+        or _SDH_PLACE_LABEL_RE.fullmatch(inner)
+    ):
+        return False
+    return bool(_SDH_ACOUSTIC_ZH_RE.search(inner) or _SDH_ACOUSTIC_JP_KO_RE.search(inner))
+
+
+def _sdh_person_tag(inner: str) -> str:
+    if _SDH_SOURCE_NOTE_RE.match(inner):
+        return ""
+    name = _SDH_PERSON_VOICE_RE.sub("", inner).strip()
+    if not _SDH_PERSON_NAME_RE.fullmatch(name) or _SDH_SCENE_LABEL_RE.search(name) or _is_cjk_sound_tag(inner):
+        return ""
+    if _SDH_SOURCE_NOTE_RE.match(name) or name.endswith(("語", "语", "弁", "方言")):
+        return ""
+    if len(name) == 1 and name not in "父母兄姉弟妹男女子":
+        return ""
+    return name
+
+
+def _japanese_sdh_speakers(subtitles: list[dict[str, Any]]) -> set[str]:
+    if detect_foreign_track_lang(subtitles) != "ja":
+        return set()
+    speakers: set[str] = set()
+    for row in subtitles:
+        if _is_top_pos(row) or row.get("credit") or row.get("motion") or row.get("lyric"):
+            continue
+        foreign = (row.get("en") or "").strip()
+        if not _CJK_SDH_TAG_RE.sub("", foreign).strip(" -　－"):
+            continue
+        tags = [_sdh_person_tag(m[0][1:-1].strip()) for m in _CJK_SDH_TAG_RE.finditer(foreign)]
+        speakers.update(filter(None, tags))
+        if any(tags):
+            mandarin = (row.get("zh") or "").strip()
+            if _CJK_SDH_TAG_RE.sub("", mandarin).strip(" -　－"):
+                tags_zh = [_sdh_person_tag(m[0][1:-1].strip()) for m in _CJK_SDH_TAG_RE.finditer(mandarin)]
+                if len(tags) == len(tags_zh):
+                    speakers.update(z for j, z in zip(tags, tags_zh) if j and z)
+    return speakers
 
 
 def is_sdh_sound_cue(text: str) -> bool:
@@ -1456,15 +1556,20 @@ def is_sdh_sound_cue(text: str) -> bool:
     if not _SDH_FULL_LINE_RE.match(t):
         return False
 
-    inner = re.sub(r"[\s♪♫♬\-\–\—\(\)\[\]（）【】]+", " ", t).strip()
+    if not re.fullmatch(r"[\s♪♫♬\-–—]*", _CJK_SDH_TAG_RE.sub("", t)):
+        return False
+    return all(_is_sdh_sound_tag(m[0][1:-1].strip()) for m in _CJK_SDH_TAG_RE.finditer(t))
+
+
+def _is_sdh_sound_tag(inner: str) -> bool:
     if not inner:
         return True
-    if _SDH_ACOUSTIC_JP_KO_RE.search(inner):
+    if _is_cjk_sound_tag(inner):
         return True
     if has_jp_kana(inner) or has_hangul(inner):
         return False
     if has_cjk(inner):
-        return bool(_SDH_ACOUSTIC_ZH_RE.search(inner))
+        return False
     if _SDH_ACOUSTIC_EN_RE.search(inner):
         return True
     # Lowercase-only bicameral parentheticals like '(softly)', '[hesitates]', '(soupir)' are stage directions,
@@ -1796,7 +1901,7 @@ def merge_internal_bilingual_lines(
         if zh and not en and is_chinese_clean(zh):
             if not is_sdh_sound_cue(zh) and not is_credits_or_watermark(zh):
                 cn_candidates.append(i)
-        elif en and not zh and is_english_clean(en):
+        elif en and not zh and any(ch.isalnum() for ch in en) and not is_ass_vector_drawing(en):
             if not is_sdh_sound_cue(en) and not is_credits_or_watermark(en):
                 en_candidates.append(i)
 
@@ -2325,6 +2430,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
     missing_trans_count = 0
     time_overlap_count = 0
     long_cue_count = 0
+    speakers = _japanese_sdh_speakers(subtitles)
 
     prev_bot_end = -1
     for i, s in enumerate(subtitles):
@@ -2343,9 +2449,8 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
             credit_row_count += 1
             continue
 
-        if (en and not zh and is_sdh_sound_cue(en) and not _has_music_symbol(en)) or (
-            zh and not en and is_sdh_sound_cue(zh) and not _has_music_symbol(zh)
-        ):
+        clean_zh, clean_en = _clean_sdh_fields(s, speakers, clean_inline=True)
+        if (zh or en) and not (clean_zh or clean_en):
             pure_sdh_row_count += 1
             continue
 
@@ -2360,18 +2465,7 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
             elif re.match(r"^-(?![-\d])\s*\S", zh) or re.match(r"^-(?![-\d])\s*\S", en):
                 orphan_dash_count += 1
 
-        has_en_inline_sdh = bool(
-            en
-            and (
-                any(not _has_music_symbol(m.group(0)) for m in _SDH_INLINE_TAG_RE.finditer(en))
-                or _SDH_SPEAKER_LEAD_RE.search(en)
-                or _SDH_SPEAKER_INLINE_RE.search(en)
-            )
-        )
-        has_zh_inline_sdh = bool(
-            zh and any(_is_zh_inline_sdh_tag(m.group(0)) for m in _SDH_INLINE_ZH_TAG_RE.finditer(zh))
-        )
-        if has_en_inline_sdh or has_zh_inline_sdh:
+        if (clean_zh, clean_en) != (zh, en):
             inline_sdh_count += 1
 
         nb, _ = _find_best_orphan_neighbor(subtitles, i)
@@ -2379,8 +2473,8 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
             split_orphan_count += 1
             continue
 
-        if bool(zh) ^ bool(en):
-            if zh and is_foreign_lang_annotated(zh):
+        if bool(clean_zh) ^ bool(clean_en):
+            if clean_zh and is_foreign_lang_annotated(clean_zh):
                 foreign_note_count += 1
             elif not is_top:
                 missing_trans_count += 1
@@ -2420,68 +2514,97 @@ def clean_credits_and_watermarks(
     return reindex_subtitles(kept), removed
 
 
+def _clean_sdh_fields(
+    row: dict[str, Any], speakers: set[str], clean_inline: bool
+) -> tuple[str, str]:
+    zh = (row.get("zh") or "").strip()
+    en = (row.get("en") or "").strip()
+    if row.get("motion") or row.get("credit") or row.get("lyric"):
+        return zh, en
+    known_speakers = set() if _is_top_pos(row) else speakers
+
+    def clean_text(text: str, *, foreign: bool) -> str:
+        if not text or _has_music_symbol(text):
+            return text
+        if is_sdh_sound_cue(text):
+            return ""
+        if not clean_inline:
+            return text
+
+        replaced = False
+
+        def strip_cjk_tag(match: re.Match[str]) -> str:
+            nonlocal replaced
+            inner = match[0][1:-1].strip()
+            name = _sdh_person_tag(inner)
+            if name and name in known_speakers:
+                replaced = True
+                return "\n"
+            if _is_cjk_sound_tag(inner) or (
+                not foreign
+                and not (_SDH_SOURCE_NOTE_RE.match(inner) or _SDH_SCENE_LABEL_RE.search(inner))
+                and _is_zh_inline_sdh_tag(match[0])
+            ):
+                replaced = True
+                return " "
+            return match[0]
+
+        result = _CJK_SDH_TAG_RE.sub(strip_cjk_tag, text)
+        if foreign and not (known_speakers or has_jp_kana(text) or has_hangul(text)):
+            if not _SDH_FULL_LINE_RE.fullmatch(text):
+                result = _SDH_INLINE_TAG_RE.sub(
+                    lambda m: m[0] if has_cjk(m[0]) else " ", result
+                )
+            result = _SDH_SPEAKER_LEAD_RE.sub(r"\1", result)
+            result = _SDH_SPEAKER_INLINE_RE.sub(" ", result)
+        if not replaced and result == text:
+            return text
+
+        if "\n" in result and known_speakers:
+            turns = []
+            for line in result.splitlines():
+                line = re.sub(r"^[-－](?![-－\d])\s*|(?:^|\s)[-－]$", "", line.strip()).strip()
+                if line:
+                    turns.append(line)
+            if len(turns) > 1:
+                return " ".join(f"- {turn}" for turn in turns)
+            result = " ".join(turns)
+
+        result = re.sub(r"[ \t]+", " ", result).strip()
+        result = re.sub(r"^(?:[-－](?![-－\d])\s*){2,}", "", result).strip()
+        result = re.sub(r"(?:^|\s)[-－]$", "", result).strip()
+        if not foreign:
+            result = re.sub(r"([！？])\s*\1+", r"\1", result)
+        if not _extract_dual_speaker_turns(result):
+            result = re.sub(r"^[-－](?![-－\d])\s*", "", result).strip()
+        if re.fullmatch(r"[\s\-－？！?!。，,、；;…]+", result) or is_sdh_sound_cue(result):
+            return ""
+        return result
+
+    return clean_text(zh, foreign=False), clean_text(en, foreign=True)
+
+
 def clean_sdh_and_hearing_tags(
     subtitles: list[dict[str, Any]],
     remove_empty_rows: bool = True,
     clean_inline: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """
-    Strip English SDH hearing-impaired sound effects / speaker tags like '(grunts)', '[sighs]', '♪',
+    Strip SDH sound effects and speaker tags,
     and optionally remove rows that become completely empty afterwards.
     """
     cleaned_list: list[dict[str, Any]] = []
     removed_rows = 0
     cleaned_inline = 0
+    speakers = _japanese_sdh_speakers(subtitles) if clean_inline else set()
 
     for item in subtitles:
         row = dict(item)
-        zh = (row.get("zh") or "").strip()
-        en = (row.get("en") or "").strip()
-
-        if zh:
-            if is_sdh_sound_cue(zh) and not _has_music_symbol(zh):
-                zh = ""
-            elif clean_inline:
-                new_zh = _SDH_INLINE_ZH_TAG_RE.sub(
-                    lambda m: " " if _is_zh_inline_sdh_tag(m.group(0)) else m.group(0), zh
-                )
-                if new_zh != zh:
-                    new_zh = re.sub(r"\s+", " ", new_zh).strip()
-                    # Collapse duplicate empty speaker dashes like '- - 追她！' or '－ － 没事的'
-                    new_zh = re.sub(r"^(?:[-－]\s*){2,}", "", new_zh).strip()
-                    new_zh = re.sub(r"(?<![\-－])\s*[-－]\s*$", "", new_zh).strip()
-                    if re.match(r"^[-－](?![\-－\d])\s*", new_zh) and not re.search(r"\s[-－]\s*\S", new_zh):
-                        new_zh = re.sub(r"^[-－]\s*", "", new_zh).strip()
-                    # Clean orphaned punctuation left right after stripping a tag (e.g. '啊！[闷哼]！' -> '啊！')
-                    new_zh = re.sub(r"([！？])\s*\1+", r"\1", new_zh).strip()
-                    if re.fullmatch(r"[\s\-－？！?!。，,、；;…]+", new_zh) or (
-                        is_sdh_sound_cue(new_zh) and not _has_music_symbol(new_zh)
-                    ):
-                        new_zh = ""
-                    cleaned_inline += 1
-                    zh = new_zh
-
-        if en:
-            if is_sdh_sound_cue(en) and not _has_music_symbol(en):
-                en = ""
-            elif clean_inline and not (_SDH_FULL_LINE_RE.match(en) and not is_sdh_sound_cue(en)):
-                new_en = _SDH_INLINE_TAG_RE.sub(
-                    lambda m: m.group(0) if _has_music_symbol(m.group(0)) else " ", en
-                ).lstrip()
-                new_en = _SDH_SPEAKER_LEAD_RE.sub(r"\1", new_en)
-                new_en = _SDH_SPEAKER_INLINE_RE.sub(" ", new_en)
-                new_en = re.sub(r"\s+", " ", new_en).strip()
-                # Collapse empty leading speaker turns like '- (gasps) - I--' -> '- - I--' -> 'I--'
-                new_en = re.sub(r"^(?:-(?![-\d])\s*){2,}", "", new_en).strip()
-                # Clean orphan speaker hyphen if one half was an SDH tag like '- (gasps) - Run!' -> 'Run!' or 'No! - (grunts)' -> 'No!'
-                new_en = re.sub(r"\s+-(?![-\d])\s*$", "", new_en).strip()
-                if new_en.startswith("-") and " - " not in new_en[1:]:
-                    new_en = re.sub(r"^-\s*", "", new_en).strip()
-                if is_sdh_sound_cue(new_en) and not _has_music_symbol(new_en):
-                    new_en = ""
-                if new_en != en:
-                    cleaned_inline += 1
-                    en = new_en
+        old_zh = (row.get("zh") or "").strip()
+        old_en = (row.get("en") or "").strip()
+        zh, en = _clean_sdh_fields(row, speakers, clean_inline)
+        if (zh or en) and (zh, en) != (old_zh, old_en):
+            cleaned_inline += 1
 
         if (_has_music_symbol(zh) or _has_music_symbol(en) or row.get("lyric")) and not row.get("credit"):
             row["lyric"] = True

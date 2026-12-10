@@ -21,6 +21,8 @@ import httpx
 import numpy as np
 
 from core.subtitles import (
+    _extract_dual_speaker_turns,
+    clean_sdh_and_hearing_tags,
     detect_foreign_track_lang,
     has_cjk,
     has_hangul,
@@ -560,32 +562,30 @@ def _translate_batch_google_clients5(
         )
     }
     with httpx.Client(timeout=timeout, headers=headers) as client:
+        def fetch(chunk: list[str]) -> list[str] | None:
+            response = client.post(
+                "https://clients5.google.com/translate_a/t",
+                data={"client": "dict-chrome-ex", "sl": source, "tl": target, "q": chunk},
+            )
+            response.raise_for_status()
+            data = response.json()
+            if not isinstance(data, list) or len(data) != len(chunk):
+                return None
+            values = [item[0] if isinstance(item, list) and item else item for item in data]
+            return [item.strip() if isinstance(item, str) else "" for item in values]
+
         chunk_size = 25
         for i in range(0, len(texts), chunk_size):
             chunk = [re.sub(r"\s+", " ", line).strip() for line in texts[i : i + chunk_size]]
-            params: list[tuple[str, str]] = [
-                ("client", "dict-chrome-ex"),
-                ("sl", source),
-                ("tl", target),
-            ]
-            for line in chunk:
-                params.append(("q", line))
-            resp = client.post("https://clients5.google.com/translate_a/t", data=params)
-            resp.raise_for_status()
-            data = resp.json()
-            # When len(chunk) == 1, data may be ["trans"] or [["trans", "src"]]
-            if len(chunk) == 1:
-                if isinstance(data, list) and data:
-                    first = data[0]
-                    results.append((first[0] if isinstance(first, list) else str(first)).strip())
-                else:
-                    results.append("")
-            else:
-                for item in data:
-                    if isinstance(item, list) and item:
-                        results.append(str(item[0]).strip())
-                    else:
-                        results.append(str(item).strip())
+            try:
+                batch = fetch(chunk)
+                if batch is not None:
+                    results.extend(batch)
+                    continue
+            except (httpx.HTTPError, ValueError):
+                pass
+            # A shorter array has no IDs. Never guess which source it omitted.
+            results.extend([""] * len(chunk))
     return results
 
 
@@ -610,11 +610,21 @@ def _translate_batch_mymemory(
         )
         resp.raise_for_status()
         data = resp.json()
-        return ((data.get("responseData") or {}).get("translatedText") or "").strip()
+        if not isinstance(data, dict) or str(data.get("responseStatus", 200)) != "200":
+            return ""
+        result = data.get("responseData")
+        translated = result.get("translatedText") if isinstance(result, dict) else None
+        return translated.strip() if isinstance(translated, str) else ""
 
     with httpx.Client(timeout=timeout) as client:
+        def fetch_or_empty(text: str) -> str:
+            try:
+                return fetch_one(client, text)
+            except (httpx.HTTPError, ValueError):
+                return ""
+
         with ThreadPoolExecutor(max_workers=6) as pool:
-            return list(pool.map(lambda t: fetch_one(client, t), texts))
+            return list(pool.map(fetch_or_empty, texts))
 
 
 def parse_glossary_pairs(glossary_raw: str) -> list[tuple[str, str]]:
@@ -1150,6 +1160,70 @@ def _polish_subtitle_output_line(text: str, to_lang: str, preset_id: str) -> str
     return t
 
 
+def _validated_translation(value: object, source: str, to_lang: str, preset_id: str) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = _polish_subtitle_output_line(value, to_lang, preset_id)
+    if not any(ch.isalnum() for ch in text):
+        return ""
+    if _is_zh_lang(to_lang) and re.search(r"[ぁ-ゖ]", source):
+        if re.sub(r"[\W_]", "", text) == re.sub(r"[\W_]", "", source):
+            return ""
+    source_turns = _extract_dual_speaker_turns(source)
+    if source_turns and len(_extract_dual_speaker_turns(text) or []) != len(source_turns):
+        return ""
+    return text
+
+
+_COMPLETE_TRANSLATION_PROMPT = (
+    "每句都要译完整，保留称呼、短答、感叹词和句首句尾的台词。"
+    "同一条字幕有多位说话人时，保留原有发言顺序，每位说话人的译文用“- ”分隔。"
+)
+
+
+def _translate_indexed_with_retry(
+    sources: dict[str, str],
+    request: Callable[[list[str], bool], str],
+    to_lang: str,
+    preset_id: str,
+) -> dict[str, str]:
+    """Recover omitted or invalid keys without replacing translations already received."""
+    results: dict[str, str] = {}
+
+    def fill(keys: list[str], retry: bool) -> list[str]:
+        try:
+            parsed = _strip_reasoning_and_parse_json(request(keys, retry))
+        except (ValueError, httpx.RequestError):
+            return keys
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code >= 500:
+                return keys
+            raise
+        if not any(key in parsed for key in keys):
+            for name in ("target_lines", "translations", "result", "data"):
+                nested = parsed.get(name)
+                if isinstance(nested, dict):
+                    parsed = nested
+                    break
+        missing = []
+        for key in keys:
+            text = _validated_translation(parsed.get(key), sources[key], to_lang, preset_id)
+            if text:
+                results[key] = text
+            else:
+                missing.append(key)
+        return missing
+
+    missed = fill(list(sources), retry=False)
+    for start in range(0, len(missed), 5):
+        group = missed[start : start + 5]
+        unresolved = fill(group, retry=True)
+        if len(group) > 1:
+            for key in unresolved:
+                fill([key], retry=True)
+    return results
+
+
 def translate_single_cue_with_context(
     subtitles: list[dict[str, Any]],
     row_idx: int,
@@ -1167,8 +1241,12 @@ def translate_single_cue_with_context(
     if not src_txt:
         return ""
 
-    sample_for = [src_txt] + [(r.get("en") or "") for r in subtitles[:60]] if direction == "en_to_zh" else subtitles
-    src_lang, to_lang = _resolve_translation_langs(direction, cfg, sample_foreign_texts=sample_for)
+    src_lang, to_lang = _resolve_translation_langs(direction, cfg, sample_foreign_texts=subtitles)
+    if src_lang.lower() == "ja":
+        rows, _ = clean_sdh_and_hearing_tags(subtitles, remove_empty_rows=False)
+        src_txt = rows[row_idx].get(src_field, "")
+        if not src_txt:
+            return ""
 
     provider = cfg.get("provider", "free")
     llm_key = (cfg.get("llm_key") or "").strip()
@@ -1202,6 +1280,7 @@ def translate_single_cue_with_context(
         sys_msg = (
             f"{persona}{ctx_str}{gloss_str}\n"
             f"请结合上下相邻台词的语境与已有译名，仅将标记为 >>> [目标句] 的原文翻译为{target_desc}。\n"
+            f"{_COMPLETE_TRANSLATION_PROMPT}\n"
             '严格只输出 JSON：{"translation": "译文内容"}'
         )
         with httpx.Client(timeout=45.0, trust_env=not _prefer_direct_no_proxy(llm_base)) as client:
@@ -1217,16 +1296,18 @@ def translate_single_cue_with_context(
                 temperature=0.25,
                 json_mode=True,
             )
-            parsed = _strip_reasoning_and_parse_json(raw)
-            out = str(parsed.get("translation") or "").strip()
+            try:
+                parsed = _strip_reasoning_and_parse_json(raw)
+            except ValueError:
+                parsed = {}
+            out = _validated_translation(parsed.get("translation"), src_txt, to_lang, preset_id)
             if out:
-                return _polish_subtitle_output_line(out, to_lang, preset_id)
+                return out
 
     effective_cfg = dict(cfg)
-    if direction == "zh_to_en" and str(effective_cfg.get("foreign_lang") or "auto") in ("", "auto"):
-        effective_cfg["foreign_lang"] = to_lang
+    effective_cfg["foreign_lang"] = src_lang if direction == "en_to_zh" else to_lang
     res_list = translate_texts_list([src_txt], direction=direction, config=effective_cfg)
-    return _polish_subtitle_output_line(res_list[0] if res_list else "", to_lang, preset_id)
+    return _validated_translation(res_list[0] if res_list else "", src_txt, to_lang, preset_id)
 
 
 def _translate_batch_llm(
@@ -1260,25 +1341,25 @@ def _translate_batch_llm(
             sys_prompt = (
                 f"{persona}{ctx_note}{glossary_note}\n"
                 f"请将用户提供的 JSON 字典中的每句台词结合前后语境翻译为{target_desc}。\n"
+                f"{_COMPLETE_TRANSLATION_PROMPT}\n"
                 '严格要求：必须仅输出合法的 JSON 对象，键名与输入完全一致（"0", "1"...），值为单行译文字符串，不合并、不遗漏任何一行。'
             )
-            raw = _post_chat_completion(
-                client,
-                api_base=api_base,
-                api_key=api_key or "ollama",
-                model=model,
-                messages=[
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": json.dumps(numbered_input, ensure_ascii=False)},
-                ],
-                temperature=0.25,
-                json_mode=True,
-            )
-            parsed = _strip_reasoning_and_parse_json(raw)
-            for offset in range(len(chunk)):
-                raw_val = parsed.get(str(offset))
-                val = "" if raw_val is None else str(raw_val).strip()
-                results[start + offset] = _polish_subtitle_output_line(val, to_lang, preset_id)
+            def request(keys: list[str], retry: bool) -> str:
+                prompt = sys_prompt + ("\n这是补译，只输出本次提供的键名。" if retry else "")
+                return _post_chat_completion(
+                    client,
+                    api_base=api_base,
+                    api_key=api_key or "ollama",
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": prompt},
+                        {"role": "user", "content": json.dumps({k: numbered_input[k] for k in keys}, ensure_ascii=False)},
+                    ],
+                )
+
+            translated = _translate_indexed_with_retry(numbered_input, request, to_lang, preset_id)
+            for key, text in translated.items():
+                results[start + int(key)] = text
 
             if progress:
                 pct = min(98, 20 + int(((start + len(chunk)) / max(1, len(texts))) * 78))
@@ -1323,22 +1404,38 @@ def translate_texts_list(
                 preset_id=preset_id,
             )
 
-    prepared_texts = _apply_glossary_placeholders(source_texts, glossary_pairs)
-    last_err = None
+    turns = [_extract_dual_speaker_turns(line) or [line] for line in source_texts]
+    segments = [part for line in turns for part in line]
+    prepared_texts = _apply_glossary_placeholders(segments, glossary_pairs)
+    translated_segments = [""] * len(segments)
     for fn_name, fn in (
         ("极速神经网络批量翻译", _translate_batch_google_clients5),
         ("MyMemory 并发翻译", _translate_batch_mymemory),
     ):
-        try:
-            if progress:
-                progress(f"正在通过{fn_name}处理 ({len(source_texts)} 句)…", 45)
-            raw_trans = fn(prepared_texts, to_lang, src_lang=src_lang)
-            if len(raw_trans) == len(source_texts):
-                return _restore_glossary_placeholders(raw_trans, glossary_pairs)
-        except Exception as exc:
-            last_err = exc
+        pending = [i for i, text in enumerate(translated_segments) if not text]
+        if not pending:
+            break
+        if progress:
+            progress(f"正在通过{fn_name}翻译 {len(pending)} 段台词…", 45)
+        raw_trans = fn([prepared_texts[i] for i in pending], to_lang, src_lang=src_lang)
+        if len(raw_trans) != len(pending):
             continue
-    raise RuntimeError(f"在线翻译请求失败，请检查网络连接或配置大模型 API：{last_err}")
+        restored = _restore_glossary_placeholders(raw_trans, glossary_pairs)
+        for i, value in zip(pending, restored):
+            translated_segments[i] = _validated_translation(value, segments[i], to_lang, preset_id)
+
+    result = []
+    start = 0
+    for line in turns:
+        translated = translated_segments[start : start + len(line)]
+        start += len(line)
+        if not all(translated):
+            result.append("")
+        elif len(translated) == 1:
+            result.append(translated[0])
+        else:
+            result.append(" ".join(f"- {part}" for part in translated))
+    return result
 
 
 def translate_subtitles(
@@ -1348,6 +1445,7 @@ def translate_subtitles(
     config: dict[str, Any] | None = None,
     progress: ProgressCallback | None = None,
     skip_foreign_notes: bool = False,
+    stats: dict[str, int] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Translate missing (or all) bilingual fields across subtitles.
@@ -1364,6 +1462,10 @@ def translate_subtitles(
     preset_id = str(cfg.get("preset") or "us_drama")
 
     updated = [dict(item) for item in subtitles]
+    src_lang, to_lang = _resolve_translation_langs(direction, cfg, sample_foreign_texts=updated)
+    source_rows = updated
+    if src_lang.lower() == "ja":
+        source_rows, _ = clean_sdh_and_hearing_tags(updated, remove_empty_rows=False)
     indices_to_translate: list[int] = []
     source_texts: list[str] = []
 
@@ -1372,7 +1474,7 @@ def translate_subtitles(
             continue
         if not overwrite_existing and item.get("credit"):
             continue
-        src_txt = (item.get(src_field) or "").strip()
+        src_txt = (source_rows[idx].get(src_field) or "").strip()
         dst_txt = (item.get(dst_field) or "").strip()
         if not src_txt or not (overwrite_existing or not dst_txt):
             continue
@@ -1386,15 +1488,13 @@ def translate_subtitles(
         source_texts.append(src_txt)
 
     if not source_texts:
+        if stats is not None:
+            stats.update(translated=0, missing=0)
         return updated
 
-    sample_for = source_texts if direction == "en_to_zh" else updated
-    src_lang, to_lang = _resolve_translation_langs(direction, cfg, sample_foreign_texts=sample_for)
     effective_cfg = dict(cfg)
-    if direction == "zh_to_en" and str(effective_cfg.get("foreign_lang") or "auto") in ("", "auto"):
-        effective_cfg["foreign_lang"] = to_lang
-    elif direction == "en_to_zh" and str(effective_cfg.get("foreign_lang") or "auto") in ("", "auto") and src_lang != "auto":
-        effective_cfg["foreign_lang"] = src_lang
+    effective_cfg["foreign_lang"] = src_lang if direction == "en_to_zh" else to_lang
+    translated_count = 0
 
     if provider == "llm":
         llm_base = (cfg.get("llm_base") or "https://api.deepseek.com/v1").strip()
@@ -1450,11 +1550,11 @@ def translate_subtitles(
                 f"用户将提供一段包含 prev_context（前文参考）、target_lines（待译台词，含时长 dur）与 next_context（后文预读）的剧本片段。\n"
                 f"请仅针对 target_lines 中的每一项结合前后语境译为{target_desc}，并严格只输出 JSON 对象：\n"
                 '{"0": "第0项译文", "1": "第1项译文", ...}\n'
-                "绝不要输出 prev_context 或 next_context，绝不要合并或漏掉任何键名，译文中不要包含 [1.5s] 时长标签！"
+                "绝不要输出 prev_context 或 next_context，绝不要合并或漏掉任何键名，译文中不要包含 [1.5s] 时长标签！\n"
+                f"{_COMPLETE_TRANSLATION_PROMPT}"
             )
 
             batch_size = 18
-            missed_positions: list[int] = []
 
             for b_start in range(0, len(indices_to_translate), batch_size):
                 batch_indices = indices_to_translate[b_start : b_start + batch_size]
@@ -1478,82 +1578,64 @@ def translate_subtitles(
                         next_ctx.append(f"#{ni+1}: {n_src}")
 
                 target_payload: dict[str, str] = {}
+                sources: dict[str, str] = {}
                 for offset, r_idx in enumerate(batch_indices):
                     row = updated[r_idx]
                     dur_s = max(0.3, (int(row.get("end_ms", 2000)) - int(row.get("start_ms", 0))) / 1000.0)
-                    target_payload[str(offset)] = f"[{dur_s:.1f}s] {(row.get(src_field) or '').strip()}"
+                    key = str(offset)
+                    sources[key] = source_texts[b_start + offset]
+                    target_payload[key] = f"[{dur_s:.1f}s] {sources[key]}"
 
-                user_payload = {
-                    "prev_context_readonly": prev_ctx,
-                    "target_lines": target_payload,
-                    "next_context_readonly": next_ctx,
-                }
-
+                done = b_start + len(batch_indices)
+                pct = min(94, 22 + int(done / len(indices_to_translate) * 70))
                 if progress:
-                    pct = min(94, 22 + int(((b_start + len(batch_indices)) / max(1, len(indices_to_translate))) * 70))
                     progress(
-                        f"🧠 Agent 阶段 2/3：上下文滑动精翻 {min(len(indices_to_translate), b_start + len(batch_indices))} / {len(indices_to_translate)} 句…",
+                        f"🧠 Agent 阶段 2/3：上下文滑动精翻 {done} / {len(indices_to_translate)} 句…",
                         pct,
                     )
 
-                raw = _post_chat_completion(
-                    client,
-                    api_base=llm_base,
-                    api_key=llm_key or "ollama",
-                    model=llm_model,
-                    messages=[
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-                    ],
-                    temperature=0.25,
-                    json_mode=True,
-                )
-                parsed = _strip_reasoning_and_parse_json(raw)
-                # Handle case where model wraps inside {"target_lines": {...}} or {"translations": {...}}
-                if "0" not in parsed:
-                    for wrap_k in ("target_lines", "translations", "result", "data"):
-                        if isinstance(parsed.get(wrap_k), dict):
-                            parsed = parsed[wrap_k]
-                            break
+                def request(keys: list[str], retry: bool) -> str:
+                    if retry and progress:
+                        progress(f"正在补译当前批次的 {len(keys)} 句漏译台词…", pct)
+                    user_payload = {
+                        "prev_context_readonly": prev_ctx,
+                        "target_lines": {k: target_payload[k] for k in keys},
+                        "next_context_readonly": next_ctx,
+                    }
+                    prompt = sys_prompt + ("\n这是补译，只输出本次提供的键名。" if retry else "")
+                    return _post_chat_completion(
+                        client,
+                        api_base=llm_base,
+                        api_key=llm_key or "ollama",
+                        model=llm_model,
+                        messages=[
+                            {"role": "system", "content": prompt},
+                            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+                        ],
+                    )
 
-                for offset, r_idx in enumerate(batch_indices):
-                    raw_val = parsed.get(str(offset))
-                    val = "" if raw_val is None else str(raw_val).strip()
-                    polished = _polish_subtitle_output_line(val, to_lang, preset_id)
-                    if polished:
-                        updated[r_idx][dst_field] = polished
-                    else:
-                        missed_positions.append(r_idx)
-
-            # Stage 3: Self-check & focused retry on any missed lines!
-            if missed_positions:
-                if progress:
-                    progress(f"🔍 Agent 阶段 3/3：正在对 {len(missed_positions)} 句漏译项进行焦点重译审校…", 96)
-                for r_idx in missed_positions[:25]:
-                    try:
-                        retry_txt = translate_single_cue_with_context(
-                            updated, r_idx, direction=direction, config=effective_cfg
-                        )
-                        if retry_txt:
-                            updated[r_idx][dst_field] = retry_txt
-                    except Exception:
-                        pass
-
+                translated = _translate_indexed_with_retry(sources, request, to_lang, preset_id)
+                for key, value in translated.items():
+                    updated[batch_indices[int(key)]][dst_field] = value
+                translated_count += len(translated)
+    else:
         if progress:
-            progress("AI 影视翻译 Agent 精翻完成！", 100)
-        return updated
+            progress(f"准备翻译 {len(source_texts)} 句台词…", 15)
+        translated_list = translate_texts_list(
+            source_texts, direction=direction, config=effective_cfg, progress=progress
+        )
+        for idx, trans_text in zip(indices_to_translate, translated_list):
+            if trans_text:
+                updated[idx][dst_field] = trans_text
+                translated_count += 1
 
+    missing = len(indices_to_translate) - translated_count
+    if stats is not None:
+        stats.update(translated=translated_count, missing=missing)
     if progress:
-        progress(f"准备翻译 {len(source_texts)} 句台词…", 15)
-
-    translated_list = translate_texts_list(
-        source_texts, direction=direction, config=effective_cfg, progress=progress
-    )
-
-    for idx, trans_text in zip(indices_to_translate, translated_list):
-        updated[idx][dst_field] = _polish_subtitle_output_line(trans_text, to_lang, preset_id)
-
-    if progress:
-        progress("双语翻译全部完成！", 100)
+        message = f"已翻译 {translated_count} 句"
+        if missing:
+            message += f"，仍有 {missing} 句未收到完整译文"
+        progress(message, 100)
 
     return updated

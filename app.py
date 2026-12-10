@@ -47,7 +47,6 @@ from core.subtitles import (
     fix_overlapping_timestamps,
     fix_split_orphan_lines,
     format_us_drama_punctuation,
-    is_credits_or_watermark,
     load_subtitle_file,
     merge_internal_bilingual_lines,
     merge_two_subtitles,
@@ -672,6 +671,8 @@ class DesktopBridgeApi:
             out_txt = translate_single_cue_with_context(
                 subtitles, row_idx, direction=direction, config=trans_cfg
             )
+            if not out_txt:
+                return {"ok": False, "error": "未收到完整译文，请重试"}
             updated = [dict(x) for x in subtitles]
             if direction == "en_to_zh":
                 updated[row_idx]["zh"] = out_txt
@@ -687,7 +688,7 @@ class DesktopBridgeApi:
     ) -> dict[str, Any]:
         """
         One-click Foolproof Bilingual Subtitle Fixer Wizard:
-          - clean_sdh: Strip English SDH tags '(grunts)', '[sighs]' and remove empty noise rows
+          - clean_sdh: Strip sound effects and speaker labels, then remove empty SDH rows
           - orphan_mode: 'merge' (combine into 1 sentence) | 'ai_split' (split long sentence into 2 short cues) | 'none'
           - fix_overlaps: Clamp overlapping bottom timestamps
           - fill_missing_ai: AI-translate remaining untranslated single-language rows
@@ -715,13 +716,13 @@ class DesktopBridgeApi:
 
                 # 1. Clean SDH sound-effect tags first so '(grunts)' rows don't interfere with orphan pairing!
                 if options.get("clean_sdh", True):
-                    STATE.set_task(True, "正在清理听障音效与括号噪音 (SDH)…", 25)
+                    STATE.set_task(True, "正在清理音效提示与说话人标签…", 25)
                     work, sdh_st = clean_sdh_and_hearing_tags(
                         work, remove_empty_rows=True, clean_inline=True
                     )
                     if sdh_st["removed_rows"] or sdh_st["cleaned_inline"]:
                         summary_parts.append(
-                            f"清理音效空行 {sdh_st['removed_rows']} 条、行内括号 {sdh_st['cleaned_inline']} 处"
+                            f"清理纯标注 {sdh_st['removed_rows']} 行、行内标注 {sdh_st['cleaned_inline']} 行"
                         )
 
                 # 1.5 Split >=1.4s dual-speaker cues ('- A - B') & strip single-speaker orphan '-'
@@ -779,16 +780,8 @@ class DesktopBridgeApi:
                 # 4. Optional AI batch fill for remaining missing translations
                 if options.get("fill_missing_ai", False):
                     skip_foreign = bool(options.get("skip_foreign_notes", True))
-                    def _is_translatable_missing(r: dict[str, Any]) -> bool:
-                        if r.get("pos") in ("top", "top_right") or r.get("credit"):
-                            return False
-                        z = (r.get("zh") or "").strip()
-                        e = (r.get("en") or "").strip()
-                        if not (bool(z) ^ bool(e)):
-                            return False
-                        return not is_credits_or_watermark(z or e)
-
-                    before_missing = sum(1 for r in work if _is_translatable_missing(r))
+                    to_chinese: dict[str, int] = {}
+                    to_foreign: dict[str, int] = {}
                     STATE.set_task(True, "正在调用 AI 自动补全剩余缺失译文…", 72)
                     work = translate_subtitles(
                         work,
@@ -797,6 +790,7 @@ class DesktopBridgeApi:
                         config=trans_cfg,
                         progress=lambda msg, pct: STATE.set_task(True, msg, min(88, pct)),
                         skip_foreign_notes=skip_foreign,
+                        stats=to_chinese,
                     )
                     work = translate_subtitles(
                         work,
@@ -805,11 +799,14 @@ class DesktopBridgeApi:
                         config=trans_cfg,
                         progress=lambda msg, pct: STATE.set_task(True, msg, min(97, pct)),
                         skip_foreign_notes=skip_foreign,
+                        stats=to_foreign,
                     )
-                    after_missing = sum(1 for r in work if _is_translatable_missing(r))
-                    filled = max(0, before_missing - after_missing)
+                    filled = to_chinese["translated"] + to_foreign["translated"]
+                    missing = to_chinese["missing"] + to_foreign["missing"]
                     if filled > 0:
                         summary_parts.append(f"AI 补全漏译 {filled} 句")
+                    if missing:
+                        summary_parts.append(f"仍有 {missing} 句未收到完整译文")
 
                 msg = (
                     "一键精修完成：" + "，".join(summary_parts) + "！（可按 Ctrl+Z 撤销）"
@@ -1143,6 +1140,7 @@ class DesktopBridgeApi:
 
                 STATE.set_task(True, "正在启动 AI 双语助手…", 5)
                 subs = list(current_subtitles)
+                translation_stats: dict[str, int] = {}
 
                 if workflow_type in ("asr_and_translate", "asr_only"):
                     asr_cfg = {
@@ -1187,11 +1185,17 @@ class DesktopBridgeApi:
                         overwrite_existing=overwrite,
                         config=trans_cfg,
                         progress=lambda msg, pct: STATE.set_task(True, msg, pct),
+                        stats=translation_stats,
                     )
 
+                message = f"AI 处理完成，共 {len(subs)} 句字幕"
+                if translation_stats:
+                    message += f"，已翻译 {translation_stats['translated']} 句"
+                if translation_stats.get("missing"):
+                    message += f"，仍有 {translation_stats['missing']} 句未收到完整译文"
                 STATE.set_task(
                     False,
-                    f"AI 处理完成！共生成 {len(subs)} 句字幕",
+                    message,
                     100,
                     result={"subtitles": subs},
                 )
@@ -1225,7 +1229,10 @@ class DesktopBridgeApi:
                 config=_build_trans_cfg(settings),
             )
             target_field = "zh" if direction == "en_to_zh" else "en"
-            return {"ok": True, "translated": res[0].get(target_field, "")}
+            translated = res[0].get(target_field, "")
+            if not translated:
+                return {"ok": False, "error": "未收到完整译文，请重试"}
+            return {"ok": True, "translated": translated}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
