@@ -1,7 +1,7 @@
 /* Style tab: preset wall, layout controls, per-language type controls. */
 
 import { $, $$, byId, h, icon } from "./util.js";
-import { emit, historyMark, invalidate, on, pushHistory, registerDraw, state } from "./store.js";
+import { ASS_ORIGINAL_PRESET_ID, capture, emit, historyMark, invalidate, on, pushHistory, registerDraw, state } from "./store.js";
 import { bindSeg, makeFader, makeWell } from "./controls.js";
 import { confirmBox, toast, withBusy } from "./feedback.js";
 import { call } from "./bridge.js";
@@ -79,7 +79,12 @@ export function styleFromPreset(p) {
   }
   return s;
 }
-const activePreset = () => state.presets.find((p) => p.id === state.activePresetId);
+const originalPreset = () => state.assOriginalStyle && {
+  ...state.assOriginalStyle, id: ASS_ORIGINAL_PRESET_ID, name: "ASS 原始样式",
+};
+const activePreset = () => state.activePresetId === ASS_ORIGINAL_PRESET_ID
+  ? originalPreset()
+  : state.presets.find((p) => p.id === state.activePresetId);
 
 const stable = (o) =>
   o && typeof o === "object" && !Array.isArray(o)
@@ -95,7 +100,8 @@ export function applyStyle(style, presetId = null) {
   state.style = styleFromPreset(style);
   if (presetId !== null) state.activePresetId = presetId;
   else {
-    const match = state.presets.find((p) => stable(styleFromPreset(p)) === stable(state.style));
+    const original = originalPreset();
+    const match = [original, ...state.presets].find((p) => p && stable(styleFromPreset(p)) === stable(state.style));
     if (match) state.activePresetId = match.id;
   }
   syncControls();
@@ -256,6 +262,9 @@ function paintPresetState() {
   byId("presetNow").textContent = cue ? (matched?.name || (cue.style_override ? "本句自定义样式" : "沿用全局样式")) : name;
   byId("presetModified").hidden = Boolean(cue) || !mod;
   byId("btnStyleReset").hidden = Boolean(cue) || !mod;
+  const original = byId("btnAssOriginalStyle");
+  original.hidden = Boolean(cue) || !state.assOriginalStyle || !state.subtitles.length;
+  original.setAttribute("aria-pressed", String(state.activePresetId === ASS_ORIGINAL_PRESET_ID && !mod));
   byId("footPreset").textContent = mod ? `${name}（已调整）` : name;
 }
 
@@ -488,6 +497,14 @@ export function initStyles() {
     if (!p) return;
     applyStyle(p, p.id);
     state.dirty = true;
+  });
+  byId("btnAssOriginalStyle").addEventListener("click", () => {
+    const preset = originalPreset();
+    if (!preset || !state.subtitles.length || scopedCue()) return;
+    if (state.activePresetId === preset.id && !isModified()) return;
+    pushHistory("应用 ASS 原始样式", capture({ includeStyle: true }));
+    applyStyle(preset, preset.id);
+    toast("已应用 ASS 原始样式，可按 Ctrl+Z 撤销", { type: "success" });
   });
 
   const save = byId("btnSavePreset");

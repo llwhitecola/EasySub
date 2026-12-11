@@ -300,6 +300,7 @@
                 <button class="btn btn-sm btn-lyrics-open" id="btnOpenLyrics" type="button" data-tip="打开歌词特效工坊：16 套导演美学包、四角渐变色板、叙事动效与美学手册"><svg class="i"><use href="#i-music"/></svg>歌词特效工坊</button>
                 <button class="btn btn-ghost btn-sm" id="btnStyleReset" type="button" hidden data-tip="恢复成模板原来的样子"><svg class="i"><use href="#i-reset"/></svg>还原</button>
               </header>
+              <button class="btn btn-sm ass-original-style" id="btnAssOriginalStyle" type="button" hidden aria-pressed="false" data-tip="从源 ASS 套用最常用的中外字体、配色、描边和双语位置"><svg class="i"><use href="#i-reset"/></svg>ASS 原始样式</button>
               <div class="preset-grid" id="presetGrid" role="radiogroup" aria-label="双语模板"></div>
               <div class="preset-save" id="presetSave">
                 <input class="field field-sm" id="inpPresetName" type="text" maxlength="24" placeholder="给当前样式起个名字" />
@@ -457,8 +458,20 @@
           <div class="wfs" id="aiWorkflows" role="radiogroup" aria-label="任务">
             <div class="wf" role="radio" tabindex="0" aria-checked="true" data-value="asr_and_translate"><svg class="i"><use href="#i-spark"/></svg><b>听写并翻译</b><small>识别人声、打好时间轴，直接生成双语</small></div>
             <div class="wf" role="radio" tabindex="0" aria-checked="false" data-value="translate_only"><svg class="i"><use href="#i-translate"/></svg><b>只翻译</b><small>已有一种语言，批量补全另一种</small></div>
+            <div class="wf" role="radio" tabindex="0" aria-checked="false" data-value="translate_season"><svg class="i"><use href="#i-translate"/></svg><b>整季翻译</b><small>按集号逐集生成双语字幕</small></div>
             <div class="wf" role="radio" tabindex="0" aria-checked="false" data-value="asr_only"><svg class="i"><use href="#i-mic"/></svg><b>只听写</b><small>生成带时间轴的原声字幕，暂不翻译</small></div>
           </div>
+
+          <section class="box" id="secSeason" hidden>
+            <div class="box-head"><h4>本季字幕</h4><span class="hint" id="seasonCount" role="status"></span></div>
+            <div class="season-actions">
+              <button class="btn" type="button" id="btnPickSeason">多选本季字幕</button>
+              <button class="btn" type="button" id="btnSeasonOutput" disabled>选择输出文件夹</button>
+              <span class="hint" id="seasonOutput"></span>
+            </div>
+            <p class="hint">支持 SRT、ASS、SSA 和 VTT。逐集另存为双语 SRT，已有成品会跳过。</p>
+            <ol class="season-files" id="seasonFiles" aria-label="字幕翻译顺序" hidden></ol>
+          </section>
 
           <section class="box" id="secAsr">
             <h4>语音识别</h4>
@@ -514,8 +527,9 @@
               <label class="lbl"><span>影片背景（选填，翻译更准）</span><input class="field" id="aiContext" type="text" spellcheck="false" placeholder="例如：《沙丘2》，保罗与弗雷曼人对抗哈克南家族" /></label>
               <label class="lbl"><span>人名与专有名词（选填，逗号分隔）</span><input class="field" id="aiGlossary" type="text" spellcheck="false" placeholder="フリーレン=芙莉莲, 도현=道贤, Spice=香料" /></label>
             </div>
-            <div class="agent tmdb-panel">
-              <div class="box-head"><h4>TMDB 影视背景</h4><label class="switch"><input id="aiTmdbAutoMatch" type="checkbox" checked /><span>打开文件时自动匹配</span></label></div>
+            <div class="agent tmdb-panel" id="secTmdb">
+              <div class="box-head"><h4 id="tmdbHeading">TMDB 影视背景</h4><label class="switch"><input id="aiTmdbAutoMatch" type="checkbox" checked /><span>打开文件时自动匹配</span></label></div>
+              <label class="lbl tmdb-season" id="tmdbSeasonRow" hidden><span>季号</span><input class="field" id="tmdbSeason" type="number" min="0" max="999" step="1" value="1" /></label>
               <div class="tmdb-input-row">
                 <input class="field" id="tmdbQuery" type="search" aria-label="搜索 TMDB 片名" placeholder="搜索片名，可加年份或季集号" />
                 <button class="btn" id="btnTmdbSearch" type="button">搜索 TMDB</button>
@@ -540,7 +554,7 @@
             </div>
           </section>
         </div>
-        <div class="progress" id="aiProgress" hidden><div id="aiDial"></div><p></p></div>
+        <div class="progress" id="aiProgress" hidden><div id="aiDial"></div><p></p><button class="btn btn-sm season-stop" type="button" id="btnStopSeason" hidden>本集完成后停止</button></div>
       </div>
       <footer class="sheet-foot"><span class="foot-hint"><span id="aiHint"></span><em class="saved" id="aiSaved">配置会自动保存在本机</em></span><button class="btn btn-ghost" type="button" data-close>关闭</button><button class="btn btn-lg" type="button" id="btnSaveAi" data-tip="只保存 API Key、人设与术语，不执行生成">保存配置</button><button class="btn btn-primary btn-lg" type="button" id="btnAiRun" data-autofocus><svg class="i"><use href="#i-spark"/></svg><span>开始生成</span></button></footer>
     </div>

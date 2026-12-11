@@ -1,0 +1,179 @@
+"""Prepare, translate, and save an ordered season of timed subtitle files."""
+
+from __future__ import annotations
+
+import os
+import re
+import tempfile
+import unicodedata
+from collections.abc import Callable
+from pathlib import Path
+from threading import Event
+from typing import Any
+
+from core.subtitles import export_srt, load_subtitle_file
+from core.tmdb import parse_media_name
+
+
+SEASON_SUBTITLE_EXTS = (".srt", ".ass", ".ssa", ".vtt")
+_EPISODE_ONLY = re.compile(
+    r"(?<![a-z0-9])e(?:p(?:isode)?)?[ ._-]*(\d{1,4})(?!\d)|第\s*(\d{1,4})\s*[集话話回]"
+    r"|(?:^|\s+-\s+)(\d{1,3})(?:v\d+)?(?=$|[ ._\[(])",
+    re.IGNORECASE,
+)
+
+
+def _natural_name(name: str) -> tuple:
+    return tuple(int(part) if i % 2 else part for i, part in enumerate(re.split(r"(\d+)", name.casefold())))
+
+
+def prepare_season_batch(paths: list[str]) -> dict[str, Any]:
+    files = []
+    seen_paths = set()
+    seen_stems = set()
+    seasons = set()
+    titles = {}
+    for raw in paths:
+        path = Path(raw).resolve()
+        if path.suffix.lower() not in SEASON_SUBTITLE_EXTS:
+            raise ValueError(f"{path.name} 的格式不受支持，请选择 SRT、ASS、SSA 或 VTT。")
+        path_key = os.path.normcase(str(path))
+        if path_key in seen_paths:
+            continue
+        if path.stem.casefold() in seen_stems:
+            raise ValueError(f"多份字幕的文件主名相同（{path.stem}），请每集只选择一份。")
+        seen_paths.add(path_key)
+        seen_stems.add(path.stem.casefold())
+
+        info = parse_media_name(path.name)
+        episode = info["episode"]
+        if info["season"] is not None:
+            seasons.add(info["season"])
+        else:
+            stem = unicodedata.normalize("NFKC", path.stem)
+            stem = re.sub(r"^(?:\s*\[[^]]+\])+\s*", "", stem)
+            match = _EPISODE_ONLY.search(stem)
+            if match:
+                episode = int(next(part for part in match.groups() if part is not None))
+                info = parse_media_name(stem[:match.start()] + ".srt")
+
+        title = info["title"]
+        if title and episode is not None:
+            key = "".join(char for char in title.casefold() if char.isalnum())
+            if key:
+                query = f"{title} ({info['year']})" if info["year"] else title
+                titles.setdefault(key, query)
+        files.append({"path": str(path), "name": path.name, "episode": episode, "multiple": info["multiple"]})
+
+    if not files:
+        raise ValueError("请先选择要翻译的字幕。")
+    if len(seasons) > 1:
+        raise ValueError("文件名包含不同的季号，请每次选择同一季的字幕。")
+    files.sort(key=lambda item: (
+        item["episode"] is None, item["episode"] or 0, _natural_name(item["name"]), item["path"],
+    ))
+    return {
+        "files": files,
+        "season": next(iter(seasons), None),
+        "lookup_name": next(iter(titles.values())) if len(titles) == 1 else "",
+        "output_dir": str(Path(files[0]["path"]).parent),
+    }
+
+
+def _write_new_subtitle(path: Path, content: str, *, keep_both: bool) -> Path:
+    """Publish only a complete file and leave existing paths untouched."""
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8-sig", suffix=".tmp", dir=path.parent, delete=False,
+        ) as handle:
+            temp_path = Path(handle.name)
+            handle.write(content)
+        destination = path
+        attempt = 1
+        while True:
+            try:
+                if os.name == "nt":
+                    temp_path.rename(destination)
+                else:
+                    os.link(temp_path, destination)
+                return destination
+            except FileExistsError:
+                if not keep_both:
+                    raise
+                attempt += 1
+                destination = path.with_stem(f"{path.stem}.{attempt}")
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def translate_season(
+    files: list[dict[str, Any]],
+    output_dir: Path,
+    *,
+    direction: str,
+    overwrite: bool,
+    metadata: dict[str, Any],
+    config_for: Callable[[dict[str, Any]], dict[str, Any]],
+    progress: Callable[[str, int], None],
+    stop: Event,
+) -> dict[str, Any]:
+    from core.media_ai import translate_subtitles
+
+    episodes = metadata.get("episodes") or {}
+    shared = {key: value for key, value in metadata.items() if key != "episodes"}
+    source_field = "en" if direction == "en_to_zh" else "zh"
+    source_label = "外语" if source_field == "en" else "中文"
+    results = []
+    for index, item in enumerate(files):
+        if stop.is_set():
+            break
+        path = Path(item["path"])
+        dest = output_dir / f"{path.stem}.双语.srt"
+        row = {"path": item["path"], "name": item["name"]}
+        results.append(row)
+
+        def report(message: str, percent: int) -> None:
+            overall = 4 + int(95 * (index + max(0, min(percent, 100)) / 100) / len(files))
+            progress(f"{index + 1}/{len(files)} · {path.name} · {message}", overall)
+
+        report("读取字幕", 0)
+        if dest.is_file():
+            row.update(status="skipped", output=str(dest))
+            continue
+        try:
+            subtitles = load_subtitle_file(path)
+            if not subtitles:
+                raise ValueError("没有读取到带时间轴的字幕。")
+            if not any((cue.get(source_field) or "").strip() for cue in subtitles):
+                raise ValueError(f"没有识别到{source_label}原文，请检查翻译方向和字幕语种。")
+        except (OSError, ValueError) as exc:
+            row.update(status="failed", error=str(exc))
+            continue
+
+        episode = None if item["multiple"] else item["episode"]
+        context = {**shared, "episode": episode, **episodes.get(str(episode), {})}
+        stats: dict[str, int] = {}
+        try:
+            translated = translate_subtitles(
+                subtitles, direction=direction, overwrite_existing=overwrite,
+                config=config_for(context), progress=report, stats=stats,
+            )
+        except Exception as exc:
+            # The remaining files use the same provider and configuration.
+            row.update(status="failed", error=str(exc))
+            break
+
+        missing = stats["missing"]
+        if missing:
+            dest = dest.with_stem(f"{dest.stem}.待补译")
+        try:
+            saved = _write_new_subtitle(dest, export_srt(translated), keep_both=bool(missing))
+            row.update(status="partial" if missing else "done", output=str(saved), **stats)
+        except FileExistsError:
+            row.update(status="skipped", output=str(dest))
+        except (OSError, ValueError) as exc:
+            row.update(status="failed", error=str(exc))
+
+    return {"files": results, "total": len(files), "stopped": stop.is_set()}

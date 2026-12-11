@@ -3,6 +3,8 @@
 import { isMotion, normalizeMotion } from "./motion-path.js";
 import { normalizeCueStyle } from "./cue-style.js";
 
+export const ASS_ORIGINAL_PRESET_ID = "ass_original";
+
 export const DEMO_SUBTITLES = [
   { id: 1, start_ms: 600, end_ms: 3800, zh: "以前做双语字幕总要记一堆复杂代码", en: "Making bilingual subs used to mean complex tags" },
   { id: 2, start_ms: 4200, end_ms: 7800, zh: "现在点一下右侧卡片 就能切换电影级双语样式", en: "Now one click switches to cinema-grade bilingual styles" },
@@ -71,6 +73,7 @@ export const state = {
   // style
   presets: [],
   activePresetId: "us_drama_default",
+  assOriginalStyle: null,
   langMode: "bilingual",
   style: structuredClone(DEFAULT_STYLE),
 
@@ -258,6 +261,7 @@ export const capture = ({ includeStyle = false } = {}) =>
     sel: state.selectedIdx,
     demo: state.isDemo,
     sourceName: state.subtitleFileName,
+    assOriginalStyle: state.assOriginalStyle,
     ...(includeStyle ? { style: state.style, presetId: state.activePresetId } : {}),
   });
 
@@ -281,6 +285,7 @@ function restore(snapshot) {
   const data = JSON.parse(snapshot);
   state.subtitles = data.subs;
   state.isDemo = Boolean(data.demo);
+  state.assOriginalStyle = data.assOriginalStyle ?? null;
   setSubtitleSource(data.sourceName || "");
   state.selectedIdx = Math.max(0, Math.min(data.sel, state.subtitles.length - 1));
   if (data.style) {
@@ -336,9 +341,14 @@ function setSubtitleSource(name) {
   emit("subtitle-source", name);
 }
 
-export function replaceCues(list, label, { select = 0, sourceName = state.subtitleFileName, includeStyle = false } = {}) {
-  pushHistory(label, capture({ includeStyle }));
+export function replaceCues(list, label, {
+  select = 0, sourceName = state.subtitleFileName, includeStyle = false, assOriginalStyle = state.assOriginalStyle,
+} = {}) {
+  const resetSourcePreset = assOriginalStyle !== state.assOriginalStyle && state.activePresetId === ASS_ORIGINAL_PRESET_ID;
+  pushHistory(label, capture({ includeStyle: includeStyle || resetSourcePreset }));
   state.subtitles = normalizeCues(list);
+  state.assOriginalStyle = assOriginalStyle;
+  if (resetSourcePreset) state.activePresetId = "";
   setSubtitleSource(sourceName);
   state.selectedIdx = Math.max(0, Math.min(select, state.subtitles.length - 1));
   syncDuration();

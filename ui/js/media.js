@@ -78,7 +78,7 @@ export async function loadVideo(path, { keepCues = false } = {}) {
       const sub = await call("load_subtitle_by_path", res.matching_subtitle_path, "replace", "auto", "time", []);
       if (media !== state.mediaId) return false;
       if (sub.ok && sub.subtitles?.length) {
-        replaceCues(sub.subtitles, "载入同名字幕");
+        replaceImportedCues(sub, "载入同名字幕");
         toast(`已载入影片和同名字幕 ${sub.file_name}（${sub.count} 句）`, { type: "success", action: undoAction() });
         return true;
       }
@@ -111,6 +111,15 @@ export async function loadSubtitleFile(path) {
   return applyLoadedSubtitles(res);
 }
 
+function replaceImportedCues(res, label) {
+  replaceCues(res.subtitles, label, {
+    sourceName: res.file_name || "",
+    includeStyle: Boolean(res.style),
+    assOriginalStyle: res.ass_original_style ?? null,
+  });
+  if (res.style) applyStyle(res.style);
+}
+
 export function applyLoadedSubtitles(res) {
   if (!res.ok) {
     if (res.error) toast(res.error, { type: "error" });
@@ -120,8 +129,7 @@ export function applyLoadedSubtitles(res) {
     toast(`${res.file_name || "这个文件"} 里没有识别到字幕`, { type: "error" });
     return false;
   }
-  replaceCues(res.subtitles, "导入字幕", { sourceName: res.file_name || "", includeStyle: Boolean(res.style) });
-  if (res.style) applyStyle(res.style);
+  replaceImportedCues(res, "导入字幕");
   if (!isPlaying()) seekTo(state.subtitles[0].start_ms + 20);
   toast(`已导入 ${res.file_name}（${res.count} 句）${res.style ? "，并恢复了工程样式" : ""}`, { type: "success", action: undoAction() });
   return true;

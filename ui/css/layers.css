@@ -52,7 +52,8 @@
 .report { max-height: 210px; padding: 13px 16px; overflow: auto; border-radius: var(--r-l); background: var(--inset); font: 12.5px/1.75 var(--font-ui); white-space: pre-wrap; user-select: text; color: var(--tx-2); }
 
 /* ---------- AI ---------- */
-.wfs { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.wfs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 640px) { .wfs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .wf { display: flex; flex-direction: column; gap: 4px; padding: 17px; border-radius: var(--r-xl); cursor: pointer; border: 1px solid var(--line); background: var(--btn); box-shadow: var(--shadow-btn); transition: background var(--t-1), border-color var(--t-2), box-shadow var(--t-2), transform var(--t-2) var(--spring); }
 .wf:hover { background: var(--hover); }
 .wf:active { transform: scale(0.985); }
@@ -166,6 +167,14 @@
 .agent-row .switch { min-height: 36px; white-space: normal; line-height: 1.45; }
 .lbl-row { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
 .tmdb-input-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.tmdb-season { max-width: 110px; }
+.season-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#seasonOutput { overflow-wrap: anywhere; user-select: text; }
+.season-files { max-height: 196px; overflow-y: auto; margin: 0; padding: 0 10px 0 30px; }
+.season-files li { padding: 6px 0; overflow-wrap: anywhere; }
+.season-files li + li { border-top: 1px solid var(--line); }
+.season-files small { display: block; color: var(--tx-2); }
+.season-stop { flex: none; margin-left: auto; }
 .tmdb-match { gap: 6px; overflow-wrap: anywhere; }
 .tmdb-match p { margin: 0; }
 .tmdb-sources, .tmdb-attribution { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }

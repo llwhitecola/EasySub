@@ -1,7 +1,7 @@
 /* EasySub Studio: boot order and wiring. */
 
 import { $, $$, byId } from "./util.js";
-import { DEFAULT_STYLE, capture, emit, invalidate, normalizeCues, pushHistory, state, syncDuration } from "./store.js";
+import { DEFAULT_STYLE, capture, emit, invalidate, pushHistory, replaceCues, state } from "./store.js";
 import { initMenus, initModals, initTooltips, toast, withBusy } from "./feedback.js";
 import { call, callQuiet, whenReady } from "./bridge.js";
 import { initPlayer } from "./player.js";
@@ -115,17 +115,16 @@ function offerDraft(meta) {
     const { draft } = res;
     const hasStyle = Boolean(draft.style);
     const hasSubs = Boolean(draft.subtitles?.length);
-    if (hasSubs || hasStyle) {
-      pushHistory("恢复草稿", capture({ includeStyle: hasStyle }));
-      if (hasStyle) applyStyle(draft.style);
-      if (hasSubs) {
-        state.subtitles = normalizeCues(draft.subtitles);
-        state.selectedIdx = 0;
-        syncDuration();
-        emit("cues", { bulk: true });
-        emit("select", { idx: 0 });
-      }
+    if (hasSubs) {
+      replaceCues(draft.subtitles, "恢复草稿", {
+        includeStyle: hasStyle,
+        sourceName: draft.subtitle_file_name || "",
+        assOriginalStyle: draft.ass_original_style ?? null,
+      });
+    } else if (hasStyle) {
+      pushHistory("恢复草稿", capture({ includeStyle: true }));
     }
+    if (hasStyle) applyStyle(draft.style);
     toast(`已恢复上次草稿，共 ${state.subtitles.length} 句`, { type: "success" });
     if (draft.video_path) await loadVideo(draft.video_path, { keepCues: true });
   };
@@ -137,7 +136,9 @@ function startAutosave() {
     state.dirty = false;
     const res = await callQuiet("save_autosave_draft", {
       video_name: state.videoName,
+      subtitle_file_name: state.subtitleFileName,
       style: state.style,
+      ass_original_style: state.assOriginalStyle,
       subtitles: state.subtitles,
     });
     if (res.ok) {

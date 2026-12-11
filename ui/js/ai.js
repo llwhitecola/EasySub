@@ -1,15 +1,18 @@
 /* AI dialog: Whisper dictation, free translation, and the film-translation agent. */
 
-import { $, $$, byId, debounce } from "./util.js";
+import { $, $$, byId, debounce, h } from "./util.js";
 import { state } from "./store.js";
 import { closeModal, onModalClose, openModal, toast, withBusy } from "./feedback.js";
 import { call, callQuiet } from "./bridge.js";
 import { bindSeg } from "./controls.js";
 import { applyTaskResult, followTask, jobMark, taskRunning } from "./tasks.js";
-import { filmMetadataForTranslation, initTmdb } from "./tmdb.js";
+import { filmMetadataForTranslation, initTmdb, setTmdbSeason } from "./tmdb.js";
 
 let workflow = "asr_and_translate";
 let presetPrompts = null;
+let seasonBatch = { files: [] };
+let seasonOutput = "";
+let startingSeason = false;
 
 /* settings key → [control id, default] */
 const FIELDS = {
@@ -80,25 +83,36 @@ const persistSoon = debounce(() => persistNow(), 450);
 
 /* ---------- what is visible ---------- */
 function syncVisibility() {
-  const asr = workflow !== "translate_only";
+  const season = workflow === "translate_season";
+  const asr = workflow === "asr_and_translate" || workflow === "asr_only";
   const trans = workflow !== "asr_only";
   byId("secAsr").hidden = !asr;
+  byId("secSeason").hidden = !season;
   byId("secTrans").hidden = !trans;
   byId("wrapLocalModel").hidden = byId("aiAsrEngine").value !== "local";
   byId("wrapAsrApi").hidden = byId("aiAsrEngine").value !== "api";
   const llm = byId("aiTransProvider").value === "llm";
   byId("wrapLlm").hidden = !llm;
+  byId("secTmdb").hidden = season && !llm;
+  setTmdbSeason(season ? seasonBatch : null, season && llm);
   const base = byId("aiLlmBase").value.trim();
   for (const b of $$("#provChips [data-base]")) b.setAttribute("aria-pressed", String(llm && b.dataset.base === base));
 
   const hint = byId("aiHint");
-  if (asr && !state.mediaLoaded) hint.textContent = "需要先打开一个视频或音频文件。";
+  if (season) hint.textContent = seasonBatch.files.length ? "" : "先多选本季的字幕文件。";
+  else if (asr && !state.mediaLoaded) hint.textContent = "需要先打开一个视频或音频文件。";
   else if (!asr && !state.subtitles.length) hint.textContent = "需要先有一份中文或外语字幕。";
   else if (asr && state.subtitles.length && !state.isDemo) hint.textContent = `会替换当前的 ${state.subtitles.length} 句字幕，完成后可以撤销。`;
   else hint.textContent = "";
+  if (!byId("aiForm").inert) {
+    const btn = byId("btnAiRun");
+    btn.disabled = season && !seasonBatch.files.length;
+    $("span", btn).textContent = season ? "开始整季翻译" : "开始生成";
+  }
 }
 
 function setWorkflow(value) {
+  if (workflow !== value) byId("aiProgress").hidden = true;
   workflow = value;
   for (const c of $$("#aiWorkflows .wf")) c.setAttribute("aria-checked", String(c.dataset.value === value));
   syncVisibility();
@@ -107,8 +121,8 @@ function setWorkflow(value) {
 let aiCloseTimer = 0;
 
 export function openAi(wf) {
-  if (wf) setWorkflow(wf);
-  if (!taskRunning()) {
+  if (wf && !taskRunning() && !startingSeason) setWorkflow(wf);
+  if (!taskRunning() && !startingSeason) {
     clearTimeout(aiCloseTimer);
     byId("aiProgress").hidden = true;
   }
@@ -171,9 +185,100 @@ async function testConnection(btn) {
   });
 }
 
+/* ---------- season queue ---------- */
+function paintSeasonFiles(result = null) {
+  const list = byId("seasonFiles");
+  const results = new Map((result?.files || []).map((item) => [item.path, item]));
+  const files = seasonBatch.files;
+  byId("seasonCount").textContent = files.length ? files.length + " 个文件" : "";
+  byId("btnSeasonOutput").disabled = !files.length;
+  byId("seasonOutput").textContent = seasonOutput;
+  list.hidden = !files.length;
+  list.replaceChildren(...files.map((file) => {
+    const row = results.get(file.path);
+    const messages = {
+      done: "已保存 · " + (row?.translated ?? 0) + " 句译文",
+      partial: "待补译 · " + (row?.missing ?? 0) + " 句未收到完整译文",
+      skipped: "已跳过 · 目标文件已存在",
+      failed: row?.error || "处理失败",
+    };
+    const message = row ? messages[row.status] : result ? "未处理" : "";
+    return h("li", {}, h("strong", {}, file.name),
+      message && h("small", { title: row?.output }, message + (row?.output ? " · " + row.output : "")));
+  }));
+}
+
+async function pickSeason(btn) {
+  return withBusy(btn, async () => {
+    const result = await call("pick_season_subtitles");
+    if (!result.ok) {
+      if (result.error) toast(result.error, { type: "error" });
+      return;
+    }
+    seasonBatch = result;
+    seasonOutput = result.output_dir;
+    byId("aiProgress").hidden = true;
+    paintSeasonFiles();
+    syncVisibility();
+  });
+}
+
+async function pickSeasonOutput(btn) {
+  return withBusy(btn, async () => {
+    const batch = seasonBatch;
+    const result = await call("pick_season_output_dir", seasonOutput);
+    if (result.ok && batch === seasonBatch) {
+      seasonOutput = result.directory;
+      byId("seasonOutput").textContent = seasonOutput;
+    } else if (result.error) {
+      toast(result.error, { type: "error" });
+    }
+  });
+}
+
+async function runSeason() {
+  if (!seasonBatch.files.length) return;
+  const settings = collectSettings();
+  startingSeason = true;
+  setRunning(true);
+  let result;
+  try {
+    const filmMetadata = settings.trans_provider === "llm" ? await filmMetadataForTranslation() : null;
+    result = await call("start_season_translation", seasonBatch.files.map((file) => file.path), seasonOutput, {
+      settings,
+      direction: byId("aiTransDir").dataset.value || "en_to_zh",
+      overwrite: byId("aiOverwrite").checked,
+      film_metadata: filmMetadata,
+    });
+  } catch (error) {
+    result = { error: String(error?.message || error) };
+  } finally {
+    startingSeason = false;
+  }
+  if (!result?.ok) {
+    setRunning(false);
+    return toast(result?.error || "没能启动整季翻译", { type: "error" });
+  }
+  clearTimeout(aiCloseTimer);
+  paintSeasonFiles();
+  followTask({
+    label: "AI",
+    modal: "modalAi",
+    box: byId("aiProgress"),
+    onStart: () => setRunning(true, true),
+    onEnd: () => setRunning(false),
+    onDone: (status) => {
+      if (!status.result) return;
+      paintSeasonFiles(status.result);
+      toast(status.message, { action: { label: "查看队列", run: () => openAi("translate_season") }, ms: 7000 });
+    },
+  });
+}
+
 /* ---------- run ---------- */
 async function run(btn) {
   if (taskRunning()) return toast("已有任务在运行，请等它完成");
+  if (workflow === "translate_season") return withBusy(btn, runSeason);
   return withBusy(btn, async () => {
     const mark = jobMark();
     const settings = collectSettings();
@@ -222,11 +327,16 @@ async function run(btn) {
   });
 }
 
-function setRunning(on) {
+function setRunning(on, season = false) {
   byId("aiForm").inert = on;
   const btn = byId("btnAiRun");
   btn.disabled = on;
-  $("span", btn).textContent = on ? "正在处理…" : "开始生成";
+  if (on) $("span", btn).textContent = "正在处理…";
+  else syncVisibility();
+  const stop = byId("btnStopSeason");
+  stop.hidden = !on || !season;
+  stop.disabled = false;
+  stop.textContent = "本集完成后停止";
 }
 
 export function initAi() {
@@ -273,6 +383,15 @@ export function initAi() {
   byId("btnTestLlm").addEventListener("click", (e) => testConnection(e.currentTarget));
   byId("btnSaveAi").addEventListener("click", () => persistNow({ tell: true }));
   byId("btnAiRun").addEventListener("click", (e) => run(e.currentTarget));
+  byId("btnPickSeason").addEventListener("click", (e) => pickSeason(e.currentTarget));
+  byId("btnSeasonOutput").addEventListener("click", (e) => pickSeasonOutput(e.currentTarget));
+  byId("btnStopSeason").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    const result = await call("stop_season_translation");
+    if (result.ok) btn.textContent = "本集完成后将停止";
+    else if (!btn.hidden) btn.disabled = false;
+  });
   // Closing the dialog right after typing must not lose the last keystrokes.
   onModalClose("modalAi", () => persistNow());
   for (const b of $$("[data-reveal]")) {

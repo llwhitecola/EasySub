@@ -53,7 +53,8 @@ async function doExport(fmt, btn) {
   return withBusy(btn, async () => {
     if (!state.subtitles.length) return toast("还没有字幕可以导出");
     const ink = fmt === "ass" ? collectInk() : null;
-    const res = await call("export_subtitle_dialog", fmt, fmt === "project" ? "bilingual" : lang, state.subtitles, state.style, state.videoStem, ink);
+    const original = fmt === "project" ? state.assOriginalStyle : null;
+    const res = await call("export_subtitle_dialog", fmt, fmt === "project" ? "bilingual" : lang, state.subtitles, state.style, state.videoStem, ink, original);
     if (res.ok) {
       closeModal("modalExport");
       celebrate();

@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from core.subtitles import DEFAULT_PRESETS, export_ass  # noqa: E402
+from core.subtitles import DEFAULT_PRESETS, export_ass, parse_ass  # noqa: E402
 
 ZH = "这是一句中文测试台词"
 EN = "This is an English test line"
@@ -141,6 +141,44 @@ def check_classic_bluray(style: dict) -> bool:
     return ok
 
 
+def check_original_ass_style() -> bool:
+    source = r"""[Script Info]
+PlayResX: 960
+PlayResY: 540
+YCbCr Matrix: TV.709
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Unused,Tahoma,50,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,0,2,8,8,20,1
+Style: CHS,Microsoft YaHei,24,&H00AAEEFF,&H000000FF,&H00202020,&H80123456,-1,0,0,0,90,100,0,0,1,1.5,1,2,10,12,12,1
+Style: ENG,Arial,18,&H004488CC,&H000000FF,&H00000000,&H00000000,0,-1,0,0,100,100,0,0,1,1,0,2,10,10,42,1
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 1,0:00:01.00,0:00:03.50,ENG,,0,0,65,,This is an example.
+Dialogue: 0,0:00:01.00,0:00:03.50,CHS,,15,0,0,,{\blur0.55}这是一个例子
+"""
+    original = {}
+    cues = parse_ass(source, original_style=original)
+    assert cues == parse_ass(source) and len(cues) == 1
+    assert original["order"] == "en_top" and original["margin_v"] == 24
+    assert original["line_gap_mode"] == "ass_margin" and original["line_gap"] == 106
+    assert original["blur"] == 1.1 and original["ycbcr_matrix"] == "TV.709"
+    assert original["zh"]["font"] == "Microsoft YaHei" and original["zh"]["size"] == 48
+    assert original["zh"]["color"] == "#FFEEAA" and original["zh"]["outline"] == 3
+    assert original["zh"]["margin_l"] == 30 and original["zh"]["bold"]
+    assert original["en"]["font"] == "Arial" and original["en"]["italic"]
+    exported = export_ass(cues, original)
+    assert {event["style"]: event["margin_v"] for event in events(exported)} == {"ENG": 130, "CHS": 24}
+
+    inline = source.split("Dialogue:", 1)[0] + (
+        r"Dialogue: 0,0:00:01.00,0:00:03.50,ENG,,0,0,0,,Hello there\N{\rCHS}你好"
+    )
+    inline_style = {}
+    assert len(parse_ass(inline, original_style=inline_style)) == 1
+    assert inline_style["zh"]["font"] == "Microsoft YaHei" and inline_style["en"]["font"] == "Arial"
+    print("通过  导入 ASS 原始字体、配色和双语边距并导回 ASS")
+    return True
+
+
 def main() -> int:
     results = []
 
@@ -180,6 +218,7 @@ def main() -> int:
     results.append(check_fallback("无预览提示 · 中文在上", copy.deepcopy(DEFAULT_PRESETS[0]), cue("你好", "Hi"), "zh_top"))
     results.append(check_fallback("无预览提示 · 英文在上", copy.deepcopy(en_top_style), cue("你好", "Hi"), "en_top"))
 
+    results.append(check_original_ass_style())
     ok = sum(results)
     print(f"\n{ok}/{len(results)} 项通过")
     return 0 if ok == len(results) else 1

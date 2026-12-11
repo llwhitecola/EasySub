@@ -9,15 +9,19 @@ let request = 0;
 let pending = null;
 let metadata = null;
 let candidates = [];
+let editorSource = "";
+let seasonBatch = null;
+let seasonEnabled = false;
 
 function status(text) {
   byId("tmdbStatus").textContent = text;
 }
 
 function label(item) {
-  const episode = Number.isInteger(item.episode) ? `S${String(item.season).padStart(2, "0")}E${String(item.episode).padStart(2, "0")}` : "";
+  const season = Number.isInteger(item.season) ? `S${String(item.season).padStart(2, "0")}` : "";
+  const episode = Number.isInteger(item.episode) ? `${season}E${String(item.episode).padStart(2, "0")}` : season;
   const original = item.original_title && item.original_title !== item.title ? item.original_title : "";
-  return [item.title, original, item.year, episode, item.episode_title].filter(Boolean).join(" · ");
+  return [item.title, original, item.year, episode, item.episode_title || item.season_title].filter(Boolean).join(" · ");
 }
 
 function paintCandidates(items) {
@@ -36,13 +40,13 @@ function paintMetadata(item) {
   byId("tmdbMatch").hidden = !item;
   if (!item) return;
   byId("tmdbTitle").textContent = label(item);
-  byId("tmdbOverview").textContent = item.episode_overview || item.overview || "暂无梗概";
+  byId("tmdbOverview").textContent = item.episode_overview || item.season_overview || item.overview || "暂无梗概";
   byId("tmdbRoles").textContent = (item.roles || []).map((role) => role.character).join("、");
   byId("tmdbRoles").hidden = !byId("tmdbRoles").textContent;
   const sources = byId("tmdbSources");
   sources.replaceChildren();
   const link = (name, href) => sources.append(h("a", { href, target: "_blank", rel: "noopener noreferrer" }, name));
-  if (/^https:\/\/www\.themoviedb\.org\/(?:movie|tv)\/\d+(?:\/season\/\d+\/episode\/\d+)?$/.test(item.tmdb_url)) {
+  if (/^https:\/\/www\.themoviedb\.org\/(?:movie|tv)\/\d+(?:\/season\/\d+(?:\/episode\/\d+)?)?$/.test(item.tmdb_url)) {
     link("TMDB", item.tmdb_url);
   }
   const ids = item.external_ids || {};
@@ -55,17 +59,27 @@ function paintMetadata(item) {
 }
 
 const credential = () => byId("aiTmdbCredential").value.trim();
+const canAutoMatch = () => byId("aiTmdbAutoMatch").checked && (!seasonBatch || seasonEnabled);
 
 async function attach(candidate, id, token) {
+  const wholeSeason = Boolean(seasonBatch);
+  if (wholeSeason) {
+    const season = byId("tmdbSeason").valueAsNumber;
+    if (!Number.isInteger(season) || season < 0 || season > 999) {
+      status("请输入 0 至 999 的整数季号");
+      return;
+    }
+    candidate = { ...candidate, season, episode: null };
+  }
   status("正在读取影视背景…");
-  const result = await callQuiet("load_tmdb_metadata", candidate, token);
+  const result = await callQuiet("load_tmdb_metadata", candidate, token, wholeSeason);
   if (id !== request) return;
   if (!result.ok) {
     status(result.error || "无法读取影视资料");
     return;
   }
   paintMetadata(result.metadata);
-  status("已关联 · AI 影视精翻会使用此资料");
+  status(wholeSeason ? "已关联整季 · 逐集复用这份资料" : "已关联 · AI 影视精翻会使用此资料");
 }
 
 function track(job) {
@@ -83,7 +97,7 @@ function lookup(query, fromFile) {
   status("正在从 TMDB 查找片名…");
   return track(async (id) => {
     const token = credential();
-    const result = await callQuiet("lookup_tmdb_media", query, fromFile, token);
+    const result = await callQuiet("lookup_tmdb_media", query, fromFile, token, Boolean(seasonBatch));
     if (id !== request) return;
     if (!result.ok) {
       status(result.needs_credential ? "填入 TMDB 读取令牌或 API Key 后可匹配" : result.error || "无法连接 TMDB");
@@ -94,7 +108,7 @@ function lookup(query, fromFile) {
       const index = candidates.findIndex((item) => item.kind === result.match.kind && item.id === result.match.id);
       byId("tmdbCandidates").value = String(index);
       await attach(result.match, id, token);
-    } else if (result.query?.multiple) {
+    } else if (result.query?.multiple && !seasonBatch) {
       paintCandidates([]);
       status("文件名包含多集，请手动搜索要翻译的季集");
     } else {
@@ -115,8 +129,27 @@ function setSource(name) {
   source = name || "";
   sourceRevision++;
   byId("tmdbQuery").value = "";
-  clearMatch("输入片名即可手动搜索");
-  if (source && byId("aiTmdbAutoMatch").checked) lookup(source, true);
+  clearMatch(seasonBatch ? "输入剧名即可搜索并关联整季" : "输入片名即可手动搜索");
+  if (source && canAutoMatch()) lookup(source, !seasonBatch);
+}
+
+export function setTmdbSeason(batch, enabled) {
+  const wasEnabled = seasonEnabled;
+  seasonEnabled = enabled;
+  if (batch === seasonBatch) {
+    if (batch && enabled && !wasEnabled && source && !metadata && !pending && canAutoMatch()) {
+      lookup(source, false);
+    }
+    return;
+  }
+  seasonBatch = batch;
+  byId("tmdbHeading").textContent = batch ? "TMDB 整季背景" : "TMDB 影视背景";
+  byId("tmdbQuery").placeholder = batch ? "搜索剧名，可加年份" : "搜索片名，可加年份或季集号";
+  byId("tmdbSeasonRow").hidden = !batch;
+  const season = byId("tmdbSeason");
+  season.value = batch?.season ?? 1;
+  season.readOnly = Number.isInteger(batch?.season);
+  setSource(batch ? batch.lookup_name : editorSource);
 }
 
 export async function filmMetadataForTranslation() {
@@ -126,14 +159,18 @@ export async function filmMetadataForTranslation() {
 }
 
 export function initTmdb() {
-  on("media-changed", () => setSource(state.videoName));
+  const setEditorSource = (name) => {
+    editorSource = name;
+    if (!seasonBatch) setSource(name);
+  };
+  on("media-changed", () => setEditorSource(state.videoName));
   on("subtitle-source", (name) => {
-    if (!state.mediaLoaded) setSource(name);
+    if (!state.mediaLoaded) setEditorSource(name);
   });
   const search = () => {
     const query = byId("tmdbQuery").value.trim();
     if (query) lookup(query, false);
-    else if (source) lookup(source, true);
+    else if (source) lookup(source, !seasonBatch);
     else status("请输入片名，可加年份或季集号");
   };
   byId("btnTmdbSearch").addEventListener("click", search);
@@ -145,18 +182,22 @@ export function initTmdb() {
   byId("tmdbCandidates").addEventListener("change", () => {
     byId("btnTmdbAttach").disabled = !byId("tmdbCandidates").value;
   });
-  byId("btnTmdbAttach").addEventListener("click", () => {
+  const attachSelected = () => {
     const value = byId("tmdbCandidates").value;
     if (!value || !candidates[Number(value)]) return;
     paintMetadata(null);
     track((id) => attach(candidates[Number(value)], id, credential()));
+  };
+  byId("btnTmdbAttach").addEventListener("click", attachSelected);
+  byId("tmdbSeason").addEventListener("change", () => {
+    if (seasonBatch && byId("tmdbCandidates").value) attachSelected();
   });
   byId("btnTmdbClear").addEventListener("click", () => clearMatch("已取消关联，可手动搜索"));
   byId("aiTmdbAutoMatch").addEventListener("change", (event) => {
-    if (event.currentTarget.checked && source) lookup(source, true);
+    if (event.currentTarget.checked && source && canAutoMatch()) lookup(source, !seasonBatch);
     else if (pending && !metadata) clearMatch("自动匹配已关闭，可手动搜索");
   });
   byId("aiTmdbCredential").addEventListener("change", () => {
-    if (source && byId("aiTmdbAutoMatch").checked) lookup(source, true);
+    if (source && canAutoMatch()) lookup(source, !seasonBatch);
   });
 }

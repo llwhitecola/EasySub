@@ -24,7 +24,7 @@ RELEASE_TAG = re.compile(
 )
 EPISODE = re.compile(
     r"(?<![a-z0-9])s(\d{1,3})[ ._-]*e(\d{1,4})(?!\d)"
-    r"|(?<!\w)(\d{1,3})x(\d{1,4})(?!\w)"
+    r"|(?<![a-z0-9])(\d{1,3})x(\d{1,4})(?![a-z0-9])"
     r"|第\s*(\d{1,3})\s*[季期][ ._-]*第\s*(\d{1,4})\s*[集话話回]"
     r"|(?:시즌|제)\s*(\d{1,3})\s*기?[ ._-]*제?\s*(\d{1,4})\s*화",
     re.I,
@@ -121,12 +121,14 @@ def _key(title: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKC", title).casefold() if c.isalnum())
 
 
-def search_media(credential: str, name: str, *, filename: bool = True) -> dict[str, Any]:
+def search_media(
+    credential: str, name: str, *, filename: bool = True, series_only: bool = False,
+) -> dict[str, Any]:
     query = parse_media_name(name, filename=filename)
     title = query["title"]
     if not _key(title):
         raise TmdbError("文件名里没有识别到片名，请手动搜索。")
-    tv_only = query["season"] is not None
+    tv_only = series_only or query["season"] is not None
     with _client(credential) as client:
         payload = _get(client, "search/tv" if tv_only else "search/multi",
                        query=title[:160], language="zh-CN", include_adult="false")
@@ -199,20 +201,28 @@ def _wikidata_names(qid: str) -> list[str]:
         return []
 
 
-def load_metadata(credential: str, candidate: dict[str, Any]) -> dict[str, Any]:
+def load_metadata(
+    credential: str, candidate: dict[str, Any], *, whole_season: bool = False,
+) -> dict[str, Any]:
     kind, ident = candidate.get("kind"), candidate.get("id")
     season, episode = candidate.get("season"), candidate.get("episode")
     if kind not in ("movie", "tv") or type(ident) is not int or ident <= 0:
         raise TmdbError("请选择有效的 TMDB 条目。")
-    if kind == "tv" and (season is not None or episode is not None):
+    if whole_season:
+        if kind != "tv" or type(season) is not int or not 0 <= season <= 999:
+            raise TmdbError("请选择一部剧集并输入有效的季号。")
+        episode = None
+    elif kind == "tv" and (season is not None or episode is not None):
         if type(season) is not int or type(episode) is not int or not (0 <= season <= 999 and 1 <= episode <= 9999):
             raise TmdbError("请输入有效的季号和集号。")
     else:
         season = episode = None
     path = f"{kind}/{ident}"
+    season_path = f"{path}/season/{season}" if whole_season else ""
     episode_path = f"{path}/season/{season}/episode/{episode}" if episode is not None else ""
     with _client(credential) as client:
         work = _get(client, path, language="zh-CN", append_to_response="credits,external_ids")
+        season_data = _get(client, season_path, language="zh-CN") if season_path else {}
         ep = _get(client, episode_path, language="zh-CN", append_to_response="credits,external_ids") if episode_path else {}
         overview = _text(work.get("overview"), 850)
         ep_overview = _text(ep.get("overview"), 750)
@@ -226,9 +236,8 @@ def load_metadata(credential: str, candidate: dict[str, Any]) -> dict[str, Any]:
     episode_ids = ep.get("external_ids") or {}
     wiki = _text(work_ids.get("wikidata_id"), 25)
     aliases = _wikidata_names(wiki)
-    roles = _roles(ep.get("guest_stars") or [],
-                   (ep.get("credits") or {}).get("cast") or [],
-                   (work.get("credits") or {}).get("cast") or [])
+    cast = (work.get("credits") or {}).get("cast") or []
+    roles = _roles(ep.get("guest_stars") or [], (ep.get("credits") or {}).get("cast") or [], cast)
     external = {}
     for scope, ids in (("work", work_ids), ("episode", episode_ids)):
         external[scope] = {
@@ -236,15 +245,30 @@ def load_metadata(credential: str, candidate: dict[str, Any]) -> dict[str, Any]:
             if ids.get(key) and (isinstance(ids[key], int) or re.fullmatch(r"(?:Q|tt)\d+", str(ids[key])))
         }
     date = _text(work.get("release_date") or work.get("first_air_date"), 10)
-    return {
+    result = {
         "title": _text(work.get("title") or work.get("name")) or _text(candidate.get("title")),
         "original_title": _text(work.get("original_title") or work.get("original_name")),
         "year": date[:4] if date[:4].isdigit() else "",
         "season": season, "episode": episode, "episode_title": _text(ep.get("name")),
         "overview": overview, "episode_overview": ep_overview,
         "roles": roles, "aliases": aliases, "external_ids": external,
-        "tmdb_url": f"https://www.themoviedb.org/{episode_path or path}",
+        "tmdb_url": f"https://www.themoviedb.org/{episode_path or season_path or path}",
     }
+    if whole_season:
+        result.update(
+            season_title=_text(season_data.get("name"), 150),
+            season_overview=_text(season_data.get("overview"), 650),
+            episodes={
+                str(row["episode_number"]): {
+                    "episode_title": _text(row.get("name"), 150),
+                    "episode_overview": _text(row.get("overview"), 750),
+                    "roles": _roles(row.get("guest_stars") or [], cast),
+                }
+                for row in season_data.get("episodes") or []
+                if isinstance(row, dict) and type(row.get("episode_number")) is int
+            },
+        )
+    return result
 
 
 def translation_context(metadata: object) -> str:
@@ -256,11 +280,15 @@ def translation_context(metadata: object) -> str:
         "原名": _text(metadata.get("original_title"), 160),
         "首映或首播年份": _text(metadata.get("year"), 4),
         "剧情梗概": _text(metadata.get("overview"), 850),
+        "季名": _text(metadata.get("season_title"), 150),
+        "本季梗概": _text(metadata.get("season_overview"), 650),
         "分集标题": _text(metadata.get("episode_title"), 150),
         "本集梗概": _text(metadata.get("episode_overview"), 750),
     }
-    if type(metadata.get("season")) is int and type(metadata.get("episode")) is int:
-        fields["季集"] = f"S{metadata['season']:02d}E{metadata['episode']:02d}"
+    if type(metadata.get("season")) is int:
+        fields["季集"] = f"S{metadata['season']:02d}"
+        if type(metadata.get("episode")) is int:
+            fields["季集"] += f"E{metadata['episode']:02d}"
     roles = metadata.get("roles")
     if isinstance(roles, list):
         names = [_text(r.get("character"), 90) for r in roles[:12] if isinstance(r, dict)]

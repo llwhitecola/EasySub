@@ -210,6 +210,7 @@
 .sp-now b { font-weight: 400; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .sp-now em { flex: none; padding: 1px 8px; border-radius: var(--r-full); font-style: normal; font-size: 11.5px; color: var(--tx-2); background: var(--inset); }
 .sp-head .btn { margin-left: auto; }
+.ass-original-style { margin-bottom: 10px; }
 
 .preset-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px 10px; }
 .preset-grid.for-cue .preset-del { display: none; }

@@ -9,6 +9,7 @@ import bisect
 import json
 import math
 import re
+from collections import Counter
 from pathlib import Path
 from typing import Any
 from core.lyrics_fx import (
@@ -1088,13 +1089,115 @@ def _collapse_ass_duplicate_events(
     return collapsed
 
 
-def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
+def _ass_number(value: object, default: float) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if abs(number) <= 1_000_000 else default
+
+
+def _ass_style_color(value: str, default: str) -> tuple[str, float]:
+    value = value.strip()
+    hex_value = re.fullmatch(r"&H([0-9A-F]{1,8})&?", value, re.I)
+    if hex_value:
+        abgr = int(hex_value[1], 16)
+    elif re.fullmatch(r"[+-]?[0-9]{1,10}", value):
+        abgr = int(value)
+    else:
+        return default, 1.0
+    red, green, blue, alpha = ((abgr >> shift) & 255 for shift in (0, 8, 16, 24))
+    return f"#{red:02X}{green:02X}{blue:02X}", (255 - alpha) / 255
+
+
+def _original_ass_style(
+    styles: dict[str, dict[str, str]],
+    samples: dict[str, Counter],
+    order_counts: Counter,
+    play_res_x: float,
+    play_res_y: float,
+    matrix: str,
+) -> dict[str, Any]:
+    if not styles:
+        return {}
+    height = play_res_y if play_res_y > 0 and math.isfinite(play_res_y) else 288
+    width = play_res_x if play_res_x > 0 and math.isfinite(play_res_x) else height * 4 / 3
+    scale_y = 1080 / max(1, height)
+    scale_x = 1920 / max(1, width)
+    default = styles.get("default") or next(iter(styles.values()))
+
+    def convert(sample: tuple | None) -> tuple[dict[str, Any], float, dict[str, Any]]:
+        name, event_ml, event_mr, event_mv, blur = sample or (default["name"], 0, 0, 0, None)
+        row = styles[name.casefold()]
+        primary, _ = _ass_style_color(row.get("primarycolour", ""), "#FFFFFF")
+        secondary, _ = _ass_style_color(row.get("secondarycolour", ""), "#000000")
+        outline, outline_opacity = _ass_style_color(row.get("outlinecolour", row.get("tertiarycolour", "")), "#000000")
+        back, back_opacity = _ass_style_color(row.get("backcolour", ""), "#000000")
+        mv = round((event_mv or _ass_number(row.get("marginv"), 10)) * scale_y)
+        box = row.get("borderstyle") == "3"
+        padding = max(0, _ass_number(row.get("outline"), 0)) * scale_y
+        text = {
+            "style_name": name,
+            "font": row["fontname"],
+            "size": round(max(1, _ass_number(row.get("fontsize"), 20) * scale_y), 2),
+            "scale_x": round(max(1, _ass_number(row.get("scalex"), 100) * scale_x / scale_y), 2),
+            "color": primary,
+            "secondary_color": secondary,
+            "outline_color": outline,
+            "outline": round(padding / 3 if box else padding, 2),
+            "shadow": round(max(0, _ass_number(row.get("shadow"), 0)) * scale_y, 2),
+            "back_color": back,
+            "back_opacity": back_opacity,
+            "margin_l": round(max(0, event_ml or _ass_number(row.get("marginl"), 10)) * scale_x),
+            "margin_r": round(max(0, event_mr or _ass_number(row.get("marginr"), 10)) * scale_x),
+            "bold": bool(_ass_number(row.get("bold"), 0)),
+            "italic": bool(_ass_number(row.get("italic"), 0)),
+        }
+        return text, max(0, mv), {
+            "box_mode": box, "box_color": outline, "box_opacity": outline_opacity,
+            "blur": round(max(0, blur or 0) * scale_y, 2),
+        }
+
+    selected = {}
+    for lang, counts in samples.items():
+        totals = Counter()
+        for sample, count in counts.items():
+            totals[sample[0]] += count
+        if totals:
+            name = totals.most_common(1)[0][0]
+            selected[lang] = max((sample for sample in counts if sample[0] == name), key=counts.__getitem__)
+    zh, zh_mv, zh_layout = convert(selected.get("zh") or selected.get("en"))
+    en, en_mv, en_layout = convert(selected.get("en") or selected.get("zh"))
+    if zh["style_name"].casefold() == en["style_name"].casefold():
+        if "en" in selected and "zh" not in selected:
+            zh["style_name"] += " - 中文"
+        else:
+            en["style_name"] += " - 外语"
+    order = "en_top" if en_mv > zh_mv else "zh_top"
+    if en_mv == zh_mv and order_counts:
+        order = order_counts.most_common(1)[0][0]
+    lower = en_layout if order == "zh_top" else zh_layout
+    gap = abs(zh_mv - en_mv)
+    return {
+        **lower, "order": order, "margin_v": min(zh_mv, en_mv),
+        "line_gap": gap, "line_gap_mode": "ass_margin" if gap else "ink",
+        "ycbcr_matrix": matrix, "zh": zh, "en": en,
+    }
+
+
+def parse_ass(
+    content: str, lang_hint: str = "auto", *, original_style: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     content = content.replace("\r\n", "\n").replace("\r", "\n")
     section = ""
     play_res_x = 0.0
     play_res_y = 0.0
     style_fields: list[str] = []
     style_rows_raw: list[dict[str, str]] = []
+    style_lookup: dict[str, dict[str, str]] = {}
+    samples = {"zh": Counter(), "en": Counter()}
+    order_counts: Counter = Counter()
+    matrix = "None"
     top_style_names: set[str] = set()
     top_right_style_names: set[str] = set()
     lyric_style_names: set[str] = set()
@@ -1154,15 +1257,20 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
                     play_res_y = float(stripped.split(":", 1)[1].strip())
                 except ValueError:
                     pass
+            elif low.startswith("ycbcr matrix:"):
+                matrix = stripped.split(":", 1)[1].strip() or "None"
             continue
 
         # Collect styles (Alignment, MarginV, and semantic style names for top/lyric/credits)
-        if section in ("[v4+ styles]", "[v4 styles]"):
+        if section in ("[v4+ styles]", "[v4 styles]", "[v4++ styles]"):
             if stripped.lower().startswith("format:"):
                 style_fields = [f.strip().lower() for f in stripped.split(":", 1)[1].split(",")]
             elif stripped.lower().startswith("style:") and style_fields:
                 sparts = [p.strip() for p in stripped.split(":", 1)[1].split(",")]
-                style_rows_raw.append(dict(zip(style_fields, sparts)))
+                style_row = dict(zip(style_fields, sparts))
+                style_rows_raw.append(style_row)
+                if original_style is not None and style_row.get("name") and style_row.get("fontname"):
+                    style_lookup[style_row["name"].casefold()] = style_row
             continue
 
         if section != "[events]":
@@ -1234,6 +1342,28 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
                 (bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en)
             )
 
+            if original_style is not None and style_lookup and not (is_top or is_lyric or is_credit):
+                leading = re.match(r"(?:\{[^}]*\})+", text.lstrip())
+                tags = leading[0] if leading else ""
+                reset = re.search(r"\\r([^\\}]+)", tags)
+                main_style = reset[1].strip() if reset else style_used
+                blur_tag = re.search(r"\\blur([0-9]+(?:\.[0-9]+)?)", tags) if r"\t(" not in tags else None
+                blur = _ass_number(blur_tag[1], 0) if blur_tag else None
+                margins = tuple(max(0, _ass_number(row.get(key), 0)) for key in ("marginl", "marginr", "marginv"))
+                names = {"zh": main_style, "en": main_style}
+                if zh and en:
+                    first_line = clean_subtitle_tags(text).split("\n", 1)[0].strip()
+                    foreign_first = first_line == en or (bool(first_line) and en.startswith(first_line + " "))
+                    upper = "en" if foreign_first else "zh"
+                    order_counts[f"{upper}_top"] += 1
+                    inline_reset = re.search(r"\\[Nn]\s*\{\\r([^}\\]+)", text)
+                    if inline_reset:
+                        names["zh" if foreign_first else "en"] = inline_reset[1].strip()
+                for lang, body in (("zh", zh), ("en", en)):
+                    original = style_lookup.get(names[lang].casefold()) or style_lookup.get(style_used.casefold())
+                    if body and original:
+                        samples[lang][(original["name"], *margins, blur)] += 1
+
             ev_obj: dict[str, Any] = {
                 "id": len(raw_events) + 1,
                 "start_ms": start_ms,
@@ -1253,6 +1383,8 @@ def parse_ass(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
                 ev_obj["credit"] = True
             raw_events.append(ev_obj)
 
+    if original_style is not None:
+        original_style.update(_original_ass_style(style_lookup, samples, order_counts, play_res_x, play_res_y, matrix))
     raw_events = _collapse_ass_duplicate_events(raw_events, max_gap_ms=50)
     for ev in raw_events:
         ev["end_ms"] = max(int(ev["end_ms"]), int(ev["start_ms"]) + 500)

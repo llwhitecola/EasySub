@@ -31,6 +31,7 @@ const COMMANDS = [
   ["粘贴台词", "zhantie paste zttc", "paste", "", () => openImport("paste")],
   ["AI 听写并翻译", "ai tingxie fanyi whisper asr tx", "spark", "", () => openAi("asr_and_translate")],
   ["AI 只翻译", "ai fanyi translate fy", "translate", "", () => openAi("translate_only")],
+  ["AI 整季翻译", "ai zhengji jiju season batch translate", "translate", "", () => openAi("translate_season")],
   ["AI 精翻 Agent 设置", "agent shezhi moxing key llm deepseek", "spark", "", () => openAi("translate_only")],
   ["AI 只听写", "ai tingxie dictate asr tx", "mic", "", () => openAi("asr_only")],
   ["导出字幕", "daochu export save ass srt dc", "export", "Ctrl S", openExport],

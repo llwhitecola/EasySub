@@ -50,6 +50,7 @@ from core.subtitles import (
     load_subtitle_file,
     merge_internal_bilingual_lines,
     merge_two_subtitles,
+    parse_ass,
     parse_plain_text,
     read_text_auto_encoding,
     smart_split_long_subtitles,
@@ -80,9 +81,9 @@ TEMP_MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
 # pywebview 6 moved the dialog constants into an enum and deprecated the old names.
 if hasattr(webview, "FileDialog"):
-    DIALOG_OPEN, DIALOG_SAVE = webview.FileDialog.OPEN, webview.FileDialog.SAVE
+    DIALOG_OPEN, DIALOG_SAVE, DIALOG_FOLDER = webview.FileDialog.OPEN, webview.FileDialog.SAVE, webview.FileDialog.FOLDER
 else:
-    DIALOG_OPEN, DIALOG_SAVE = webview.OPEN_DIALOG, webview.SAVE_DIALOG
+    DIALOG_OPEN, DIALOG_SAVE, DIALOG_FOLDER = webview.OPEN_DIALOG, webview.SAVE_DIALOG, webview.FOLDER_DIALOG
 
 SUBTITLE_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".txt", ".json")
 
@@ -98,6 +99,7 @@ class AppState:
         self.load_seq: int = 0  # newest load request
         self.media: dict[str, Path] = {}  # id in the /media URL → file
         self.motion_cancel: threading.Event | None = None
+        self.season_stop: threading.Event | None = None
         self.lock = threading.Lock()
         self.task_status: dict[str, Any] = {
             "running": False,
@@ -111,10 +113,13 @@ class AppState:
         with self.lock:
             return bool(self.task_status["running"])
 
-    def try_start_task(self, message: str, percent: int = 0) -> bool:
+    def try_start_task(
+        self, message: str, percent: int = 0, *, season_stop: threading.Event | None = None,
+    ) -> bool:
         with self.lock:
             if self.task_status["running"]:
                 return False
+            self.season_stop = season_stop
             self.task_status = {
                 "running": True,
                 "message": message,
@@ -133,6 +138,8 @@ class AppState:
         result: Any = None,
     ) -> None:
         with self.lock:
+            if not running:
+                self.season_stop = None
             self.task_status = {
                 "running": running,
                 "message": message,
@@ -478,16 +485,19 @@ def start_local_server() -> int:
     return port
 
 
-def read_project_style(path: Path) -> dict[str, Any] | None:
-    """Style block saved inside an EasySub project file, if it has a usable one."""
+def read_project_styles(path: Path) -> dict[str, Any]:
+    """Restore editable project styles and the source ASS style reference."""
     try:
         data = json.loads(read_text_auto_encoding(path))
-        style = data.get("style") if isinstance(data, dict) else None
-        if isinstance(style, dict) and isinstance(style.get("zh"), dict) and isinstance(style.get("en"), dict):
-            return style
     except Exception:
-        pass
-    return None
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        key: style for key in ("style", "ass_original_style")
+        if isinstance(style := data.get(key), dict)
+        and all(isinstance(style.get(lang), dict) for lang in ("zh", "en"))
+    }
 
 
 class DesktopBridgeApi:
@@ -550,7 +560,9 @@ class DesktopBridgeApi:
                 "saved_at": datetime.now().strftime("%m-%d %H:%M:%S"),
                 "video_path": str(STATE.video_path) if STATE.video_path else "",
                 "video_name": payload.get("video_name", ""),
+                "subtitle_file_name": payload.get("subtitle_file_name", ""),
                 "style": payload.get("style"),
+                "ass_original_style": payload.get("ass_original_style"),
                 "subtitles": payload.get("subtitles") or [],
             }
             # The first save of a session moves the previous session's draft aside,
@@ -824,7 +836,7 @@ class DesktopBridgeApi:
         return {"ok": True, "settings": merged}
 
     def lookup_tmdb_media(
-        self, name: str, from_file: bool = True, credential: str = ""
+        self, name: str, from_file: bool = True, credential: str = "", series_only: bool = False,
     ) -> dict[str, Any]:
         from core.tmdb import TmdbError, configured_credential, search_media
 
@@ -832,17 +844,18 @@ class DesktopBridgeApi:
         if not credential:
             return {"ok": False, "needs_credential": True}
         try:
-            return {"ok": True, **search_media(credential, name, filename=from_file)}
+            return {"ok": True, **search_media(credential, name, filename=from_file, series_only=series_only)}
         except TmdbError as exc:
             return {"ok": False, "error": str(exc)}
 
     def load_tmdb_metadata(
-        self, candidate: dict[str, Any], credential: str = ""
+        self, candidate: dict[str, Any], credential: str = "", whole_season: bool = False,
     ) -> dict[str, Any]:
         from core.tmdb import TmdbError, configured_credential, load_metadata
 
         try:
-            return {"ok": True, "metadata": load_metadata(configured_credential(credential), candidate)}
+            metadata = load_metadata(configured_credential(credential), candidate, whole_season=whole_season)
+            return {"ok": True, "metadata": metadata}
         except TmdbError as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -1035,7 +1048,12 @@ class DesktopBridgeApi:
     ) -> dict[str, Any]:
         try:
             path = Path(raw_path)
-            loaded = load_subtitle_file(path, lang_hint=lang_hint)
+            ext = path.suffix.lower()
+            ass_original_style: dict[str, Any] = {}
+            if ext in (".ass", ".ssa") and action == "replace":
+                loaded = parse_ass(read_text_auto_encoding(path), lang_hint, original_style=ass_original_style)
+            else:
+                loaded = load_subtitle_file(path, lang_hint=lang_hint)
             if action == "merge" and current_subtitles:
                 merged, stats = merge_two_subtitles(
                     current_subtitles,
@@ -1060,10 +1078,10 @@ class DesktopBridgeApi:
                 "subtitles": loaded,
                 "count": len(loaded),
             }
-            if path.suffix.lower() == ".json":
-                style = read_project_style(path)
-                if style:
-                    result["style"] = style
+            if ext == ".json":
+                result.update(read_project_styles(path))
+            elif ass_original_style:
+                result["ass_original_style"] = ass_original_style
             return result
         except Exception as exc:
             return {"ok": False, "error": f"解析字幕文件失败: {exc}"}
@@ -1106,6 +1124,88 @@ class DesktopBridgeApi:
             return {"ok": True, "subtitles": parsed, "count": len(parsed)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def pick_season_subtitles(self) -> dict[str, Any]:
+        from core.season_translate import prepare_season_batch
+
+        if not STATE.window:
+            return {"ok": False}
+        selected = STATE.window.create_file_dialog(
+            DIALOG_OPEN, allow_multiple=True,
+            file_types=("字幕文件 (*.srt;*.ass;*.ssa;*.vtt)",),
+        )
+        if not selected:
+            return {"ok": False, "cancelled": True}
+        try:
+            return {"ok": True, **prepare_season_batch(list(selected))}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def pick_season_output_dir(self, current_dir: str) -> dict[str, Any]:
+        if not STATE.window:
+            return {"ok": False}
+        selected = STATE.window.create_file_dialog(DIALOG_FOLDER, directory=current_dir, allow_multiple=False)
+        return {"ok": True, "directory": selected[0]} if selected else {"ok": False, "cancelled": True}
+
+    def stop_season_translation(self) -> dict[str, Any]:
+        with STATE.lock:
+            if STATE.season_stop is None:
+                return {"ok": False}
+            STATE.season_stop.set()
+        return {"ok": True}
+
+    def start_season_translation(
+        self, paths: list[str], output_dir: str, options: dict[str, Any],
+    ) -> dict[str, Any]:
+        from core.season_translate import prepare_season_batch, translate_season
+
+        try:
+            batch = prepare_season_batch(paths)
+            directory = Path(output_dir or batch["output_dir"]).resolve()
+            if not directory.is_dir():
+                raise ValueError("输出文件夹不存在，请重新选择。")
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc)}
+
+        direction = options.get("direction", "en_to_zh")
+        if direction not in ("en_to_zh", "zh_to_en"):
+            return {"ok": False, "error": "请选择有效的翻译方向。"}
+        settings = save_settings(options.get("settings") or {})
+        metadata = options.get("film_metadata")
+        if settings.get("trans_provider") != "llm" or not isinstance(metadata, dict):
+            metadata = {}
+        elif not isinstance(metadata.get("episodes"), dict):
+            return {"ok": False, "error": "请关联 TMDB 的整季资料。"}
+        elif batch["season"] is not None and metadata.get("season") != batch["season"]:
+            return {"ok": False, "error": "TMDB 季号和字幕文件名不一致，请重新关联。"}
+
+        stop = threading.Event()
+        if not STATE.try_start_task("正在准备整季字幕…", 3, season_stop=stop):
+            return {"ok": False, "error": "已有任务正在运行，请等它完成。"}
+
+        def worker() -> None:
+            try:
+                result = translate_season(
+                    batch["files"], directory, direction=direction, overwrite=bool(options.get("overwrite")),
+                    metadata=metadata, config_for=lambda info: _build_trans_cfg(settings, info),
+                    progress=lambda msg, pct: STATE.set_task(True, msg, pct), stop=stop,
+                )
+                counts = {name: sum(row["status"] == name for row in result["files"])
+                          for name in ("done", "partial", "skipped", "failed")}
+                remaining = result["total"] - len(result["files"])
+                ending = "整季翻译已停止" if result["stopped"] and remaining else "整季翻译结束"
+                message = f"{ending}，完成 {counts['done']} 集"
+                for key, label in (("partial", "待补译"), ("skipped", "跳过"), ("failed", "失败")):
+                    if counts[key]:
+                        message += f"，{label} {counts[key]} 集"
+                if remaining:
+                    message += f"，未处理 {remaining} 集"
+                STATE.set_task(False, message, 100, result=result)
+            except Exception as exc:
+                STATE.set_task(False, "整季翻译失败", 100, error=str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True}
 
     def start_ai_workflow(
         self,
@@ -1242,6 +1342,7 @@ class DesktopBridgeApi:
         style: dict[str, Any],
         default_stem: str = "双语字幕",
         ink: list[Any] | None = None,
+        ass_original_style: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         fmt: 'ass' | 'srt' | 'project'
@@ -1293,6 +1394,8 @@ class DesktopBridgeApi:
                 out_path.write_text(content, encoding="utf-8-sig")
             else:
                 payload = {"style": style, "subtitles": subtitles}
+                if ass_original_style:
+                    payload["ass_original_style"] = ass_original_style
                 out_path.write_text(
                     json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
