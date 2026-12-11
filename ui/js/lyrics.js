@@ -24,6 +24,7 @@ import {
 } from "./lyrics-data.js";
 
 const MUSIC_RE = /[♪♫♬♩♯]/;
+const NO_LYRICS_MESSAGE = "没有找到歌词";
 const LYRIC_FONTS = [
   ["【嵐】蜘蛛体", "【嵐】蜘蛛体（歌词）"],
   ["__keep__", "保持当前样式字体"],
@@ -73,6 +74,7 @@ let previewRaf = 0;
 let previewStartAt = 0;
 
 function musicCueIndices() {
+  if (state.isDemo) return [];
   const out = [];
   state.subtitles.forEach((c, i) => {
     if (!isMotion(c) && (c.lyric || MUSIC_RE.test(c.zh || "") || MUSIC_RE.test(c.en || ""))) out.push(i);
@@ -529,6 +531,11 @@ function syncAllViews() {
 }
 
 function setMode(mode) {
+  if (mode !== "handbook" && !musicCueIndices().length) {
+    modeSeg?.set(cfg.mode, { animate: false });
+    toast(NO_LYRICS_MESSAGE);
+    return false;
+  }
   cfg.mode = mode;
   modeSeg?.set(mode);
   byId("lyricsPaneGuide").hidden = mode !== "guide";
@@ -539,10 +546,16 @@ function setMode(mode) {
   syncAllViews();
   if (mode !== "handbook") requestAnimationFrame(replayLyricsPreview);
   else stopPreviewLoop();
+  return true;
 }
 
 /* ---------- Apply & Save as Preset ---------- */
 function applyLyricsEffects() {
+  const musicTargets = musicCueIndices();
+  if (!musicTargets.length) {
+    toast(NO_LYRICS_MESSAGE);
+    return;
+  }
   const compiled = compileLyricsStyle(cfg, state.style);
   const grad = GRADIENT_BY_ID.get(cfg.gradId);
   const styleLabel = BUNDLE_BY_ID.get(cfg.bundleId)?.name || grad?.short || "歌词特效";
@@ -558,18 +571,9 @@ function applyLyricsEffects() {
   }
 
   const list = state.subtitles;
-  if (!list.length) {
-    toast("列表里还没有字幕；若想先调全局模板，请把下方范围切到「全片全局」");
-    return;
-  }
-
   let targets = [];
   if (cfg.target === "music") {
-    targets = musicCueIndices();
-    if (!targets.length) {
-      toast("未扫描到原盘歌词样式或带 ♪ ♫ 音符的歌词行；可改选「当前句」「句号区间」或「全片全局」");
-      return;
-    }
+    targets = musicTargets;
   } else if (cfg.target === "cue") {
     if (list[state.selectedIdx]) targets = [state.selectedIdx];
   } else if (cfg.target === "range") {
@@ -615,18 +619,13 @@ async function saveAsCustomPreset(btn) {
 }
 
 export function openLyrics(initialMode = "guide") {
-  // Auto-pick sensible default target scope based on current subtitle list
+  cfg.target = "music";
   const list = state.subtitles;
-  if (!list.length || state.isDemo) cfg.target = "global";
-  else if (musicCueIndices().length > 0) cfg.target = "music";
-  else if (cfg.target === "music") cfg.target = "cue";
-
   if (list.length) {
     byId("lyrRangeFrom").value = String(Math.max(1, state.selectedIdx + 1));
     byId("lyrRangeTo").value = String(list.length);
   }
-  openModal("modalLyrics");
-  setMode(initialMode);
+  if (setMode(initialMode)) openModal("modalLyrics");
 }
 
 function populateSelect(id, entries) {
