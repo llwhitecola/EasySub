@@ -665,6 +665,7 @@ class DesktopBridgeApi:
                     return {
                         "ok": True,
                         "mode": "split_neighbor",
+                        "affected_indices": [fi, si],
                         "subtitles": updated,
                         "message": f"已智能识别上下句断句关联，自动从第 #{nb + 1} 句切分对应译文并消除时间重叠！",
                     }
@@ -709,7 +710,9 @@ class DesktopBridgeApi:
 
         def worker() -> None:
             try:
-                from core.media_ai import translate_subtitles, translate_texts_list
+                from core.media_ai import (
+                    TranslationServiceError, TranslationStats, translate_subtitles, translate_texts_list,
+                )
 
                 STATE.set_task(True, "正在扫描并精修双语字幕…", 10)
                 work = [dict(x) for x in subtitles]
@@ -790,8 +793,8 @@ class DesktopBridgeApi:
                 # 4. Optional AI batch fill for remaining missing translations
                 if options.get("fill_missing_ai", False):
                     skip_foreign = bool(options.get("skip_foreign_notes", True))
-                    to_chinese: dict[str, int] = {}
-                    to_foreign: dict[str, int] = {}
+                    to_chinese: TranslationStats = {}
+                    to_foreign: TranslationStats = {}
                     STATE.set_task(True, "正在调用 AI 自动补全剩余缺失译文…", 72)
                     work = translate_subtitles(
                         work,
@@ -802,21 +805,30 @@ class DesktopBridgeApi:
                         skip_foreign_notes=skip_foreign,
                         stats=to_chinese,
                     )
-                    work = translate_subtitles(
-                        work,
-                        direction="zh_to_en",
-                        overwrite_existing=False,
-                        config=trans_cfg,
-                        progress=lambda msg, pct: STATE.set_task(True, msg, min(97, pct)),
-                        skip_foreign_notes=skip_foreign,
-                        stats=to_foreign,
-                    )
-                    filled = to_chinese["translated"] + to_foreign["translated"]
-                    missing = to_chinese["missing"] + to_foreign["missing"]
+                    if not to_chinese.get("service_error"):
+                        try:
+                            work = translate_subtitles(
+                                work,
+                                direction="zh_to_en",
+                                overwrite_existing=False,
+                                config=trans_cfg,
+                                progress=lambda msg, pct: STATE.set_task(True, msg, min(97, pct)),
+                                skip_foreign_notes=skip_foreign,
+                                stats=to_foreign,
+                            )
+                        except TranslationServiceError as exc:
+                            if not to_chinese.get("translated"):
+                                raise
+                            to_foreign["service_error"] = str(exc)
+                    filled = to_chinese["translated"] + to_foreign.get("translated", 0)
+                    missing = to_chinese["missing"] + to_foreign.get("missing", 0)
                     if filled > 0:
                         summary_parts.append(f"AI 补全漏译 {filled} 句")
                     if missing:
                         summary_parts.append(f"仍有 {missing} 句未收到完整译文")
+                    service_error = to_chinese.get("service_error") or to_foreign.get("service_error")
+                    if service_error:
+                        summary_parts.append(service_error)
 
                 msg = (
                     "一键精修完成：" + "，".join(summary_parts) + "！（可按 Ctrl+Z 撤销）"
@@ -1200,6 +1212,8 @@ class DesktopBridgeApi:
                         message += f"，{label} {counts[key]} 集"
                 if remaining:
                     message += f"，未处理 {remaining} 集"
+                if result["files"] and (service_error := result["files"][-1].get("service_error")):
+                    message += f"。{service_error}"
                 STATE.set_task(False, message, 100, result=result)
             except Exception as exc:
                 STATE.set_task(False, "整季翻译失败", 100, error=str(exc))
@@ -1234,11 +1248,14 @@ class DesktopBridgeApi:
 
         def worker() -> None:
             try:
-                from core.media_ai import transcribe_video, translate_subtitles
+                from core.media_ai import (
+                    TranslationConfigurationError, TranslationServiceError, TranslationStats,
+                    transcribe_video, translate_subtitles,
+                )
 
                 STATE.set_task(True, "正在启动 AI 双语助手…", 5)
                 subs = list(current_subtitles)
-                translation_stats: dict[str, int] = {}
+                translation_stats: TranslationStats = {}
 
                 if workflow_type in ("asr_and_translate", "asr_only"):
                     asr_cfg = {
@@ -1277,20 +1294,33 @@ class DesktopBridgeApi:
                                 trans_cfg["foreign_lang"] = asr_lang
                         elif has_zh_asr and not has_for_asr:
                             direction = "zh_to_en"
-                    subs = translate_subtitles(
-                        subs,
-                        direction=direction,
-                        overwrite_existing=overwrite,
-                        config=trans_cfg,
-                        progress=lambda msg, pct: STATE.set_task(True, msg, pct),
-                        stats=translation_stats,
-                    )
+                    try:
+                        subs = translate_subtitles(
+                            subs,
+                            direction=direction,
+                            overwrite_existing=overwrite,
+                            config=trans_cfg,
+                            progress=lambda msg, pct: STATE.set_task(True, msg, pct),
+                            stats=translation_stats,
+                        )
+                    except (TranslationConfigurationError, TranslationServiceError) as exc:
+                        if workflow_type != "asr_and_translate" or not subs:
+                            raise
+                        STATE.set_task(
+                            False,
+                            f"听写完成，已保留 {len(subs)} 句字幕。翻译失败。{exc}",
+                            100,
+                            result={"subtitles": subs},
+                        )
+                        return
 
                 message = f"AI 处理完成，共 {len(subs)} 句字幕"
                 if translation_stats:
                     message += f"，已翻译 {translation_stats['translated']} 句"
                 if translation_stats.get("missing"):
                     message += f"，仍有 {translation_stats['missing']} 句未收到完整译文"
+                if translation_stats.get("service_error"):
+                    message += f"。{translation_stats['service_error']}"
                 STATE.set_task(
                     False,
                     message,

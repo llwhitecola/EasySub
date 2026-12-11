@@ -249,30 +249,39 @@ export async function translateCue(idx) {
   }
   const sent = [...state.subtitles];
   const before = sent.map((c) => ({ ...c }));
+  const fields = ["zh", "en", "start_ms", "end_ms"];
+  const dependencies = [...fields, "pos", "lyric", "motion"];
+  const unchanged = (i) => dependencies.every((field) => sent[i][field] === before[i][field]);
   const media = state.mediaId;
   const filmMetadata = await filmMetadataForTranslation();
   if (state.mediaId !== media || state.subtitles[idx] !== cue) return;
+  if (!unchanged(idx)) return toast("这句字幕已修改，请重新补全");
   const res = await call("smart_fix_single_orphan_or_translate", before, idx, filmMetadata);
+  if (state.mediaId !== media) return;
   if (!res.ok || !Array.isArray(res.subtitles)) {
     if (res.error) toast(res.error, { type: "error" });
     return;
   }
-  // Field by field: only what the backend changed and nobody has edited since.
+  // A split depends on both cues and must be applied as one change.
+  const affected = res.affected_indices || [idx];
+  const positions = affected.map((i) => state.subtitles.indexOf(sent[i]));
+  if (positions.includes(-1)) return toast("要补全的字幕已经不在列表里了");
+  if (affected.some((i) => !unchanged(i)) || (positions.length === 2 && positions[1] !== positions[0] + 1)) {
+    return toast("等待期间字幕已修改，请重新补全");
+  }
   const changes = [];
-  let touched = false;
-  res.subtitles.forEach((next, i) => {
+  for (const i of affected) {
+    const next = res.subtitles[i];
+    if (!next) continue;
     const was = before[i];
     const target = sent[i];
-    if (!was || !state.subtitles.includes(target)) return;
-    for (const f of ["zh", "en", "start_ms", "end_ms"]) {
+    for (const f of fields) {
       if (next[f] === was[f] || next[f] === undefined || next[f] === null) continue;
-      if (target[f] === was[f]) changes.push([target, f, f.endsWith("_ms") ? Math.max(0, Math.round(Number(next[f]) || 0)) : String(next[f])]);
-      else touched = true;
+      changes.push([target, f, f.endsWith("_ms") ? Math.max(0, Math.round(Number(next[f]) || 0)) : String(next[f])]);
     }
-  });
+  }
   if (!changes.length) {
-    if (!state.subtitles.includes(cue)) toast("这一句已经不在列表里了");
-    else toast(touched ? "等待期间你改过这一句，译文没有覆盖" : "没有得到新的译文");
+    toast("没有得到新的译文");
     return;
   }
   pushHistory("智能补全");

@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
-from core.subtitles import export_srt, load_subtitle_file
+from core.subtitles import detect_foreign_track_lang, export_srt, load_subtitle_file
 from core.tmdb import parse_media_name
 
 
@@ -108,6 +108,19 @@ def _write_new_subtitle(path: Path, content: str, *, keep_both: bool) -> Path:
             temp_path.unlink(missing_ok=True)
 
 
+def _detect_season_target(files: list[dict[str, Any]], stop: Event) -> str:
+    for item in files:
+        if stop.is_set():
+            break
+        try:
+            subtitles = load_subtitle_file(Path(item["path"]))
+        except (OSError, ValueError):
+            continue
+        if language := detect_foreign_track_lang(subtitles):
+            return language
+    return "en"
+
+
 def translate_season(
     files: list[dict[str, Any]],
     output_dir: Path,
@@ -119,10 +132,16 @@ def translate_season(
     progress: Callable[[str, int], None],
     stop: Event,
 ) -> dict[str, Any]:
-    from core.media_ai import translate_subtitles
+    from core.media_ai import TranslationStats, translate_subtitles
 
     episodes = metadata.get("episodes") or {}
     shared = {key: value for key, value in metadata.items() if key != "episodes"}
+    season_target = ""
+    if direction == "zh_to_en":
+        target_setting = str(config_for(shared).get("foreign_lang") or "auto").strip()
+        if target_setting in ("", "auto"):
+            progress("正在识别整季的目标语种…", 3)
+            season_target = _detect_season_target(files, stop)
     source_field = "en" if direction == "en_to_zh" else "zh"
     source_label = "外语" if source_field == "en" else "中文"
     results = []
@@ -154,11 +173,14 @@ def translate_season(
 
         episode = None if item["multiple"] else item["episode"]
         context = {**shared, "episode": episode, **episodes.get(str(episode), {})}
-        stats: dict[str, int] = {}
+        stats: TranslationStats = {}
         try:
+            config = config_for(context)
+            if season_target:
+                config = {**config, "foreign_lang": season_target}
             translated = translate_subtitles(
                 subtitles, direction=direction, overwrite_existing=overwrite,
-                config=config_for(context), progress=report, stats=stats,
+                config=config, progress=report, stats=stats,
             )
         except Exception as exc:
             # The remaining files use the same provider and configuration.
@@ -175,5 +197,7 @@ def translate_season(
             row.update(status="skipped", output=str(dest))
         except (OSError, ValueError) as exc:
             row.update(status="failed", error=str(exc))
+        if stats.get("service_error"):
+            break
 
     return {"files": results, "total": len(files), "stopped": stop.is_set()}

@@ -14,13 +14,16 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from collections import Counter
+from email.utils import parsedate_to_datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, TypedDict
 
 import httpx
 import numpy as np
 
 from core.subtitles import (
+    _ZH_EXCLUSIVE_GRAMMAR_RE,
     _extract_dual_speaker_turns,
     clean_sdh_and_hearing_tags,
     detect_foreign_track_lang,
@@ -34,6 +37,21 @@ from core.subtitles import (
 )
 
 ProgressCallback = Callable[[str, int], None]
+
+
+class TranslationServiceError(RuntimeError):
+    """The selected service could not complete the translation requests."""
+
+
+class TranslationConfigurationError(ValueError):
+    """Translation requires a change to the selected provider settings."""
+
+
+class TranslationStats(TypedDict, total=False):
+    translated: int
+    missing: int
+    service_error: str
+
 
 # Subprocess creation flags on Windows to hide flashing console windows
 WIN_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
@@ -546,14 +564,14 @@ def _is_zh_lang(code: str) -> bool:
 
 def _translate_batch_google_clients5(
     texts: list[str], to_lang: str, src_lang: str = "auto"
-) -> list[str]:
+) -> tuple[list[str], str]:
     """
     Fast, zero-config batch translation via Google clients5 JSON array endpoint.
     Supports auto-detect or explicit source language and any target language (zh-CN, zh-TW, ja, ko, en, fr, ...).
     """
     target = _lang_meta(to_lang)["google"]
     source = "auto" if src_lang in ("", "auto") else _lang_meta(src_lang)["google"]
-    results: list[str] = []
+    results = [""] * len(texts)
     timeout = httpx.Timeout(connect=4.0, read=12.0, write=8.0, pool=4.0)
     headers = {
         "User-Agent": (
@@ -575,23 +593,37 @@ def _translate_batch_google_clients5(
             return [item.strip() if isinstance(item, str) else "" for item in values]
 
         chunk_size = 25
+        failures = 0
+        service_error = ""
         for i in range(0, len(texts), chunk_size):
             chunk = [re.sub(r"\s+", " ", line).strip() for line in texts[i : i + chunk_size]]
             try:
                 batch = fetch(chunk)
+            except httpx.HTTPStatusError as exc:
+                code = exc.response.status_code
+                service_error = f"免配置翻译请求失败（HTTP {code}）"
+                # Authentication, quota, and access errors apply to every remaining chunk.
+                if code in (401, 403, 429):
+                    return results, service_error
+                failures = failures + 1 if code >= 500 else 0
+            except httpx.RequestError:
+                service_error = "无法连接免配置翻译服务。"
+                failures += 1
+            except ValueError:
+                failures = 0
+            else:
+                failures = 0
+                # A shorter array has no IDs. Never guess which source it omitted.
                 if batch is not None:
-                    results.extend(batch)
-                    continue
-            except (httpx.HTTPError, ValueError):
-                pass
-            # A shorter array has no IDs. Never guess which source it omitted.
-            results.extend([""] * len(chunk))
-    return results
+                    results[i : i + len(chunk)] = batch
+            if failures >= 2:
+                return results, service_error
+    return results, service_error if failures else ""
 
 
 def _translate_batch_mymemory(
     texts: list[str], to_lang: str, src_lang: str = "auto"
-) -> list[str]:
+) -> tuple[list[str], str]:
     from concurrent.futures import ThreadPoolExecutor
 
     resolved_src = src_lang
@@ -599,13 +631,13 @@ def _translate_batch_mymemory(
         resolved_src = detect_foreign_track_lang(texts)
         if not resolved_src:
             # MyMemory requires a source language code in langpair.
-            return [""] * len(texts)
+            return [""] * len(texts), ""
     src_mm = _lang_meta(resolved_src)["mymemory"]
     dst_mm = _lang_meta(to_lang)["mymemory"]
     langpair = f"{src_mm}|{dst_mm}"
     timeout = httpx.Timeout(connect=4.0, read=10.0, write=6.0, pool=4.0)
 
-    def fetch_one(client: httpx.Client, text: str) -> str:
+    def fetch_one(client: httpx.Client, text: str) -> tuple[str, int | None]:
         clean_q = re.sub(r"\s+", " ", text).strip()
         resp = client.get(
             "https://api.mymemory.translated.net/get",
@@ -613,21 +645,46 @@ def _translate_batch_mymemory(
         )
         resp.raise_for_status()
         data = resp.json()
-        if not isinstance(data, dict) or str(data.get("responseStatus", 200)) != "200":
-            return ""
+        if not isinstance(data, dict):
+            return "", None
+        status = str(data.get("responseStatus", 200))
+        if status != "200":
+            return "", int(status) if re.fullmatch(r"[45][0-9]{2}", status) else None
         result = data.get("responseData")
         translated = result.get("translatedText") if isinstance(result, dict) else None
-        return translated.strip() if isinstance(translated, str) else ""
+        return (translated.strip() if isinstance(translated, str) else ""), None
 
     with httpx.Client(timeout=timeout) as client:
-        def fetch_or_empty(text: str) -> str:
+        def fetch_or_empty(text: str) -> tuple[str, int | None]:
             try:
                 return fetch_one(client, text)
-            except (httpx.HTTPError, ValueError):
-                return ""
+            except httpx.HTTPStatusError as exc:
+                return "", exc.response.status_code
+            except httpx.RequestError:
+                return "", 0
+            except ValueError:
+                return "", None
 
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            return list(pool.map(fetch_or_empty, texts))
+        max_workers = 6
+        results = [""] * len(texts)
+        failed_waves = 0
+        service_error = ""
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for i in range(0, len(texts), max_workers):
+                wave = list(pool.map(fetch_or_empty, texts[i : i + max_workers]))
+                for offset, (text, _) in enumerate(wave):
+                    results[i + offset] = text
+                blocked = next((code for _, code in wave if code in (401, 403, 429)), None)
+                if blocked is not None:
+                    return results, f"MyMemory 翻译请求失败（状态 {blocked}）"
+                if all(code == 0 or (code is not None and code >= 500) for _, code in wave):
+                    failed_waves += 1
+                    service_error = "MyMemory 翻译服务暂时不可用。"
+                    if failed_waves >= 2:
+                        return results, service_error
+                else:
+                    failed_waves = 0
+        return results, service_error if failed_waves else ""
 
 
 def parse_glossary_pairs(glossary_raw: str) -> list[tuple[str, str]]:
@@ -676,23 +733,23 @@ def _apply_glossary_placeholders(
     return masked
 
 
+_GLOSSARY_TOKEN_RE = re.compile(r"\[\s*\[\s*EZG\s*(\d+)\s*\]\s*\]", re.IGNORECASE)
+
+
 def _restore_glossary_placeholders(
-    texts: list[str], pairs: list[tuple[str, str]]
-) -> list[str]:
+    text: str, prepared: str, pairs: list[tuple[str, str]],
+) -> str:
     if not pairs:
-        return texts
-    restored: list[str] = []
-    for t in texts:
-        cur = t
-        for idx, (_src, dst) in enumerate(pairs):
-            cur = re.sub(
-                rf"\[\s*\[\s*EZG{idx}\s*\]\s*\]",
-                lambda _m, d=dst: d,
-                cur,
-                flags=re.IGNORECASE,
-            )
-        restored.append(cur)
-    return restored
+        return text
+    expected = Counter(_GLOSSARY_TOKEN_RE.findall(prepared))
+    if Counter(_GLOSSARY_TOKEN_RE.findall(text)) != expected:
+        return ""
+    replacements = {str(idx): dst for idx, (_src, dst) in enumerate(pairs)}
+    if expected.keys() - replacements.keys():
+        return ""
+    if expected and re.search(r"\bEZG\s*\d", _GLOSSARY_TOKEN_RE.sub("", text), re.IGNORECASE):
+        return ""
+    return _GLOSSARY_TOKEN_RE.sub(lambda match: replacements[match[1]], text)
 
 
 TRANSLATION_AGENT_PRESETS: dict[str, dict[str, str]] = {
@@ -864,11 +921,26 @@ _DOMESTIC_DIRECT_DOMAINS = (
 )
 
 
+def _is_local_llm_endpoint(api_base: str) -> bool:
+    try:
+        return urllib.parse.urlsplit(api_base).hostname in {"localhost", "127.0.0.1", "::1"}
+    except ValueError:
+        return False
+
+
 def _prefer_direct_no_proxy(api_base: str) -> bool:
-    b = (api_base or "").lower()
-    if "127.0.0.1" in b or "localhost" in b:
-        return True
-    return any(dom in b for dom in _DOMESTIC_DIRECT_DOMAINS)
+    return _is_local_llm_endpoint(api_base) or any(
+        dom in api_base.lower() for dom in _DOMESTIC_DIRECT_DOMAINS
+    )
+
+
+def _llm_settings(config: dict[str, Any]) -> tuple[str, str, str]:
+    base = (config.get("llm_base") or "").strip() or "https://api.deepseek.com/v1"
+    key = (config.get("llm_key") or "").strip()
+    model = (config.get("llm_model") or "").strip() or "deepseek-chat"
+    if not key and not _is_local_llm_endpoint(base):
+        raise TranslationConfigurationError("使用 AI 大模型精翻时，请先填写 API Key（或切换为“免配置极速翻译”）。")
+    return base, key or "ollama", model
 
 
 def _post_chat_completion(
@@ -906,21 +978,30 @@ def _post_chat_completion(
             req_payload.pop("response_format", None)
             resp = c.post(url, headers=headers, json=req_payload)
         resp.raise_for_status()
-        data = resp.json()
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise TranslationServiceError("大模型接口未返回可解析的 JSON，请检查接口地址或服务状态。") from exc
         choices = data.get("choices") if isinstance(data, dict) else None
-        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ValueError(f"大模型返回格式异常（缺少 choices）：{str(data)[:160]}")
-        msg = choices[0].get("message")
-        return str(msg.get("content") or "").strip() if isinstance(msg, dict) else ""
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        message = choice.get("message") if isinstance(choice, dict) else None
+        if not isinstance(message, dict):
+            raise TranslationServiceError("大模型接口未返回有效的消息，请检查模型和接口配置。")
+        content = message.get("content")
+        reply = content.strip() if isinstance(content, str) else ""
+        # Shorter batches can recover from truncation or isolate a filtered cue.
+        if not reply and choice.get("finish_reason") not in ("length", "content_filter"):
+            raise TranslationServiceError("模型未返回可用内容，请检查模型和接口配置。")
+        return reply
 
-    is_local = "127.0.0.1" in api_base.lower() or "localhost" in api_base.lower()
+    is_local = _is_local_llm_endpoint(api_base)
     if client is not None:
         if is_local:
             return _send_with(client)
         primary_trust = not _prefer_direct_no_proxy(api_base)
         try:
             return _send_with(client)
-        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ProxyError):
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
             with httpx.Client(timeout=client.timeout, trust_env=not primary_trust) as c2:
                 return _send_with(c2)
 
@@ -932,7 +1013,7 @@ def _post_chat_completion(
     try:
         with httpx.Client(timeout=timeout, trust_env=primary_trust) as c1:
             return _send_with(c1)
-    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ProxyError):
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError):
         # Automatic proxy/direct fallback if system proxy is stale or required!
         with httpx.Client(timeout=timeout, trust_env=not primary_trust) as c2:
             return _send_with(c2)
@@ -945,7 +1026,7 @@ def test_llm_api_connection(api_base: str, api_key: str, model: str) -> dict[str
     mdl = (model or "").strip()
     if not base:
         return {"ok": False, "error": "请先填写 API Base URL（例如 https://api.deepseek.com/v1）"}
-    if not key and "127.0.0.1" not in base and "localhost" not in base:
+    if not key and not _is_local_llm_endpoint(base):
         return {"ok": False, "error": "请先填写大模型 API Key"}
     if not mdl:
         return {"ok": False, "error": "请先填写模型名称（例如 deepseek-chat）"}
@@ -964,12 +1045,14 @@ def test_llm_api_connection(api_base: str, api_key: str, model: str) -> dict[str
             timeout=22.0,
         )
         ms = int(round((time.perf_counter() - t0) * 1000))
-        clean_reply = re.sub(r"<think>[\s\S]*?</think>", "", reply).strip()[:40]
+        clean_reply = re.sub(r"<think>[\s\S]*?(?:</think>|\Z)", "", reply, flags=re.IGNORECASE).strip()[:40]
+        if not clean_reply:
+            return {"ok": False, "error": "模型未返回可用内容，请检查模型和接口配置。"}
         return {
             "ok": True,
             "latency_ms": ms,
             "model": mdl,
-            "reply": clean_reply or "OK",
+            "reply": clean_reply,
         }
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
@@ -981,6 +1064,8 @@ def test_llm_api_connection(api_base: str, api_key: str, model: str) -> dict[str
         if code == 404:
             return {"ok": False, "error": f"接口地址或模型名称不存在 (HTTP 404)：请确认 Base URL 末尾含 /v1 且模型名 {mdl} 正确"}
         return {"ok": False, "error": f"API 请求返回错误 (HTTP {code})：{detail}"}
+    except TranslationServiceError as exc:
+        return {"ok": False, "error": str(exc)}
     except Exception as exc:
         return {"ok": False, "error": f"无法连接到 API 服务器：{exc}"}
 
@@ -1105,17 +1190,19 @@ def _agent_stage1_discover_brief(
     user_msg = "【抽样台词】\n" + "\n".join(sampled_lines) + anchor_block + user_ctx_block
 
     try:
-        raw = _post_chat_completion(
-            client,
-            api_base=api_base,
-            api_key=api_key,
-            model=model,
-            messages=[
-                {"role": "system", "content": sys_msg},
-                {"role": "user", "content": user_msg},
-            ],
-            temperature=0.2,
-            json_mode=True,
+        raw = _request_translation(
+            lambda: _post_chat_completion(
+                client,
+                api_base=api_base,
+                api_key=api_key,
+                model=model,
+                messages=[
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": user_msg},
+                ],
+                temperature=0.2,
+                json_mode=True,
+            )
         )
         parsed = _strip_reasoning_and_parse_json(raw)
         brief = str(parsed.get("brief") or "").strip()
@@ -1131,7 +1218,13 @@ def _agent_stage1_discover_brief(
             merged_map[uk.lower()] = (uk, uv)
         merged_list = sorted(merged_map.values(), key=lambda x: len(x[0]), reverse=True)
         return brief, merged_list
-    except Exception:
+    except TranslationServiceError as exc:
+        cause = exc.__cause__
+        # Some providers reject the optional pre-scan prompt but accept individual batches.
+        if isinstance(cause, httpx.HTTPStatusError) and cause.response.status_code in (400, 422):
+            return "", user_glossary
+        raise
+    except ValueError:
         return "", user_glossary
 
 
@@ -1169,15 +1262,19 @@ def _validated_translation(value: object, source: str, to_lang: str, preset_id: 
     text = _polish_subtitle_output_line(value, to_lang, preset_id)
     if not any(ch.isalnum() for ch in text):
         return ""
-    if _is_zh_lang(to_lang) and (
-        re.sub(r"[\W_]", "", text).casefold() == re.sub(r"[\W_]", "", source).casefold()
-    ):
-        # Shared Han text, names, and identifiers can legitimately be retained.
-        words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)*", source)
-        has_dialogue_words = len(source.split()) >= 2 and len(words) >= 2 and (
-            any(word.islower() for word in words) or source.rstrip().endswith(("?", "!", "？", "！"))
-        )
-        if has_jp_kana(source) or has_hangul(source) or (not has_cjk(source) and has_dialogue_words):
+    source_key = re.sub(r"[\W_]", "", source).casefold()
+    if re.sub(r"[\W_]", "", text).casefold() == source_key:
+        if _is_zh_lang(to_lang):
+            words = re.findall(r"[^\W\d_]+(?:['’][^\W\d_]+)*", source)
+            has_dialogue_words = len(source.split()) >= 2 and len(words) >= 2 and (
+                any(word.islower() for word in words) or source.rstrip().endswith(("?", "!", "？", "！"))
+            )
+            if has_jp_kana(source) or has_hangul(source) or (not has_cjk(source) and has_dialogue_words):
+                return ""
+        elif is_chinese_clean(source) and (
+            to_lang.lower() != "ja" or (len(source_key) >= 4 and _ZH_EXCLUSIVE_GRAMMAR_RE.search(source))
+        ):
+            # Chinese and Japanese can share short Han names and terms.
             return ""
     source_turns = _extract_dual_speaker_turns(source)
     if source_turns and len(_extract_dual_speaker_turns(text) or []) != len(source_turns):
@@ -1191,24 +1288,55 @@ _COMPLETE_TRANSLATION_PROMPT = (
 )
 
 
+def _retry_after_seconds(response: httpx.Response, default: float) -> float:
+    value = response.headers.get("Retry-After", "").strip()
+    if value.isdecimal() and value.isascii():
+        # Avoid converting an arbitrarily large server-supplied integer.
+        return float(value) if len(value) <= 8 else float("inf")
+    if value:
+        try:
+            return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError, OSError):
+            pass
+    return default
+
+
+def _request_translation(request: Callable[[], str]) -> str:
+    """Retry request failures a few times before stopping the translation job."""
+    for attempt in range(3):
+        delay = 0.5 * 2 ** attempt
+        try:
+            return request()
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            retryable = status == 429 or status >= 500
+            if retryable:
+                delay = _retry_after_seconds(exc.response, delay)
+            if not retryable or attempt == 2 or delay > 10:
+                message = "翻译服务请求过于频繁，请稍后重试" if status == 429 else "翻译服务请求失败"
+                raise TranslationServiceError(f"{message}（HTTP {status}）") from exc
+        except httpx.RequestError as exc:
+            if attempt == 2:
+                raise TranslationServiceError("无法连接翻译服务，请检查网络或接口地址后重试。") from exc
+        time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
 def _translate_indexed_with_retry(
     sources: dict[str, str],
     request: Callable[[list[str], bool], str],
     to_lang: str,
     preset_id: str,
-) -> dict[str, str]:
+) -> tuple[dict[str, str], str]:
     """Recover omitted or invalid keys without replacing translations already received."""
     results: dict[str, str] = {}
 
     def fill(keys: list[str], retry: bool) -> list[str]:
         try:
-            parsed = _strip_reasoning_and_parse_json(request(keys, retry))
-        except (ValueError, httpx.RequestError):
+            raw = _request_translation(lambda: request(keys, retry))
+            parsed = _strip_reasoning_and_parse_json(raw)
+        except ValueError:
             return keys
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code >= 500:
-                return keys
-            raise
         if not any(key in parsed for key in keys):
             for name in ("target_lines", "translations", "result", "data"):
                 nested = parsed.get(name)
@@ -1224,14 +1352,17 @@ def _translate_indexed_with_retry(
                 missing.append(key)
         return missing
 
-    missed = fill(list(sources), retry=False)
-    for start in range(0, len(missed), 5):
-        group = missed[start : start + 5]
-        unresolved = fill(group, retry=True)
-        if len(group) > 1:
-            for key in unresolved:
-                fill([key], retry=True)
-    return results
+    try:
+        missed = fill(list(sources), retry=False)
+        for start in range(0, len(missed), 5):
+            group = missed[start : start + 5]
+            unresolved = fill(group, retry=True)
+            if len(group) > 1:
+                for key in unresolved:
+                    fill([key], retry=True)
+    except TranslationServiceError as exc:
+        return results, str(exc)
+    return results, ""
 
 
 def translate_single_cue_with_context(
@@ -1242,7 +1373,7 @@ def translate_single_cue_with_context(
 ) -> str:
     """
     Context-aware single-row translation with ±3 surrounding bilingual rows!
-    Uses LLM Agent when configured, otherwise falls back to glossary-locked neural translation.
+    Uses the selected translation provider.
     """
     cfg = config or {}
     src_field = "en" if direction == "en_to_zh" else "zh"
@@ -1259,12 +1390,10 @@ def translate_single_cue_with_context(
             return ""
 
     provider = cfg.get("provider", "free")
-    llm_key = (cfg.get("llm_key") or "").strip()
-    llm_base = (cfg.get("llm_base") or "https://api.deepseek.com/v1").strip()
-    llm_model = (cfg.get("llm_model") or "deepseek-chat").strip()
     preset_id = str(cfg.get("preset") or "us_drama")
 
-    if provider == "llm" and (llm_key or "127.0.0.1" in llm_base or "localhost" in llm_base):
+    if provider == "llm":
+        llm_base, llm_key, llm_model = _llm_settings(cfg)
         persona = _resolve_agent_persona_prompt(cfg, src_lang=src_lang, to_lang=to_lang)
         glossary_pairs = parse_glossary_pairs(str(cfg.get("glossary") or ""))
         story_ctx = str(cfg.get("story_context") or "").strip()
@@ -1294,10 +1423,10 @@ def translate_single_cue_with_context(
             '严格只输出 JSON：{"translation": "译文内容"}'
         )
         with httpx.Client(timeout=45.0, trust_env=not _prefer_direct_no_proxy(llm_base)) as client:
-            raw = _post_chat_completion(
+            raw = _request_translation(lambda: _post_chat_completion(
                 client,
                 api_base=llm_base,
-                api_key=llm_key or "ollama",
+                api_key=llm_key,
                 model=llm_model,
                 messages=[
                     {"role": "system", "content": sys_msg},
@@ -1305,7 +1434,7 @@ def translate_single_cue_with_context(
                 ],
                 temperature=0.25,
                 json_mode=True,
-            )
+            ))
             try:
                 parsed = _strip_reasoning_and_parse_json(raw)
             except ValueError:
@@ -1359,7 +1488,7 @@ def _translate_batch_llm(
                 return _post_chat_completion(
                     client,
                     api_base=api_base,
-                    api_key=api_key or "ollama",
+                    api_key=api_key,
                     model=model,
                     messages=[
                         {"role": "system", "content": prompt},
@@ -1367,9 +1496,16 @@ def _translate_batch_llm(
                     ],
                 )
 
-            translated = _translate_indexed_with_retry(numbered_input, request, to_lang, preset_id)
+            translated, service_error = _translate_indexed_with_retry(numbered_input, request, to_lang, preset_id)
             for key, text in translated.items():
                 results[start + int(key)] = text
+
+            if service_error:
+                if not any(results):
+                    raise TranslationServiceError(service_error)
+                if progress:
+                    progress(service_error, 100)
+                break
 
             if progress:
                 pct = min(98, 20 + int(((start + len(chunk)) / max(1, len(texts))) * 78))
@@ -1383,7 +1519,11 @@ def translate_texts_list(
     direction: str = "en_to_zh",
     config: dict[str, Any] | None = None,
     progress: ProgressCallback | None = None,
+    *,
+    stats: TranslationStats | None = None,
 ) -> list[str]:
+    if stats is not None:
+        stats.pop("service_error", None)
     if not source_texts:
         return []
     cfg = config or {}
@@ -1397,27 +1537,25 @@ def translate_texts_list(
     preset_id = str(cfg.get("preset") or "us_drama")
 
     if provider == "llm":
-        llm_base = (cfg.get("llm_base") or "https://api.deepseek.com/v1").strip()
-        llm_key = (cfg.get("llm_key") or "").strip()
-        llm_model = (cfg.get("llm_model") or "deepseek-chat").strip()
-        if llm_key or "127.0.0.1" in llm_base or "localhost" in llm_base:
-            return _translate_batch_llm(
-                source_texts,
-                to_lang,
-                llm_base,
-                llm_key or "ollama",
-                llm_model,
-                glossary_pairs=glossary_pairs,
-                progress=progress,
-                persona_prompt=_resolve_agent_persona_prompt(cfg, src_lang=src_lang, to_lang=to_lang),
-                story_context=str(cfg.get("story_context") or "").strip(),
-                preset_id=preset_id,
-            )
+        llm_base, llm_key, llm_model = _llm_settings(cfg)
+        return _translate_batch_llm(
+            source_texts,
+            to_lang,
+            llm_base,
+            llm_key,
+            llm_model,
+            glossary_pairs=glossary_pairs,
+            progress=progress,
+            persona_prompt=_resolve_agent_persona_prompt(cfg, src_lang=src_lang, to_lang=to_lang),
+            story_context=str(cfg.get("story_context") or "").strip(),
+            preset_id=preset_id,
+        )
 
     turns = [_extract_dual_speaker_turns(line) or [line] for line in source_texts]
     segments = [part for line in turns for part in line]
     prepared_texts = _apply_glossary_placeholders(segments, glossary_pairs)
     translated_segments = [""] * len(segments)
+    service_error = ""
     for fn_name, fn in (
         ("极速神经网络批量翻译", _translate_batch_google_clients5),
         ("MyMemory 并发翻译", _translate_batch_mymemory),
@@ -1427,11 +1565,12 @@ def translate_texts_list(
             break
         if progress:
             progress(f"正在通过{fn_name}翻译 {len(pending)} 段台词…", 45)
-        raw_trans = fn([prepared_texts[i] for i in pending], to_lang, src_lang=src_lang)
+        raw_trans, provider_error = fn([prepared_texts[i] for i in pending], to_lang, src_lang=src_lang)
+        service_error = provider_error or service_error
         if len(raw_trans) != len(pending):
             continue
-        restored = _restore_glossary_placeholders(raw_trans, glossary_pairs)
-        for i, value in zip(pending, restored):
+        for i, raw in zip(pending, raw_trans):
+            value = _restore_glossary_placeholders(raw, prepared_texts[i], glossary_pairs)
             translated_segments[i] = _validated_translation(value, segments[i], to_lang, preset_id)
 
     result = []
@@ -1445,6 +1584,11 @@ def translate_texts_list(
             result.append(translated[0])
         else:
             result.append(" ".join(f"- {part}" for part in translated))
+    if service_error and not all(result):
+        if not any(result):
+            raise TranslationServiceError(service_error)
+        if stats is not None:
+            stats["service_error"] = service_error
     return result
 
 
@@ -1455,7 +1599,7 @@ def translate_subtitles(
     config: dict[str, Any] | None = None,
     progress: ProgressCallback | None = None,
     skip_foreign_notes: bool = False,
-    stats: dict[str, int] | None = None,
+    stats: TranslationStats | None = None,
 ) -> list[dict[str, Any]]:
     """
     Translate missing (or all) bilingual fields across subtitles.
@@ -1466,6 +1610,8 @@ def translate_subtitles(
       Stage 3 -> Missing-Line Self-Check Retry & Cinema Typography Polish
     """
     cfg = config or {}
+    if stats is not None:
+        stats.pop("service_error", None)
     provider = cfg.get("provider", "free")
     src_field = "en" if direction == "en_to_zh" else "zh"
     dst_field = "zh" if direction == "en_to_zh" else "en"
@@ -1505,13 +1651,10 @@ def translate_subtitles(
     effective_cfg = dict(cfg)
     effective_cfg["foreign_lang"] = src_lang if direction == "en_to_zh" else to_lang
     translated_count = 0
+    service_error = ""
 
     if provider == "llm":
-        llm_base = (cfg.get("llm_base") or "https://api.deepseek.com/v1").strip()
-        llm_key = (cfg.get("llm_key") or "").strip()
-        llm_model = (cfg.get("llm_model") or "deepseek-chat").strip()
-        if not llm_key and "127.0.0.1" not in llm_base and "localhost" not in llm_base:
-            raise ValueError("使用 AI 大模型精翻时，请先填写 API Key（或切换为“免配置极速翻译”）。")
+        llm_base, llm_key, llm_model = _llm_settings(cfg)
 
         persona_prompt = _resolve_agent_persona_prompt(effective_cfg, src_lang=src_lang, to_lang=to_lang)
         story_context = str(cfg.get("story_context") or "").strip()
@@ -1533,7 +1676,7 @@ def translate_subtitles(
                     src_lang=src_lang,
                     to_lang=to_lang,
                     api_base=llm_base,
-                    api_key=llm_key or "ollama",
+                    api_key=llm_key,
                     model=llm_model,
                     story_context=story_context,
                     existing_anchors=existing_anchors,
@@ -1616,7 +1759,7 @@ def translate_subtitles(
                     return _post_chat_completion(
                         client,
                         api_base=llm_base,
-                        api_key=llm_key or "ollama",
+                        api_key=llm_key,
                         model=llm_model,
                         messages=[
                             {"role": "system", "content": prompt},
@@ -1624,16 +1767,22 @@ def translate_subtitles(
                         ],
                     )
 
-                translated = _translate_indexed_with_retry(sources, request, to_lang, preset_id)
+                translated, service_error = _translate_indexed_with_retry(sources, request, to_lang, preset_id)
                 for key, value in translated.items():
                     updated[batch_indices[int(key)]][dst_field] = value
                 translated_count += len(translated)
+                if service_error:
+                    if not translated_count:
+                        raise TranslationServiceError(service_error)
+                    break
     else:
         if progress:
             progress(f"准备翻译 {len(source_texts)} 句台词…", 15)
+        free_stats: TranslationStats = {}
         translated_list = translate_texts_list(
-            source_texts, direction=direction, config=effective_cfg, progress=progress
+            source_texts, direction=direction, config=effective_cfg, progress=progress, stats=free_stats
         )
+        service_error = free_stats.get("service_error", "")
         for idx, trans_text in zip(indices_to_translate, translated_list):
             if trans_text:
                 updated[idx][dst_field] = trans_text
@@ -1642,10 +1791,14 @@ def translate_subtitles(
     missing = len(indices_to_translate) - translated_count
     if stats is not None:
         stats.update(translated=translated_count, missing=missing)
+        if service_error:
+            stats["service_error"] = service_error
     if progress:
         message = f"已翻译 {translated_count} 句"
         if missing:
             message += f"，仍有 {missing} 句未收到完整译文"
+        if service_error:
+            message += f"。{service_error}"
         progress(message, 100)
 
     return updated

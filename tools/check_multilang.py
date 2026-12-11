@@ -17,6 +17,7 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+import app  # noqa: E402
 from app import _build_trans_cfg, _resolve_export_lang_suffix  # noqa: E402
 from core import media_ai, tmdb  # noqa: E402
 from core.subtitles import (  # noqa: E402
@@ -291,29 +292,29 @@ def check_translation_missing_results() -> None:
     assert stats == {"translated": 1, "missing": 1} and len(calls) == 3
 
     with (
-        patch.object(media_ai, "_translate_batch_google_clients5", return_value=["记得我吗？", ""]),
-        patch.object(media_ai, "_translate_batch_mymemory", return_value=["小心！"]) as fallback,
+        patch.object(media_ai, "_translate_batch_google_clients5", return_value=(["记得我吗？", ""], "")),
+        patch.object(media_ai, "_translate_batch_mymemory", return_value=(["小心！"], "")) as fallback,
     ):
         result = media_ai.translate_texts_list(["覚えてる？", "危ない！"])
     assert result == ["记得我吗？", "小心！"]
     assert fallback.call_args.args[0] == ["危ない！"]
 
     with (
-        patch.object(media_ai, "_translate_batch_google_clients5", return_value=["I do.", "지금 뭐 하는 거야?", "Taylor Swift"]),
-        patch.object(media_ai, "_translate_batch_mymemory", return_value=["我愿意", "你在干什么？"]) as fallback,
+        patch.object(media_ai, "_translate_batch_google_clients5", return_value=(["I do.", "지금 뭐 하는 거야?", "Taylor Swift"], "")),
+        patch.object(media_ai, "_translate_batch_mymemory", return_value=(["我愿意", "你在干什么？"], "")) as fallback,
     ):
         result = media_ai.translate_texts_list(["I do.", "지금 뭐 하는 거야?", "Taylor Swift"])
     assert result == ["我愿意", "你在干什么？", "Taylor Swift"]
     assert fallback.call_args.args[0] == ["I do.", "지금 뭐 하는 거야?"]
 
-    with patch.object(media_ai, "_translate_batch_google_clients5", return_value=[""]) as google:
+    with patch.object(media_ai, "_translate_batch_google_clients5", return_value=([""], "")) as google:
         with patch.object(media_ai.httpx, "Client") as client:
             unknown = media_ai.translate_texts_list(["Zanzibar"])
     assert unknown == [""] and google.call_args.kwargs["src_lang"] == "auto"
     client.assert_not_called()
 
     # A missing Kanji-only cue inherits Japanese from the complete track, not just the untranslated subset.
-    with patch.object(media_ai, "_translate_batch_google_clients5", return_value=["没事了"]) as google:
+    with patch.object(media_ai, "_translate_batch_google_clients5", return_value=(["没事了"], "")) as google:
         kanji_only = media_ai.translate_subtitles([{"en": "うん", "zh": "嗯"}, {"en": "大丈夫", "zh": ""}])
     assert kanji_only[1]["zh"] == "没事了" and google.call_args.kwargs["src_lang"] == "ja"
 
@@ -378,7 +379,7 @@ def check_whisper_and_translation_agent() -> None:
         ["フリーレンが来た", "도현아 빨리 와", "bonjour françois!"], pairs
     )
     assert all("[[EZG" in m for m in masked), masked
-    restored = media_ai._restore_glossary_placeholders(masked, pairs)
+    restored = [media_ai._restore_glossary_placeholders(text, text, pairs) for text in masked]
     assert restored == ["芙莉莲が来た", "道贤아 빨리 와", "bonjour 弗朗索瓦!"]
 
     # 4) Offline 3-stage LLM Agent check for auto-detected Japanese -> Traditional Chinese (zh-TW)
@@ -445,6 +446,197 @@ def check_whisper_and_translation_agent() -> None:
     }
 
 
+def check_translation_service_and_validation() -> None:
+    rows = [{"zh": "", "en": f"This is line {i}."} for i in range(36)]
+    cfg = {"provider": "llm", "llm_base": "http://localhost/v1", "agent_mode": False}
+
+    for base in ("https://example.test/v1", "https://localhost.example.test/v1"):
+        missing_key = {**cfg, "llm_base": base}
+        with patch.object(media_ai.httpx, "Client") as client:
+            for translate in (
+                lambda: media_ai.translate_single_cue_with_context(rows, 0, config=missing_key),
+                lambda: media_ai.translate_texts_list([rows[0]["en"]], config=missing_key),
+                lambda: media_ai.translate_subtitles(rows, config=missing_key),
+            ):
+                try:
+                    translate()
+                except ValueError as exc:
+                    assert "API Key" in str(exc)
+                else:
+                    raise AssertionError("A remote LLM without a key must not translate")
+            client.assert_not_called()
+
+    call_count = 0
+    request = httpx.Request("POST", "http://localhost/v1/chat/completions")
+    limit = httpx.HTTPStatusError(
+        "Rate limited", request=request, response=httpx.Response(429, headers={"Retry-After": "2"}, request=request),
+    )
+
+    def reply_then_limit(_client, **opts):
+        nonlocal call_count
+        call_count += 1
+        if call_count > 1:
+            raise limit
+        keys = json.loads(opts["messages"][-1]["content"])["target_lines"]
+        return json.dumps({key: "已翻译台词" for key in keys})
+
+    stats: media_ai.TranslationStats = {}
+    with (
+        patch.object(media_ai, "_post_chat_completion", side_effect=reply_then_limit),
+        patch.object(media_ai.time, "sleep") as sleep,
+    ):
+        result = media_ai.translate_subtitles(rows, config=cfg, stats=stats)
+    assert call_count == 4 and [call.args[0] for call in sleep.call_args_list] == [2, 2]
+    assert all(row["zh"] == "已翻译台词" for row in result[:18]) and result[18:] == rows[18:]
+    assert stats["translated"] == 18 and stats["missing"] == 18 and "429" in stats["service_error"]
+
+    with (
+        patch.object(media_ai, "_post_chat_completion", side_effect=httpx.ConnectError("offline")) as post,
+        patch.object(media_ai.time, "sleep"),
+    ):
+        try:
+            media_ai.translate_subtitles(rows, config=cfg)
+        except media_ai.TranslationServiceError:
+            pass
+        else:
+            raise AssertionError("A persistent service outage must stop the job")
+    assert post.call_count == 3
+
+    with patch.object(media_ai, "_post_chat_completion", side_effect=['{"0":"我们先回家吧"}', '{"0":"Let’s go home first."}']) as post:
+        reverse = media_ai.translate_subtitles([{"zh": "我们先回家吧。", "en": ""}], direction="zh_to_en", config=cfg, stats=stats)
+    assert reverse[0]["en"] == "Let’s go home first." and post.call_count == 2
+    assert "service_error" not in stats and stats["missing"] == 0
+    assert media_ai._validated_translation("東京", "東京", "ja", "us_drama") == "東京"
+
+    with (
+        patch.object(media_ai, "_translate_batch_google_clients5", return_value=(["请 [[EZG 0]] 等一下", "请直接进来"], "")),
+        patch.object(media_ai, "_translate_batch_mymemory", return_value=(["请让 [[EZG0]] 进来"], "")) as fallback,
+    ):
+        glossary = media_ai.translate_texts_list(["Wait here, Will.", "Come in, Will."], config={"glossary": "Will=威尔"})
+    assert glossary == ["请 威尔 等一下", "请让 威尔 进来"]
+    assert fallback.call_args.args[0] == ["Come in, [[EZG0]]."]
+
+
+def check_provider_interruptions() -> None:
+    rows = [{"zh": "", "en": f"This is line {i}."} for i in range(90)]
+    real_client = httpx.Client
+
+    def use_transport(handler):
+        transport = httpx.MockTransport(handler)
+        return patch.object(media_ai.httpx, "Client", side_effect=lambda **opts: real_client(transport=transport, **opts))
+
+    visited: list[str] = []
+
+    def free_provider(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        visited.append(host)
+        if host == "clients5.google.com" and len(visited) == 1:
+            source = parse_qs(request.content.decode())["q"]
+            return httpx.Response(200, json=["保留这条译文"] * len(source))
+        raise httpx.ConnectError("offline", request=request)
+
+    stats: media_ai.TranslationStats = {}
+    with use_transport(free_provider):
+        partial = media_ai.translate_subtitles(rows, config={"foreign_lang": "en"}, stats=stats)
+    assert all(row["zh"] == "保留这条译文" for row in partial[:25]) and partial[25:] == rows[25:]
+    assert stats["translated"] == 25 and stats["missing"] == 65 and stats["service_error"]
+    assert visited.count("clients5.google.com") == 3
+    assert visited.count("api.mymemory.translated.net") == 12
+
+    visited.clear()
+
+    def free_provider_limited(request: httpx.Request) -> httpx.Response:
+        visited.append(request.url.host)
+        if request.url.host == "clients5.google.com":
+            return httpx.Response(429)
+        return httpx.Response(200, json={"responseStatus": 429})
+
+    with use_transport(free_provider_limited):
+        try:
+            media_ai.translate_subtitles(rows, config={"foreign_lang": "en"})
+        except media_ai.TranslationServiceError as exc:
+            assert "429" in str(exc)
+        else:
+            raise AssertionError("Free provider limits must be reported as service failures")
+    assert visited.count("clients5.google.com") == 1
+    assert visited.count("api.mymemory.translated.net") == 6
+
+    cfg = {"provider": "llm", "llm_base": "http://localhost/v1"}
+    for response, agent_mode, expected in (
+        (lambda: httpx.Response(429, headers={"Retry-After": "60"}), True, "429"),
+        (lambda: httpx.Response(200, json={"error": {"code": "provider_unavailable"}}), False, "有效的消息"),
+        (lambda: httpx.Response(200, text="<html>Bad gateway</html>"), False, "可解析的 JSON"),
+        (lambda: httpx.Response(200, json={"choices": [{"message": {"content": None}}]}), False, "未返回可用内容"),
+    ):
+        visited.clear()
+
+        def llm_provider(request: httpx.Request) -> httpx.Response:
+            visited.append(request.url.host)
+            return response()
+
+        with use_transport(llm_provider), patch.object(media_ai.time, "sleep") as sleep:
+            try:
+                media_ai.translate_subtitles(rows, config={**cfg, "agent_mode": agent_mode})
+            except media_ai.TranslationServiceError as exc:
+                assert expected in str(exc)
+            else:
+                raise AssertionError("A provider-wide failure must stop further translation calls")
+        assert visited == ["localhost"]
+        sleep.assert_not_called()
+
+    def llm_truncated_batch(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        keys = json.loads(payload["messages"][-1]["content"])["target_lines"]
+        if len(keys) > 5:
+            choice = {"finish_reason": "length", "message": {"content": None}}
+        else:
+            choice = {"message": {"content": json.dumps({key: "补译成功" for key in keys})}}
+        return httpx.Response(200, json={"choices": [choice]})
+
+    with use_transport(llm_truncated_batch):
+        recovered = media_ai.translate_subtitles(rows[:18], config={**cfg, "agent_mode": False})
+    assert all(row["zh"] == "补译成功" for row in recovered)
+
+    for content in (None, "<think>Reasoning only", {"text": "OK"}, "<think>Done</think>OK"):
+        def llm_probe(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+        with use_transport(llm_probe):
+            status = media_ai.test_llm_api_connection(cfg["llm_base"], "", "test-model")
+        if content == "<think>Done</think>OK":
+            assert status["ok"] and status["reply"] == "OK"
+        else:
+            assert not status["ok"] and "未返回可用内容" in status["error"]
+
+
+def check_asr_keeps_cues_after_translation_failure() -> None:
+    rows = [{"en": "Hello there.", "zh": "", "start_ms": 0, "end_ms": 1000}]
+    with tempfile.TemporaryDirectory() as td:
+        video = Path(td) / "test.mp4"
+        video.touch()
+        for base, attempts, reason in (
+            ("http://localhost/v1", 3, "无法连接翻译服务"),
+            ("https://example.test/v1", 0, "API Key"),
+        ):
+            state = app.AppState()
+            state.video_path = video
+            with (
+                patch.object(app, "STATE", state),
+                patch.object(app, "save_settings", return_value={"trans_provider": "llm", "llm_base": base}),
+                patch.object(app.threading, "Thread") as thread,
+                patch.object(media_ai, "transcribe_video", return_value=rows),
+                patch.object(media_ai, "_post_chat_completion", side_effect=httpx.ConnectError("offline")) as post,
+                patch.object(media_ai.time, "sleep"),
+            ):
+                thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+                assert app.DesktopBridgeApi().start_ai_workflow("asr_and_translate", [], {})["ok"]
+            status = state.get_task()
+            assert not status["running"] and not status["error"]
+            assert status["result"]["subtitles"] == rows
+            assert "听写完成" in status["message"] and "翻译失败" in status["message"] and reason in status["message"]
+            assert post.call_count == attempts
+
+
 def check_ui_dom_bindings() -> None:
     import re
 
@@ -467,5 +659,8 @@ if __name__ == "__main__":
     check_japanese_srt_and_smart_cleanup()
     check_translation_missing_results()
     check_whisper_and_translation_agent()
+    check_translation_service_and_validation()
+    check_provider_interruptions()
+    check_asr_keeps_cues_after_translation_failure()
     check_ui_dom_bindings()
     print("All multi-language encoding, parsing, SDH, split, ASR & Agent translation checks passed.")

@@ -124,6 +124,35 @@ def main() -> None:
         assert sources[2].read_text(encoding="utf-8").endswith("This is episode 2.\n")
         assert not list(output.glob("*.tmp"))
 
+        forward = root / "Forward.S02E01.srt"
+        later = root / "Forward.S02E02.srt"
+        chinese = "1\n00:00:01,000 --> 00:00:02,000\n我们先回家吧。\n"
+        forward.write_text(chinese, encoding="utf-8")
+        later.write_text(chinese + "\n2\n00:00:04,000 --> 00:00:06,000\n你好\nこんにちは\n", encoding="utf-8")
+        auto_batch = prepare_season_batch([str(forward), str(later)])
+        with patch.object(media_ai, "_translate_batch_google_clients5", return_value=(["まず家に帰りましょう"], "")) as google:
+            auto_result = translate_season(
+                auto_batch["files"], output, **{**args, "direction": "zh_to_en", "config_for": lambda _: {}},
+            )
+        assert [row["status"] for row in auto_result["files"]] == ["done", "done"]
+        assert [call.args[1] for call in google.call_args_list] == ["ja", "ja"]
+
+        interrupted_output = root / "interrupted"
+        interrupted_output.mkdir()
+
+        def interrupted(cues, *, stats, **_):
+            stats.update(translated=1, missing=1, service_error="请求过于频繁（HTTP 429）")
+            return [{**cue, "en": "まず家に帰りましょう"} for cue in cues]
+
+        with patch.object(media_ai, "translate_subtitles", side_effect=interrupted) as translate:
+            interrupted_result = translate_season(
+                auto_batch["files"], interrupted_output, **{**args, "direction": "zh_to_en", "config_for": lambda _: {}},
+            )
+        assert translate.call_count == 1 and interrupted_result["total"] == 2
+        row = interrupted_result["files"][0]
+        assert row["status"] == "partial" and "429" in row["service_error"]
+        assert "まず家に帰りましょう" in Path(row["output"]).read_text("utf-8-sig")
+
     print("Season order, single TMDB season load, per-episode context, stop, and output retry passed")
 
 

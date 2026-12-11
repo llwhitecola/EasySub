@@ -198,7 +198,7 @@ function paintSeasonFiles(result = null) {
     const row = results.get(file.path);
     const messages = {
       done: "已保存 · " + (row?.translated ?? 0) + " 句译文",
-      partial: "待补译 · " + (row?.missing ?? 0) + " 句未收到完整译文",
+      partial: "待补译 · " + (row?.missing ?? 0) + " 句未收到完整译文" + (row?.service_error ? " · " + row.service_error : ""),
       skipped: "已跳过 · 目标文件已存在",
       failed: row?.error || "处理失败",
     };
