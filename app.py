@@ -32,7 +32,16 @@ if sys.stderr is None:
 os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost")
 os.environ.setdefault("no_proxy", "127.0.0.1,localhost")
 
-import webview
+try:
+    import webview
+except ImportError:
+    if __name__ == "__main__" and os.name == "nt":
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(
+            None, "无法加载 pywebview。请在项目目录运行 python -m pip install -r requirements.txt 后重试。",
+            "EasySub Studio 启动失败", 0x10,
+        )
+    raise
 
 # Only lightweight pure-Python subtitle parser is imported at startup for instant window launch!
 from core.subtitles import (
@@ -53,6 +62,7 @@ from core.subtitles import (
     parse_ass,
     parse_plain_text,
     read_text_auto_encoding,
+    remaining_overlaps,
     smart_split_long_subtitles,
     split_dual_speaker_and_clean_dashes,
     split_subtitle_cue_in_two,
@@ -160,7 +170,39 @@ class AppState:
 STATE = AppState()
 
 
-def load_settings() -> dict[str, Any]:
+_SETTINGS_LOCK = threading.RLock()
+_SETTINGS_WARNING = ""
+_SECRET_FIELDS = {"asr_api_key", "llm_key", "tmdb_credential"}
+_SAVED_SECRET = "••••••••"
+
+
+def _public_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    return {key: _SAVED_SECRET if key in _SECRET_FIELDS and value else value for key, value in settings.items()}
+
+
+def _report_failure(exc: BaseException) -> None:
+    # Avoid request bodies, credentials, local file paths and subtitle text in diagnostics.
+    import logging
+    from logging.handlers import RotatingFileHandler
+
+    try:
+        logger = logging.getLogger("easysub.tasks")
+        if not logger.handlers:
+            handler = RotatingFileHandler(USER_DATA_DIR / "easysub.log", maxBytes=512_000,
+                                          backupCount=2, encoding="utf-8")
+            handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
+            logger.addHandler(handler)
+            logger.propagate = False
+        frames = traceback.extract_tb(exc.__traceback__)
+        logger.error("%s %s", type(exc).__name__, " > ".join(
+            f"{Path(frame.filename).name}:{frame.lineno} {frame.name}" for frame in frames
+        ))
+    except OSError:
+        traceback.print_exc()
+
+
+def load_settings(*, for_update: bool = False) -> dict[str, Any]:
+    global _SETTINGS_WARNING
     defaults = {
         "asr_engine": "local",
         "asr_model_size": "base",
@@ -183,13 +225,29 @@ def load_settings() -> dict[str, Any]:
         "llm_model": "deepseek-chat",
         "ui": {},
     }
-    if SETTINGS_PATH.exists():
-        try:
-            saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
+    with _SETTINGS_LOCK:
+        if SETTINGS_PATH.exists():
+            try:
+                saved = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
+                if not isinstance(saved, dict):
+                    raise ValueError("配置格式错误")
                 defaults.update(saved)
-        except Exception:
-            pass
+            except ValueError:
+                # Keep a damaged file for recovery before allowing a new configuration.
+                from uuid import uuid4
+                backup = SETTINGS_PATH.with_name(f"settings.corrupt-{uuid4().hex}.json")
+                try:
+                    SETTINGS_PATH.replace(backup)
+                except OSError:
+                    if for_update:
+                        raise
+                    _SETTINGS_WARNING = "配置损坏且无法备份，已保留原文件，请检查目录权限。"
+                else:
+                    _SETTINGS_WARNING = f"配置损坏，已备份至 {backup.name}，本次使用默认设置。"
+            except OSError:
+                if for_update:
+                    raise
+                _SETTINGS_WARNING = "无法读取配置，已保留原文件，请检查文件权限。"
     if not isinstance(defaults.get("ui"), dict):
         defaults["ui"] = {}
     return defaults
@@ -268,17 +326,17 @@ def save_custom_presets_list(items: list[dict[str, Any]]) -> None:
     )
 
 
-_SETTINGS_LOCK = threading.Lock()
-
-
 def save_settings(new_settings: dict[str, Any]) -> dict[str, Any]:
     # Each bridge call runs on its own thread; read-modify-write has to be one step.
     with _SETTINGS_LOCK:
-        merged = load_settings()
-        merged.update(new_settings)
-        SETTINGS_PATH.write_text(
-            json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
+        merged = load_settings(for_update=True)
+        merged.update({k: v for k, v in new_settings.items() if k not in _SECRET_FIELDS or v != _SAVED_SECRET})
+        temp = SETTINGS_PATH.with_suffix(".json.tmp")
+        try:
+            temp.write_text(json.dumps(merged, ensure_ascii=False, indent=2), encoding="utf-8")
+            temp.replace(SETTINGS_PATH)
+        finally:
+            temp.unlink(missing_ok=True)
     return merged
 
 
@@ -343,10 +401,15 @@ class LocalStudioHTTPHandler(SimpleHTTPRequestHandler):
         super().do_GET()
 
     def _serve_media_range(self, send_body: bool = True) -> None:
+        if self.headers.get("Host", "").lower() not in (
+            f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"
+        ):
+            self.send_error(HTTPStatus.FORBIDDEN)
+            return
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         media_id = (query.get("id") or [""])[0]
         with STATE.lock:
-            media_file = STATE.media.get(media_id) or STATE.playable_path
+            media_file = STATE.media.get(media_id)
         if not media_file or not media_file.exists():
             self.send_error(HTTPStatus.NOT_FOUND, "No media loaded")
             return
@@ -521,7 +584,8 @@ class DesktopBridgeApi:
 
         return {
             "presets": DEFAULT_PRESETS + load_custom_presets(),
-            "settings": load_settings(),
+            "settings": _public_settings(load_settings()),
+            "settings_warning": _SETTINGS_WARNING,
             "app_dir": str(APP_DIR),
             "version": VERSION_PATH.read_text(encoding="utf-8").strip() if VERSION_PATH.exists() else "",
             "autosave_meta": autosave_meta,
@@ -621,7 +685,7 @@ class DesktopBridgeApi:
         self, subtitles: list[dict[str, Any]]
     ) -> dict[str, Any]:
         out, stats = smart_split_long_subtitles(
-            subtitles, waveform=STATE.waveform, use_fast_anchor_hints=True
+            subtitles, waveform=STATE.waveform, use_fast_anchor_hints=False
         )
         return {"ok": True, "subtitles": out, **stats}
 
@@ -771,12 +835,13 @@ class DesktopBridgeApi:
 
                 # 2.5 Intelligently split overlong sentences (linguistic + waveform + anchor + inversion protection)
                 if options.get("split_long_cues", True):
-                    STATE.set_task(True, "正在按语法意群、声波气口与词义锚点分割长句…", 62)
+                    online = options.get("online_anchors") is True
+                    STATE.set_task(True, "正在使用 Google 在线词义对齐…" if online else "正在本地分割长句…", 62)
                     work, long_st = smart_split_long_subtitles(
                         work,
                         split_dual=bool(options.get("split_dual_speaker", True)),
                         waveform=STATE.waveform,
-                        use_fast_anchor_hints=True,
+                        use_fast_anchor_hints=online,
                     )
                     if long_st["split_count"] > 0:
                         summary_parts.append(f"智能分割长句 {long_st['split_count']} 处")
@@ -789,6 +854,8 @@ class DesktopBridgeApi:
                     work, ov_cnt = fix_overlapping_timestamps(work)
                     if ov_cnt > 0:
                         summary_parts.append(f"消除时间轴重叠 {ov_cnt} 处")
+                    if residual := remaining_overlaps(work):
+                        summary_parts.append(f"仍有 {residual} 处时间轴重叠，请手动检查")
 
                 # 4. Optional AI batch fill for remaining missing translations
                 if options.get("fill_missing_ai", False):
@@ -837,7 +904,7 @@ class DesktopBridgeApi:
                 )
                 STATE.set_task(False, msg, 100, result={"subtitles": work})
             except Exception as exc:
-                traceback.print_exc()
+                _report_failure(exc)
                 STATE.set_task(False, "", 0, error=str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -845,13 +912,21 @@ class DesktopBridgeApi:
 
     def update_user_settings(self, settings: dict[str, Any]) -> dict[str, Any]:
         merged = save_settings(settings or {})
-        return {"ok": True, "settings": merged}
+        return {"ok": True, "settings": _public_settings(merged)}
+
+    def reveal_api_key(self, field: str) -> dict[str, Any]:
+        # Used only by the existing eye buttons, never during bootstrap or autosave.
+        if field not in ("llm_key", "asr_api_key"):
+            return {"ok": False}
+        return {"ok": True, "value": load_settings().get(field, "")}
 
     def lookup_tmdb_media(
         self, name: str, from_file: bool = True, credential: str = "", series_only: bool = False,
     ) -> dict[str, Any]:
         from core.tmdb import TmdbError, configured_credential, search_media
 
+        if credential == _SAVED_SECRET:
+            credential = load_settings().get("tmdb_credential", "")
         credential = configured_credential(credential)
         if not credential:
             return {"ok": False, "needs_credential": True}
@@ -866,6 +941,8 @@ class DesktopBridgeApi:
         from core.tmdb import TmdbError, configured_credential, load_metadata
 
         try:
+            if credential == _SAVED_SECRET:
+                credential = load_settings().get("tmdb_credential", "")
             metadata = load_metadata(configured_credential(credential), candidate, whole_season=whole_season)
             return {"ok": True, "metadata": metadata}
         except TmdbError as exc:
@@ -1062,10 +1139,16 @@ class DesktopBridgeApi:
             path = Path(raw_path)
             ext = path.suffix.lower()
             ass_original_style: dict[str, Any] = {}
-            if ext in (".ass", ".ssa") and action == "replace":
-                loaded = parse_ass(read_text_auto_encoding(path), lang_hint, original_style=ass_original_style)
+            warnings: list[str] = []
+            if ext in (".ass", ".ssa"):
+                loaded = parse_ass(read_text_auto_encoding(path), lang_hint,
+                                   original_style=ass_original_style if action == "replace" else None,
+                                   warnings=warnings)
             else:
                 loaded = load_subtitle_file(path, lang_hint=lang_hint)
+            warning = f"{warnings[0]} 共跳过 {len(warnings)} 行。" if warnings else ""
+            if warning and not loaded:
+                return {"ok": False, "error": warning}
             if action == "merge" and current_subtitles:
                 merged, stats = merge_two_subtitles(
                     current_subtitles,
@@ -1080,6 +1163,7 @@ class DesktopBridgeApi:
                     "ok": True,
                     "file_name": path.name,
                     "subtitles": merged,
+                    "warning": warning,
                     "count": len(merged),
                     "matched_count": stats["matched_count"],
                     "unmatched_secondary": stats["unmatched_secondary"],
@@ -1088,6 +1172,7 @@ class DesktopBridgeApi:
                 "ok": True,
                 "file_name": path.name,
                 "subtitles": loaded,
+                "warning": warning,
                 "count": len(loaded),
             }
             if ext == ".json":
@@ -1328,7 +1413,7 @@ class DesktopBridgeApi:
                     result={"subtitles": subs},
                 )
             except Exception as exc:
-                traceback.print_exc()
+                _report_failure(exc)
                 STATE.set_task(False, "", 0, error=str(exc))
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1470,7 +1555,9 @@ class DesktopBridgeApi:
             return {"ok": False, "error": "后台已有任务正在运行中，请稍候…"}
         if not subtitles:
             return {"ok": False, "error": "当前字幕列表为空，请先输入或导入字幕！"}
-        if lang_mode != "en_only" and any(row.get("motion") for row in subtitles):
+        if any(row.get("motion") and (
+            (lang_mode != "en_only" and row.get("zh")) or (lang_mode != "zh_only" and row.get("en"))
+        ) for row in subtitles):
             return {"ok": False, "error": "跟随标注的动态位置请使用 ASS 导出"}
         dll = load_settings().get("sup_vsfiltermod_dll") if renderer == "vsfiltermod" else None
 
@@ -1520,7 +1607,7 @@ class DesktopBridgeApi:
                     result={"sup_done": True, "saved_path": str(out_path), "details": res},
                 )
             except Exception as exc:
-                traceback.print_exc()
+                _report_failure(exc)
                 STATE.set_task(False, "", 0, error=f"SUP 压制失败: {exc}")
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1615,7 +1702,7 @@ class DesktopBridgeApi:
                     },
                 )
             except Exception as exc:
-                traceback.print_exc()
+                _report_failure(exc)
                 STATE.set_task(False, "", 0, error=f"ASS 转 SUP 失败: {exc}")
 
         threading.Thread(target=worker, daemon=True).start()
@@ -1701,4 +1788,14 @@ if __name__ == "__main__":
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("EasySub.Studio")
         except Exception:
             pass
-    main()
+    try:
+        main()
+    except Exception as exc:
+        _report_failure(exc)
+        if os.name == "nt":
+            import ctypes
+            ctypes.windll.user32.MessageBoxW(
+                None, f"启动失败（{type(exc).__name__}），请检查 {USER_DATA_DIR / 'easysub.log'}",
+                "EasySub Studio", 0x10,
+            )
+        raise

@@ -1,14 +1,14 @@
 /* Opening video / audio, drag & drop, the media chip in the header. */
 
 import { byId, fmtTime } from "./util.js";
-import { clearDemo, emit, invalidate, normalizeCues, on, replaceCues, state, syncDuration } from "./store.js";
+import { isCurrent, jobMark, clearDemo, emit, invalidate, normalizeCues, on, replaceCues, state, syncDuration } from "./store.js";
 import { toast, withBusy } from "./feedback.js";
 import { call } from "./bridge.js";
 import { attachMedia, isPlaying, seekTo } from "./player.js";
 import { setWaveform } from "./timeline.js";
 import { stageBusy, syncBackdrop } from "./stage.js";
 import { applyStyle } from "./styles.js";
-import { undoAction } from "./cues.js";
+import { acceptReply, undoAction } from "./cues.js";
 
 const SUB_EXT = /\.(srt|ass|ssa|vtt|txt|json)$/i;
 let loadToken = 0;
@@ -44,6 +44,7 @@ export async function openVideoDialog(btn) {
 /** keepCues: restoring a draft must never be overwritten by a same-name subtitle file. */
 export async function loadVideo(path, { keepCues = false } = {}) {
   const request = ++loadToken;
+  const beforeLoad = jobMark();
   inflight++;
   stageBusy("正在准备预览…");
   const res = await call("load_video_by_path", path);
@@ -56,6 +57,8 @@ export async function loadVideo(path, { keepCues = false } = {}) {
   }
   lastAccepted = request;
 
+  // Remuxing or transcoding can take minutes. Check before changing the media ID.
+  const unchanged = isCurrent(beforeLoad);
   const media = ++state.mediaId;
   unplayable = false;
   state.mediaLoaded = true;
@@ -74,9 +77,15 @@ export async function loadVideo(path, { keepCues = false } = {}) {
   loadWaveform(media); // in the background: nothing else waits for it
 
   if (!keepCues) {
+    if (res.matching_subtitle_path && !unchanged) {
+      toast("影片准备期间字幕有变动，已保留当前编辑，未自动载入同名字幕");
+      return true;
+    }
     if (res.matching_subtitle_path) {
+      const mark = jobMark();
       const sub = await call("load_subtitle_by_path", res.matching_subtitle_path, "replace", "auto", "time", []);
-      if (media !== state.mediaId) return false;
+      if (media !== state.mediaId || !acceptReply(mark)) return false;
+      if (!sub.ok && sub.error) toast(sub.error, { type: "error" });
       if (sub.ok && sub.subtitles?.length) {
         replaceImportedCues(sub, "载入同名字幕");
         toast(`已载入影片和同名字幕 ${sub.file_name}（${sub.count} 句）`, { type: "success", action: undoAction() });
@@ -107,11 +116,13 @@ async function loadWaveform(media) {
 
 /** Replace the list with a subtitle / project file. */
 export async function loadSubtitleFile(path) {
+  const mark = jobMark();
   const res = await call("load_subtitle_by_path", path, "replace", "auto", "time", []);
-  return applyLoadedSubtitles(res);
+  return acceptReply(mark) && applyLoadedSubtitles(res);
 }
 
 function replaceImportedCues(res, label) {
+  if (res.warning) toast(res.warning, { type: "error", ms: 10000 });
   replaceCues(res.subtitles, label, {
     sourceName: res.file_name || "",
     includeStyle: Boolean(res.style),

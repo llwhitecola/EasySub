@@ -1,7 +1,7 @@
 /* Every operation that changes cues lives here, so undo and redraw stay consistent. */
 
 import { fmtTime } from "./util.js";
-import { emit, historyMark, isTop, isTopRight, pushHistory, reindex, replaceCues, state, syncDuration, trimmed } from "./store.js";
+import { emit, historyMark, isCurrent, jobMark, isTop, isTopRight, pushHistory, reindex, replaceCues, state, syncDuration, trimmed } from "./store.js";
 import { toast } from "./feedback.js";
 import { call } from "./bridge.js";
 import { seekTo } from "./player.js";
@@ -19,6 +19,13 @@ const undoAction = () => {
     },
   };
 };
+
+/** Short bridge operations can be rerun if the source changed while awaiting a reply. */
+export function acceptReply(mark) {
+  if (isCurrent(mark)) return true;
+  toast("等待期间影片或字幕有变动，已保留当前编辑，请重新操作");
+  return false;
+}
 
 /* ---------- selection ---------- */
 export function selectCue(idx, { seek = false, reveal = true, focus = "" } = {}) {
@@ -112,6 +119,10 @@ export function shiftAll(deltaMs) {
 /* ---------- structure ---------- */
 export function addCueAt(ms) {
   pushHistory("新建一句");
+  if (state.isDemo) {
+    state.subtitles = [];
+    state.isDemo = false;
+  }
   const start = Math.max(0, Math.round(ms));
   let at = state.subtitles.findIndex((c) => c.start_ms > start);
   if (at < 0) at = state.subtitles.length;
@@ -122,6 +133,7 @@ export function addCueAt(ms) {
 }
 
 export function insertAfter(idx) {
+  if (state.isDemo) return addCueAt(state.currentTimeMs);
   const cue = state.subtitles[idx];
   if (!cue) return;
   pushHistory("插入新行");
@@ -186,7 +198,10 @@ export async function splitCue(idx) {
   }
   const prevRef = idx > 0 ? state.subtitles[idx - 1] : null;
   const nextRef = idx + 1 < state.subtitles.length ? state.subtitles[idx + 1] : null;
+  const mark = jobMark();
   const res = await call("split_cue_item", cue, wfHint, prevRef, nextRef);
+  if (!acceptReply(mark)) return;
+  if (res.too_short) return toast("这句不足 0.5 秒，无法再拆成两句，已保留原时间");
   if (!res.ok) {
     if (res.error) toast(res.error, { type: "error" });
     return;
@@ -242,7 +257,7 @@ export function togglePos(idx) {
 export async function translateCue(idx) {
   const cue = state.subtitles[idx];
   if (!cue) return;
-  if (isMotion(cue)) return toast("请在中文栏编辑跟随标注");
+  if (isMotion(cue)) return toast("请在台词栏编辑跟随标注");
   if (!trimmed(cue.en) && !trimmed(cue.zh)) {
     toast("先在中文或外语任意一栏填上内容，再点智能补全");
     return;
@@ -296,13 +311,15 @@ export async function translateCue(idx) {
 /* Each returns a short result that the one-click button shows in place of its label. */
 export async function cleanPunctuation({ quiet = false } = {}) {
   if (!state.subtitles.length) return toast("还没有字幕");
+  const mark = jobMark();
   const res = await call("clean_us_drama_punctuation", state.subtitles);
+  if (!acceptReply(mark)) return;
   if (!res.ok) return res.error && toast(res.error, { type: "error" });
-  if (!res.changed_count) {
+  if (!res.changed_count && !res.split_count) {
     if (!quiet) toast("标点都已符合规范，没有需要改的");
     return "无需改动";
   }
-  replaceCues(res.subtitles, "标点清洗", { select: state.selectedIdx });
+  replaceCues(res.subtitles, "标点清洗", { select: state.selectedIdx, demo: state.isDemo });
   const splitMsg = res.split_count ? `，并拆开 ${res.split_count} 处双人对话` : "";
   toast(`已规范 ${res.changed_count} 处标点${splitMsg}`, { type: "success", action: undoAction() });
   return `改了 ${res.changed_count} 处`;
@@ -310,7 +327,9 @@ export async function cleanPunctuation({ quiet = false } = {}) {
 
 export async function splitLongCues({ quiet = false } = {}) {
   if (!state.subtitles.length) return toast("还没有字幕");
+  const mark = jobMark();
   const res = await call("split_long_cues_batch", state.subtitles);
+  if (!acceptReply(mark)) return;
   if (!res.ok) return res.error && toast(res.error, { type: "error" });
   const prot = (res.inverted_protected || 0) + (res.fast_protected || 0);
   if (!res.split_count) {
@@ -323,7 +342,7 @@ export async function splitLongCues({ quiet = false } = {}) {
     }
     return "无需切分";
   }
-  replaceCues(res.subtitles, "智能分割长句", { select: state.selectedIdx });
+  replaceCues(res.subtitles, "智能分割长句", { select: state.selectedIdx, demo: state.isDemo });
   const protMsg = prot ? `（另有 ${prot} 句倒装/快语速句已保护为平衡折行）` : "";
   toast(`已智能分割 ${res.split_count} 处长句${protMsg}`, { type: "success", action: undoAction() });
   return `拆了 ${res.split_count} 处`;
@@ -372,6 +391,7 @@ export function clearAll() {
   if (!state.subtitles.length) return;
   const n = state.subtitles.length;
   pushHistory("清空字幕");
+  state.isDemo = false;
   state.subtitles = [];
   structureChanged(0);
   toast(`已清空 ${n} 句字幕`, { action: undoAction(), ms: 7000 });

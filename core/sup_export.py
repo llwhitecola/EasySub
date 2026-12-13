@@ -23,6 +23,7 @@ try:
 except ImportError:  # pragma: no cover - optional fallback if wheel not installed
     imagequant = None
 
+from core.frame_reader import FrameReader
 from core.lyrics_fx import split_ass_vc_for_pgs
 from core.subtitles import (
     export_ass,
@@ -148,8 +149,11 @@ def _stop_renderer(process: subprocess.Popen) -> None:
 
 
 def _check_renderer(process: subprocess.Popen, log: Any, renderer: str) -> None:
-    if process.wait(timeout=15) == 0:
-        return
+    try:
+        if process.wait(timeout=15) == 0:
+            return
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"{renderer} 结束超时，请检查渲染器。") from exc
     log.seek(0)
     error = log.read(1200).decode("utf-8", errors="replace").strip()
     if renderer == "VSFilterMod":
@@ -163,19 +167,6 @@ def _check_renderer(process: subprocess.Popen, log: Any, renderer: str) -> None:
                 hint += "旧版 AviSynth+ 可尝试将插件放在英文路径下。"
         raise RuntimeError(f"VSFilterMod 渲染失败。{hint}\n{error}")
     raise RuntimeError(f"{renderer} 渲染失败（退出码 {process.returncode}）。\n{error}")
-
-
-def _read_exact(stream: Any, n: int) -> bytes:
-    """Read exactly n bytes from a pipe stream unless EOF is reached."""
-    chunks: list[bytes] = []
-    remaining = n
-    while remaining > 0:
-        chunk = stream.read(remaining)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
 
 
 def _ms_to_pts90k(ms: float) -> int:
@@ -835,22 +826,23 @@ def convert_ass_content_to_sup(
                 creationflags=WIN_NO_WINDOW,
             )
             cleanup.callback(_stop_renderer, process)
-            return process, log
+            reader = FrameReader(process)
+            cleanup.callback(reader.close)
+            return process, log, reader
 
         base_command = (
             _vsfiltermod_command(tmp_path, dll, canvas_w, canvas_h, total)
             if dll else libass_command(synthetic_ass.name, total)
         )
-        base_proc, base_log = start_renderer(base_command)
-        fill_proc, fill_log = (
+        base_proc, base_log, base_reader = start_renderer(base_command)
+        fill_proc, fill_log, fill_reader = (
             start_renderer(libass_command(fill_ass_path.name, mask_count, mask=True))
-            if fill_ass else (None, None)
+            if fill_ass else (None, None, None)
         )
 
         with staged_sup.open("wb") as sup_file:
-            assert base_proc.stdout is not None
             for k, iv in enumerate(intervals):
-                raw_frame = _read_exact(base_proc.stdout, frame_byte_len)
+                raw_frame = base_reader.read(frame_byte_len)
                 if len(raw_frame) < frame_byte_len:
                     _check_renderer(base_proc, base_log, renderer_name)
                     raise RuntimeError(f"{renderer_name} 渲染输出提前结束。")
@@ -858,10 +850,10 @@ def convert_ass_content_to_sup(
                 if not dll:
                     frame_arr = _unpremultiply_rgba(frame_arr)
                 if fill_proc is not None:
-                    assert fill_proc.stdout is not None
+                    assert fill_reader is not None
                     start = format_ass_timestamp((k + 1) * 1000 - 250)
                     for corners in gradients.get(start, ()):
-                        raw_fill = _read_exact(fill_proc.stdout, mask_byte_len)
+                        raw_fill = fill_reader.read(mask_byte_len)
                         if len(raw_fill) < mask_byte_len:
                             _check_renderer(fill_proc, fill_log, "FFmpeg 渐变蒙版")
                             raise RuntimeError("FFmpeg 渐变蒙版输出提前结束。")

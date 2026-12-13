@@ -274,7 +274,7 @@ function countWrappedLines(text, cfg, defaultSize, defaultScaleX, lr) {
   const hardMaxW = Math.max(20, Math.max(600, PLAY_W - lr) / sx);
   const comfortMaxW = Math.max(20, comfortPlayWidth(clean, lr) / sx);
   return clean
-    .split(/\n|\\[Nn]/)
+    .split("\n")
     .flatMap((t) => wrap(probe, t, comfortMaxW, hardMaxW))
     .filter(Boolean).length || 1;
 }
@@ -445,7 +445,7 @@ function drawEvent(ctx, text, cfg, opt) {
 
   const hardMaxW = Math.max(20, (W - ml - mr) / sx);
   const comfortMaxW = Math.max(20, Math.min(W - ml - mr, comfortPlayWidth(text, lrScript) * k) / sx);
-  const lines = text.split(/\n|\\[Nn]/).flatMap((t) => wrap(ctx, t, comfortMaxW, hardMaxW));
+  const lines = text.split("\n").flatMap((t) => wrap(ctx, t, comfortMaxW, hardMaxW));
   const cx = opt.x ?? (isRight ? W - mr : (ml + (W - mr)) / 2);
   const pivotY = top ? marginV * k : H - marginV * k;
   if (Math.abs(scale - 1) > 0.001) {
@@ -584,8 +584,9 @@ export function drawCue(ctx, { W, H, cue, style, langMode = "bilingual", zoom = 
   const box = style.box_mode ? { color: style.box_color, opacity: num(style.box_opacity, 0.6) } : null;
 
   if (anchor) {
-    if (!zh) return null;
-    return drawEvent(ctx, zh, style.zh, {
+    const text = (zhTop ? [zh, en] : [en, zh]).filter(Boolean).join("\n");
+    if (!text) return null;
+    return drawEvent(ctx, text, zh ? style.zh : style.en, {
       W, H, k, ...mainKin, box, marginV: (1 - anchor[1]) * PLAY_H, top: false, x: anchor[0] * W,
     });
   }

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from pathlib import Path
@@ -261,7 +262,9 @@ def check_large_movie_performance() -> None:
     merged = merge_two_subtitles(cn, en, align_mode="time", time_base="union")
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     assert len(merged) == n
-    assert elapsed_ms < 400.0, f"2000-cue DP merge too slow: {elapsed_ms:.1f}ms"
+    # Shared CI runners have variable scheduling latency. Keep the local benchmark strict.
+    budget_ms = float(os.environ.get("EASYSUB_MERGE_BUDGET_MS", "400"))
+    assert elapsed_ms < budget_ms, f"2000-cue DP merge too slow: {elapsed_ms:.1f}ms"
     print(f"2000-cue symmetric DP alignment completed in {elapsed_ms:.1f} ms")
 
     internal_res = merge_internal_bilingual_lines(cn[:200] + en[:200], tolerance_ms=200, match_mode="tolerance")

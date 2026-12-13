@@ -30,9 +30,9 @@ FOREIGN_ALPHA_RE = re.compile(
 FULLWIDTH_CHAR_RE = re.compile(
     r"[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af\uff01-\uff60]"
 )
-ASS_TAG_RE = re.compile(r"\{[^}]*\}")
+ASS_TAG_RE = re.compile(r"(?<!\\)\{[^}]*\}")
 ASS_DRAWING_SPAN_RE = re.compile(
-    r"\{[^}]*\\p[1-9]\d*(?![a-zA-Z])[^}]*\}.*?(?:\{[^}]*\\p0(?![a-zA-Z0-9])[^}]*\}|(?=\{[^}]*\\r[^}]*\})|$)",
+    r"(?<!\\)\{[^}]*\\p[1-9]\d*(?![a-zA-Z])[^}]*\}.*?(?:\{[^}]*\\p0(?![a-zA-Z0-9])[^}]*\}|(?=\{[^}]*\\r[^}]*\})|$)",
     re.DOTALL,
 )
 ASS_VECTOR_PATH_RE = re.compile(
@@ -594,6 +594,7 @@ def clean_subtitle_tags(text: str) -> str:
     text = ASS_TAG_RE.sub("", text)
     text = HTML_TAG_RE.sub("", text)
     text = text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+    text = text.replace(r"\{", "{").replace(r"\}", "}").replace("\\\u2060", "\\")
     cleaned = text.strip()
     if is_ass_vector_drawing(cleaned):
         return ""
@@ -736,7 +737,15 @@ _ASS_ZH_STYLE_HINT_RE = re.compile(
 _ASS_JP_OR_EN_TRACK_RE = re.compile(r"(?:^|[\s_-])(?:ja|jp|jpn|eng|en)(?:$|[\s_-])|日本語", re.I)
 
 
-def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, str]:
+def _clean_srt_text(text: str) -> str:
+    # Strip actual styling without treating paths and literal control codes as ASS text.
+    text = ASS_DRAWING_SPAN_RE.sub("", text)
+    text = re.sub(r"\{\\[a-zA-Z0-9][^{}]*\}", "", text)
+    text = re.sub(r"\{([ibus])\}(.*?)\{/\1\}", r"\2", text, flags=re.I | re.S)
+    return HTML_TAG_RE.sub("", text).strip()
+
+
+def split_bilingual_lines(raw_text: str, lang_hint: str = "auto", *, srt: bool = False) -> tuple[str, str]:
     """
     Intelligently split a subtitle block into (zh, en) where `zh` is Chinese and `en` is any foreign language.
     lang_hint can be 'auto', 'zh' ('zh-CN'/'zh-TW'), or 'en'/'foreign'/any foreign ISO code ('ja', 'ko', 'fr', etc.).
@@ -763,7 +772,7 @@ def split_bilingual_lines(raw_text: str, lang_hint: str = "auto") -> tuple[str, 
             ):
                 return second_part, first_part
 
-    cleaned = clean_subtitle_tags(raw_text)
+    cleaned = _clean_srt_text(raw_text) if srt else clean_subtitle_tags(raw_text)
     if not cleaned:
         return "", ""
 
@@ -912,7 +921,7 @@ def _restore_kanji_only_bilingual_srt(items: list[dict[str, Any]], original_text
     for row, text in zip(items, original_texts):
         if row.get("credit") or row.get("lyric"):
             continue
-        lines = [line.strip() for line in clean_subtitle_tags(text).splitlines() if line.strip()]
+        lines = [line.strip() for line in _clean_srt_text(text).splitlines() if line.strip()]
         if len(lines) != 2:
             continue
         if row["zh"] and row["en"]:
@@ -980,6 +989,8 @@ def format_ass_timestamp(ms: int) -> str:
 
 def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, Any]]:
     content = content.replace("\r\n", "\n").replace("\r", "\n")
+    content = content.lstrip("\ufeff")
+    webvtt = content[:6].upper() == "WEBVTT"
     # Remove WEBVTT header if present
     content = re.sub(r"^WEBVTT[^\n]*\n+", "", content, flags=re.IGNORECASE)
 
@@ -990,29 +1001,45 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
         r"(\d{1,2}:\d{2}(?::\d{2})?[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}(?::\d{2})?[,.]\d{1,3})"
     )
 
-    for block in blocks:
-        lines = [ln.strip() for ln in block.split("\n") if ln.strip()]
-        if not lines:
-            continue
-        time_line_idx = -1
-        match = None
-        for i, ln in enumerate(lines[:3]):
-            m = time_re.search(ln)
-            if m:
-                time_line_idx = i
-                match = m
-                break
-        if match is None:
-            continue
+    # Keep the existing tolerance for a prefixed first timestamp. Inside a
+    # caption, only a complete timing line (plus cue settings) starts a new cue.
+    next_time_re = re.compile(time_re.pattern + r"(?:\s+[A-Za-z][\w-]*:\S+)*")
 
+    def iter_cues():
+        for block in blocks:
+            lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+            if not lines or (webvtt and re.match(r"^(?:NOTE|STYLE|REGION)(?:\s|$)", lines[0])):
+                continue
+            current = None
+            body = []
+            number = int(lines[0]) if re.fullmatch(r"[0-9]{1,12}", lines[0]) else None
+            for ln in lines:
+                match = next_time_re.fullmatch(ln) if current else time_re.search(ln)
+                if match is None:
+                    if current:
+                        body.append(ln)
+                    continue
+                if current:
+                    # A lone numeric caption is dialogue. Strip only a consecutive cue ID.
+                    if len(body) > 1 and number is not None and body[-1].lstrip("0") == str(number + 1):
+                        body.pop()
+                        number += 1
+                    else:
+                        number = None
+                    yield current, "\n".join(body)
+                    body = []
+                current = match
+            if current:
+                yield current, "\n".join(body)
+
+    for match, text_body in iter_cues():
         start_ms = parse_srt_timestamp(match.group(1))
         end_ms = parse_srt_timestamp(match.group(2))
         if end_ms <= start_ms:
             end_ms = start_ms + 1500
 
-        text_body = "\n".join(lines[time_line_idx + 1 :])
         original_texts.append(text_body)
-        zh, en = split_bilingual_lines(text_body, lang_hint=lang_hint)
+        zh, en = split_bilingual_lines(text_body, lang_hint=lang_hint, srt=True)
         ev_item: dict[str, Any] = {
             "id": len(items) + 1,
             "start_ms": start_ms,
@@ -1031,7 +1058,7 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
     if lang_hint == "auto" and len(items) >= 2:
         if _looks_like_japanese_srt(items):
             for item, text_body in zip(items, original_texts):
-                item["zh"], item["en"] = split_bilingual_lines(text_body, lang_hint="ja")
+                item["zh"], item["en"] = split_bilingual_lines(text_body, lang_hint="ja", srt=True)
             return items
         _restore_kanji_only_bilingual_srt(items, original_texts)
         _reconcile_kanji_only_lines_in_japanese_track(items)
@@ -1187,6 +1214,7 @@ def _original_ass_style(
 
 def parse_ass(
     content: str, lang_hint: str = "auto", *, original_style: dict[str, Any] | None = None,
+    warnings: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     content = content.replace("\r\n", "\n").replace("\r", "\n")
     section = ""
@@ -1235,7 +1263,7 @@ def parse_ass(
             if _ASS_CREDIT_STYLE_RE.search(sname):
                 credit_style_names.add(sname)
 
-    for line in content.split("\n"):
+    for line_no, line in enumerate(content.split("\n"), 1):
         stripped = line.strip()
         if not stripped or stripped.startswith(";"):
             continue
@@ -1297,6 +1325,10 @@ def parse_ass(
             payload = stripped.split(":", 1)[1].lstrip()
             parts = payload.split(",", len(format_fields) - 1)
             if len(parts) < len(format_fields):
+                warning = f"ASS 第 {line_no} 行缺少字段，无法可靠识别正文，请检查源文件。"
+                if warnings is None:
+                    raise ValueError(warning)
+                warnings.append(warning)
                 continue
             row = dict(zip(format_fields, parts))
             start_ms = parse_ass_timestamp(row.get("start", "0:00:00.00"))
@@ -1678,22 +1710,33 @@ def _sdh_person_tag(inner: str) -> str:
     return name
 
 
-def _is_sdh_speaker_prefix(match: re.Match[str]) -> bool:
-    text = match.string
-    before = text[:match.start()].rsplit("\n", 1)[-1]
-    before = _CJK_SDH_TAG_RE.sub("", before).rstrip()
-    if before and not re.search(r"[。！？!?…]$|(?:^|\s)[-－–—]$", before):
-        return False
-    after = text[match.end():].split("\n", 1)[0]
-    return any(char.isalnum() for char in _CJK_SDH_TAG_RE.sub("", after))
+def _sdh_speaker_prefixes(text: str) -> dict[int, str]:
+    """Scan the text outside tags once, keeping original character offsets."""
+    prefixes = {}
+    offset = 0
+    for line in text.split("\n"):
+        last = 0
+        tail = ""
+        pending = []
+        for match in _CJK_SDH_TAG_RE.finditer(line):
+            gap = line[last:match.start()]
+            if any(c.isalnum() for c in gap):
+                prefixes.update(pending)
+                pending.clear()
+            if gap:
+                tail = (tail + gap).rstrip()[-2:] + (" " if gap[-1].isspace() else "")
+            before = tail.rstrip()
+            if not before or re.search(r"[。！？!?…]$|(?:^|\s)[-－–—]$", before):
+                pending.append((offset + match.start(), match[0][1:-1].strip()))
+            last = match.end()
+        if pending and any(c.isalnum() for c in line[last:]):
+            prefixes.update(pending)
+        offset += len(line) + 1
+    return prefixes
 
 
 def _sdh_speaker_prefix_names(text: str) -> list[str]:
-    return [
-        _sdh_person_tag(match[0][1:-1].strip())
-        for match in _CJK_SDH_TAG_RE.finditer(text)
-        if _is_sdh_speaker_prefix(match)
-    ]
+    return [_sdh_person_tag(name) for name in _sdh_speaker_prefixes(text).values()]
 
 
 def _japanese_sdh_speakers(subtitles: list[dict[str, Any]]) -> set[str]:
@@ -2600,22 +2643,16 @@ def diagnose_bilingual_issues(subtitles: list[dict[str, Any]]) -> dict[str, Any]
     dual_speaker_count = 0
     orphan_dash_count = 0
     missing_trans_count = 0
-    time_overlap_count = 0
+    time_overlap_count = remaining_overlaps(subtitles)
     long_cue_count = 0
     speakers = _japanese_sdh_speakers(subtitles)
 
-    prev_bot_end = -1
     for i, s in enumerate(subtitles):
         zh = (s.get("zh") or "").strip()
         en = (s.get("en") or "").strip()
         is_top = _is_top_pos(s)
         st = int(s.get("start_ms", 0))
         ed = int(s.get("end_ms", 0))
-
-        if not is_top and not s.get("motion"):
-            if prev_bot_end > st + 10:
-                time_overlap_count += 1
-            prev_bot_end = max(prev_bot_end, ed)
 
         if s.get("credit") or ((bool(zh) ^ bool(en)) and is_credits_or_watermark(zh or en)):
             credit_row_count += 1
@@ -2704,13 +2741,14 @@ def _clean_sdh_fields(
             return text
 
         standalone_tags = bool(_SDH_FULL_LINE_RE.fullmatch(text))
+        prefixes = _sdh_speaker_prefixes(text) if known_speakers and not standalone_tags else {}
         replaced = False
 
         def strip_cjk_tag(match: re.Match[str]) -> str:
             nonlocal replaced
             inner = match[0][1:-1].strip()
             name = _sdh_person_tag(inner)
-            if name in known_speakers and (standalone_tags or _is_sdh_speaker_prefix(match)):
+            if name in known_speakers and (standalone_tags or match.start() in prefixes):
                 replaced = True
                 return "\n"
             if _is_cjk_sound_tag(inner) or (
@@ -3191,45 +3229,40 @@ def fix_split_orphan_lines(
                 r2["zh"] = part2
                 fixed_count += 1
 
-        # Also clean up overlapping boundary timestamp between r1 and r2!
-        s1, e1 = int(r1["start_ms"]), int(r1["end_ms"])
-        s2, e2 = int(r2["start_ms"]), int(r2["end_ms"])
-        if e1 > s2:
-            # Split cleanly right at orphan's end (if r1 was the short orphan) or orphan's start!
-            if e1 < e2 - 250 and e1 > s1 + 250:
-                r2["start_ms"] = e1 + 20
-            elif s2 > s1 + 250 and s2 < e2 - 250:
-                r1["end_ms"] = s2 - 20
-            else:
-                mid = (max(s1, s2) + min(e1, e2)) // 2
-                r1["end_ms"] = max(s1 + 250, mid - 10)
-                r2["start_ms"] = min(e2 - 250, mid + 10)
+        _repair_adjacent_cue_boundary(r1, r2)
 
     return reindex_subtitles(work), fixed_count
 
 
+def _ordered_dialogue(subtitles: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return sorted((r for r in subtitles if not _is_top_pos(r) and not r.get("motion")),
+                  key=lambda r: int(r.get("start_ms", 0)))
+
+
+def remaining_overlaps(subtitles: list[dict[str, Any]]) -> int:
+    last_end = -1
+    count = 0
+    for row in _ordered_dialogue(subtitles):
+        if int(row.get("start_ms", 0)) < last_end:
+            count += 1
+        last_end = max(last_end, int(row.get("end_ms", 0)))
+    return count
+
+
 def fix_overlapping_timestamps(subtitles: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """Ensure chronological non-top subtitle rows do not overlap in time."""
+    """Trim chronological dialogue while preserving the original table order."""
     out = [dict(x) for x in subtitles]
+    ordered = _ordered_dialogue(out)
     fixed = 0
-    prev_idx = -1
-    for i, row in enumerate(out):
-        if _is_top_pos(row) or row.get("motion"):
+    for prev, row in zip(ordered, ordered[1:]):
+        start = int(row["start_ms"])
+        if int(prev["end_ms"]) <= start:
             continue
-        if prev_idx >= 0:
-            prev = out[prev_idx]
-            p_s, p_e = int(prev["start_ms"]), int(prev["end_ms"])
-            r_s, r_e = int(row["start_ms"]), int(row["end_ms"])
-            if p_e > r_s:
-                if r_s - p_s >= 270:
-                    prev["end_ms"] = r_s - 20
-                    fixed += 1
-                elif r_e - p_s >= 540:
-                    mid = max(p_s + 250, min(r_e - 250, p_e))
-                    prev["end_ms"] = mid
-                    row["start_ms"] = min(r_e - 250, mid + 15)
-                    fixed += 1
-        prev_idx = i
+        if start - int(prev["start_ms"]) >= 270:
+            prev["end_ms"] = start - 20
+            fixed += 1
+        elif _repair_adjacent_cue_boundary(prev, row):
+            fixed += 1
     return out, fixed
 
 
@@ -3658,13 +3691,7 @@ def _fetch_fast_zh_anchor_hints(en_segments: list[str]) -> list[str]:
             chunk_size = 25
             for i in range(0, len(unique_non_empty), chunk_size):
                 chunk = unique_non_empty[i : i + chunk_size]
-                params: list[tuple[str, str]] = [
-                    ("client", "dict-chrome-ex"),
-                    ("sl", "en"),
-                    ("tl", "zh-CN"),
-                ]
-                for line in chunk:
-                    params.append(("q", line))
+                params = {"client": "dict-chrome-ex", "sl": "en", "tl": "zh-CN", "q": chunk}
                 resp = client.post("https://clients5.google.com/translate_a/t", data=params)
                 resp.raise_for_status()
                 data = resp.json()
@@ -4175,8 +4202,12 @@ def _snap_split_ms_to_waveform_valley(
     (speaker's breath pause) in the extracted audio waveform, returning `(first_end_ms, second_start_ms)`.
     """
     total_dur = end_ms - start_ms
+    if total_dur < 500:
+        mid = start_ms + total_dur // 2
+        return mid, mid
     default_gap = 30 if total_dur >= 900 else 0
-    fallback = (max(start_ms + 250, est_mid_ms - default_gap), est_mid_ms)
+    cut = max(start_ms + 250, min(end_ms - 250, est_mid_ms))
+    fallback = (max(start_ms + 250, cut - default_gap), cut)
     if not isinstance(waveform_hint, dict) or total_dur < 700:
         return fallback
 
@@ -4256,20 +4287,26 @@ def _snap_split_ms_to_waveform_valley(
     return e1, s2
 
 
-def _repair_adjacent_cue_boundary(first: dict[str, Any], second: dict[str, Any]) -> None:
-    """Resolve any timestamp overlap between two sequential cues after donating a speaker turn."""
-    s1, e1 = int(first.get("start_ms", 0)), int(first.get("end_ms", 0))
-    s2, e2 = int(second.get("start_ms", 0)), int(second.get("end_ms", 0))
-    if e1 <= s2:
-        return
-    if s1 + 250 < e1 < e2 - 250:
+def _repair_adjacent_cue_boundary(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Trim overlapping rows without extending either row beyond its original time."""
+    s1, e1 = int(first["start_ms"]), int(first["end_ms"])
+    s2, e2 = int(second["start_ms"]), int(second["end_ms"])
+    if e1 <= s2 or s2 < s1 or e2 - s1 < 2 or e1 <= s1 or e2 <= s2:
+        return False
+    # For existing flash cues, a shorter duration is preferable to a negative start.
+    minimum = min(250, (e2 - s1) // 2, e1 - s1, e2 - s2)
+    lo, hi = max(s2, s1 + minimum), min(e1, e2 - minimum)
+    if lo > hi:
+        return False
+    if e1 <= e2 - minimum - 20:
         second["start_ms"] = e1 + 20
-    elif s1 + 250 < s2 < e2 - 250:
+    elif s2 >= s1 + minimum + 20:
         first["end_ms"] = s2 - 20
     else:
-        mid = (max(s1, s2) + min(e1, e2)) // 2
-        first["end_ms"] = max(s1 + 250, mid - 10)
-        second["start_ms"] = min(e2 - 250, mid + 10)
+        mid = (lo + hi) // 2
+        first["end_ms"] = max(lo, mid - 10)
+        second["start_ms"] = min(hi, mid + 10)
+    return True
 
 
 def _resolve_asymmetric_dual_turns(
@@ -4398,8 +4435,10 @@ def _emit_three_staggered_cues(
     s1, e1 = int(row1.get("start_ms", 0)), int(row1.get("end_ms", 0))
     s2, e2 = int(row2.get("start_ms", 0)), int(row2.get("end_ms", 0))
     span_s = min(s1, s2)
-    span_e = max(e1, e2, span_s + 1200)
+    span_e = max(e1, e2)
     total = span_e - span_s
+    if total < 750:
+        return [dict(row1), dict(row2)]
 
     w1 = max(1, len(zh1) * 2 + len(en1))
     w2 = max(1, len(zh2) * 2 + len(en2))
@@ -4418,16 +4457,22 @@ def _emit_three_staggered_cues(
         cut2 = min(span_e - 300, cut1 + max(350, int(round(total * (w2 / w_sum)))))
         t1_end, t2_start, t2_end, t3_start = cut1 - 15, cut1, cut2 - 15, cut2
 
+    # Reserve room for all three before assigning the two optional gaps.
+    t2_start = min(t2_start, span_e - 500)
+    t1_end = min(t2_start, max(span_s + 250, t1_end))
+    t2_end = min(span_e - 250, max(t2_start + 250, t2_end))
+    t3_start = min(span_e - 250, max(t2_end, t3_start))
+
     c1 = dict(row1)
-    c1["start_ms"], c1["end_ms"] = span_s, max(span_s + 250, t1_end)
+    c1["start_ms"], c1["end_ms"] = span_s, t1_end
     c1["zh"], c1["en"] = zh1, en1
 
     c2 = dict(row1)
-    c2["start_ms"], c2["end_ms"] = t2_start, max(t2_start + 250, t2_end)
+    c2["start_ms"], c2["end_ms"] = t2_start, t2_end
     c2["zh"], c2["en"] = zh2, en2
 
     c3 = dict(row2)
-    c3["start_ms"], c3["end_ms"] = t3_start, max(t3_start + 250, span_e)
+    c3["start_ms"], c3["end_ms"] = t3_start, span_e
     c3["zh"], c3["en"] = zh3, en3
     return [c1, c2, c3]
 
@@ -4491,7 +4536,7 @@ def split_dual_speaker_and_clean_dashes(
         dur = end_ms - start_ms
 
         if is_sym_dual:
-            if split_dual and not _is_top_pos(row) and dur >= min_split_dur_ms:
+            if split_dual and not _is_top_pos(row) and dur >= max(500, min_split_dur_ms):
                 zt1, zt2 = zh_turns if zh_turns else ("", "")
                 et1, et2 = en_turns if en_turns else ("", "")
                 w1 = max(1, len(zt1) * 2 + len(et1))
@@ -4505,7 +4550,7 @@ def split_dual_speaker_and_clean_dashes(
                 c1["zh"], c1["en"] = zt1, et1
 
                 c2 = dict(row)
-                c2["start_ms"], c2["end_ms"] = s2, max(s2 + 250, end_ms)
+                c2["start_ms"], c2["end_ms"] = s2, end_ms
                 c2["zh"], c2["en"] = zt2, et2
 
                 out.extend([c1, c2])
@@ -4534,6 +4579,7 @@ def split_dual_speaker_and_clean_dashes(
                     and not nxt.get("motion")
                     and not nxt.get("credit")
                     and nxt_s - end_ms <= 900
+                    and max(end_ms, int(nxt.get("end_ms", 0))) - min(start_ms, nxt_s) >= 750
                     and int(nxt.get("end_ms", 0)) >= start_ms
                 ):
                     nxt_zh = (nxt.get("zh") or "").strip()
@@ -4598,7 +4644,7 @@ def split_dual_speaker_and_clean_dashes(
                     i += 2
                     continue
             # 3) Split in-place if duration >= min_split_dur_ms
-            if dur >= min_split_dur_ms:
+            if dur >= max(500, min_split_dur_ms):
                 zt1, zt2, s_et1, s_et2 = _resolve_asymmetric_dual_turns(
                     clean_zh, [et1, et2], is_en_dual=True
                 )
@@ -4613,7 +4659,7 @@ def split_dual_speaker_and_clean_dashes(
                 c1["zh"], c1["en"] = zt1, s_et1
 
                 c2 = dict(row)
-                c2["start_ms"], c2["end_ms"] = s2, max(s2 + 250, end_ms)
+                c2["start_ms"], c2["end_ms"] = s2, end_ms
                 c2["zh"], c2["en"] = zt2, s_et2
 
                 out.extend([c1, c2])
@@ -4634,6 +4680,7 @@ def split_dual_speaker_and_clean_dashes(
                     and not nxt.get("motion")
                     and not nxt.get("credit")
                     and nxt_s - end_ms <= 900
+                    and max(end_ms, int(nxt.get("end_ms", 0))) - min(start_ms, nxt_s) >= 750
                     and int(nxt.get("end_ms", 0)) >= start_ms
                 ):
                     nxt_zh = (nxt.get("zh") or "").strip()
@@ -4695,7 +4742,7 @@ def split_dual_speaker_and_clean_dashes(
                     split_count += 1
                     i += 2
                     continue
-            if dur >= min_split_dur_ms:
+            if dur >= max(500, min_split_dur_ms):
                 s_zt1, s_zt2, et1, et2 = _resolve_asymmetric_dual_turns(
                     clean_en, [zt1, zt2], is_en_dual=False
                 )
@@ -4710,7 +4757,7 @@ def split_dual_speaker_and_clean_dashes(
                 c1["zh"], c1["en"] = s_zt1, et1
 
                 c2 = dict(row)
-                c2["start_ms"], c2["end_ms"] = s2, max(s2 + 250, end_ms)
+                c2["start_ms"], c2["end_ms"] = s2, end_ms
                 c2["zh"], c2["en"] = s_zt2, et2
 
                 out.extend([c1, c2])
@@ -4953,7 +5000,7 @@ def split_subtitle_cue_in_two(
     raw_zh = (cue.get("zh") or "").strip()
     raw_en = (cue.get("en") or "").strip()
     start_ms = int(cue.get("start_ms", 0))
-    end_ms = max(start_ms + 600, int(cue.get("end_ms", start_ms + 2000)))
+    end_ms = int(cue.get("end_ms", start_ms + 2000))
     total_dur = end_ms - start_ms
 
     # Optional neighbor-orphan reunion when invoked from row action with prev_cue / next_cue
@@ -4981,6 +5028,9 @@ def split_subtitle_cue_in_two(
                 _repair_adjacent_cue_boundary(c_fixed, n_fixed)
                 return [c_fixed], {"repaired_next": n_fixed, "inverted_warn": False}
 
+    if total_dur < 500:
+        unchanged = [dict(cue)]
+        return (unchanged, {"too_short": True}) if return_meta else unchanged
     pause_valleys = _extract_waveform_pause_valleys(start_ms, end_ms, waveform_hint)
     zh1, zh2, en1, en2, is_inverted = _select_best_bilingual_split(
         raw_zh, raw_en, pause_valleys=pause_valleys
@@ -5003,7 +5053,7 @@ def split_subtitle_cue_in_two(
 
     second = dict(cue)
     second["start_ms"] = second_start_ms
-    second["end_ms"] = max(second_start_ms + 250, end_ms)
+    second["end_ms"] = end_ms
     second["zh"] = zh2
     second["en"] = en2
 
@@ -5021,7 +5071,7 @@ def smart_split_long_subtitles(
     min_part_dur_ms: int = 800,
     split_dual: bool = True,
     waveform: dict[str, Any] | None = None,
-    use_fast_anchor_hints: bool = True,
+    use_fast_anchor_hints: bool = False,
     max_passes: int = 2,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """
@@ -5060,7 +5110,7 @@ def smart_split_long_subtitles(
                 continue
             s_ms = int(row.get("start_ms", 0))
             e_ms = int(row.get("end_ms", s_ms))
-            if e_ms - s_ms < min_cue_dur_ms:
+            if e_ms - s_ms < max(500, min_cue_dur_ms):
                 fast_protected += 1
                 already_protected_ids.add(id(row))
                 continue
@@ -5389,12 +5439,30 @@ def _estimate_text_px_width(txt: str, fsize: float, sx: float) -> float:
     return w
 
 
+def _escape_ass_text(text: str) -> str:
+    # Doubling backslashes still triggers ASS line breaks. A zero-width word
+    # joiner protects literal controls without touching generated layout tags.
+    text = re.sub(r"\\(?=[Nnh])", lambda _: "\\\u2060", text)
+    return text.replace("{", r"\{").replace("}", r"\}")
+
+
 def smart_wrap_subtitle_line(
     txt: str,
     fsize: float,
     sx: float,
     margin_lr: int,
+    *,
+    literal: bool = False,
 ) -> tuple[str, int]:
+    # Measure and wrap the visible text first. Breaking an escape pair can hide
+    # the rest of a line in libass. Existing ASS callers retain explicit breaks.
+    lines, count = _wrapped_lines(txt, fsize, sx, margin_lr, literal)
+    return r"\N".join(_escape_ass_text(line) if literal else line for line in lines), count
+
+
+def _wrapped_lines(
+    txt: str, fsize: float, sx: float, margin_lr: int, literal: bool,
+) -> tuple[list[str], int]:
     """
     Spatial Syntactic Balanced Wrapper for ASS / SUP export:
       - Keeps normal lines on 1 crisp single line.
@@ -5405,18 +5473,18 @@ def smart_wrap_subtitle_line(
     """
     clean = (txt or "").strip()
     if not clean:
-        return "", 1
+        return [], 1
 
     hard_avail_w = max(600.0, 1920.0 - margin_lr)
-    if "\\N" in clean or "\\n" in clean:
+    if not literal and ("\\N" in clean or "\\n" in clean):
         segs = [s.strip() for s in re.split(r"\\[Nn]", clean) if s.strip()]
         if not segs:
-            return "", 1
+            return [], 1
         total_ln = sum(
             max(1, int(math.ceil(_estimate_text_px_width(seg, fsize, sx) / hard_avail_w)))
             for seg in segs
         )
-        return "\\N".join(segs), total_ln
+        return segs, total_ln
 
     is_cjk = has_cjk(clean) or has_jp_kana(clean) or has_hangul(clean)
     comfort_w = min(hard_avail_w, 1820.0 if is_cjk else 1600.0)
@@ -5444,14 +5512,14 @@ def smart_wrap_subtitle_line(
                 max(1, int(math.ceil(_estimate_text_px_width(top, fsize, sx) / hard_avail_w)))
                 + max(1, int(math.ceil(_estimate_text_px_width(bot, fsize, sx) / hard_avail_w)))
             )
-            return f"{top}\\N{bot}", max(2, total_ln)
+            return [top, bot], max(2, total_ln)
 
     if est_w <= comfort_w:
-        return clean, 1
+        return [clean], 1
 
     l1, l2, _, _ = _find_tiered_split_point(clean, target_ratio=0.48)
     if not l1 or not l2:
-        return clean, max(1, int(math.ceil(est_w / hard_avail_w)))
+        return [clean], max(1, int(math.ceil(est_w / hard_avail_w)))
 
     lines: list[str] = []
     for half in (l1, l2):
@@ -5466,7 +5534,7 @@ def smart_wrap_subtitle_line(
         max(1, int(math.ceil(_estimate_text_px_width(seg, fsize, sx) / hard_avail_w)))
         for seg in lines
     )
-    return "\\N".join(lines), max(len(lines), total_ln)
+    return lines, max(len(lines), total_ln)
 
 
 def export_ass(
@@ -5580,16 +5648,15 @@ def export_ass(
         style_lines.append(f"Style: {name},{fields}")
         return name
 
-    def esc_ass(txt: str) -> str:
-        return txt.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
-
     events: list[str] = []
     for idx, item in enumerate(subtitles):
-        zh = esc_ass(item.get("zh") or "")
-        en = esc_ass(item.get("en") or "")
+        zh = re.sub(r"\r\n?|\n", " ", item.get("zh") or "").strip()
+        en = re.sub(r"\r\n?|\n", " ", item.get("en") or "").strip()
         tracked = bool(item.get("motion"))
         is_top_right = item.get("pos") == "top_right" and not tracked
         is_top_note = item.get("pos") == "top" and not tracked
+        if tracked or is_top_right or is_top_note:
+            zh, en = _escape_ass_text(zh), _escape_ass_text(en)
         override = _cue_style_override(item)
         lyric_layout = {
             **style,
@@ -5612,9 +5679,14 @@ def export_ass(
             return f"{{{joined}}}" if joined else ""
 
         if tracked:
-            if zh and lang_mode != "en_only":
-                tr_cfg = {**base_zh, **override.get("zh", {})} if override else base_zh
-                name = style_name(tr_cfg, layout) if override else base_zh_name
+            z = zh if lang_mode != "en_only" else ""
+            e = en if lang_mode != "zh_only" else ""
+            if z or e:
+                text = r"\N".join(filter(None, (z, e) if order == "zh_top" else (e, z)))
+                lang = "zh" if z else "en"
+                base = base_zh if z else base_en
+                tr_cfg = {**base, **override.get(lang, {})} if override else base
+                name = style_name(tr_cfg, layout, lang=lang) if override else (base_zh_name if z else base_en_name)
                 tr_grad = "" if box_mode else build_ass_gradient_tag(tr_cfg.get("gradient"))
                 for t1, t2, p1, p2 in _motion_segments(item):
                     start, end = format_ass_timestamp(t1), format_ass_timestamp(t2)
@@ -5622,7 +5694,7 @@ def export_ass(
                         continue
                     tag = f"\\pos({p1})" if p1 == p2 else f"\\move({p1},{p2})"
                     fade_tag = _ass_fade(layout, item, (t1, t2)) if include_fades else ""
-                    events.append(f"Dialogue: 3,{start},{end},{name},,0,0,0,,{{\\an2{tag}{blur_tag}{fade_tag}{tr_grad}}}{zh}")
+                    events.append(f"Dialogue: 3,{start},{end},{name},,0,0,0,,{{\\an2{tag}{blur_tag}{fade_tag}{tr_grad}}}{text}")
             continue
 
         fade_tag = _ass_fade(layout, item) if include_fades else ""
@@ -5696,8 +5768,8 @@ def export_ass(
         zh_margin_lr = int(zh_cfg.get("margin_l", 10)) + int(zh_cfg.get("margin_r", 11))
         en_margin_lr = int(en_cfg.get("margin_l", 15)) + int(en_cfg.get("margin_r", 15))
 
-        zh_wrapped, zh_lines = smart_wrap_subtitle_line(zh, zh_size_val, zh_scale_x, zh_margin_lr) if zh else ("", 1)
-        en_wrapped, en_lines = smart_wrap_subtitle_line(en, en_size_val, en_scale_x, en_margin_lr) if en else ("", 1)
+        zh_wrapped, zh_lines = smart_wrap_subtitle_line(zh, zh_size_val, zh_scale_x, zh_margin_lr, literal=True)
+        en_wrapped, en_lines = smart_wrap_subtitle_line(en, en_size_val, en_scale_x, en_margin_lr, literal=True)
 
         if lang_mode == "zh_only":
             if not zh_wrapped:

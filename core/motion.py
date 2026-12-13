@@ -9,6 +9,8 @@ import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
+from core.frame_reader import FrameReader
+
 
 _FPS = 20
 _STEP_MS = 1000 // _FPS
@@ -95,12 +97,15 @@ def track_motion(
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, creationflags=_NO_WINDOW)
         except FileNotFoundError as exc:
             raise RuntimeError("跟随标注需要安装 FFmpeg，并加入系统 PATH") from exc
+        reader = FrameReader(proc, cancelled=cancelled)
         try:
             previous, seeds = None, None
             for i in range(frames):
                 if cancelled():
                     raise TrackingCancelled()
-                raw = proc.stdout.read(width * height)
+                raw = reader.read(width * height)
+                if cancelled():
+                    raise TrackingCancelled()
                 if len(raw) != width * height:
                     break
                 gray = np.frombuffer(raw, np.uint8).reshape(height, width)
@@ -131,6 +136,7 @@ def track_motion(
                 points.append(point(start_ms + i * _STEP_MS))
                 previous = gray
         finally:
+            reader.close()
             if proc.poll() is None:
                 try:
                     proc.kill()

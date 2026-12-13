@@ -97,10 +97,29 @@ let tracks = new Map(); // cue → { track, of, clash }
 let tracksDirty = true;
 const SOLO = { track: 0, of: 1, clash: false };
 
+function lowerBound(list, compare) {
+  let lo = 0, hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compare(list[mid]) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+const byTime = (a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms;
+
 function layoutTracks() {
   tracksDirty = false;
   tracks = new Map();
-  const order = state.subtitles.map((c) => c).sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+  let order;
+  if (drag?.others) {
+    // During a drag all other cues keep their order. Insert only the moving cue.
+    order = drag.others.slice();
+    order.splice(lowerBound(order, (c) => byTime(c, drag.cue)), 0, drag.cue);
+  } else {
+    order = state.subtitles.slice().sort(byTime);
+  }
   let cluster = [];
   let end = -1;
   const flush = () => {
@@ -261,6 +280,7 @@ function paintBase(now = performance.now()) {
   const playing = cueAt(state.currentTimeMs, false);
   const hovered = hover?.hit?.idx ?? -1;
   const order = visibleCues();
+  painted = { order, x: view.x, width: view.W, pps: view.pps };
 
   // Full-height cues sit behind the waveform; stacked ones cover it so their text stays readable.
   const stacked = (i) => trackOf(state.subtitles[i]).of > 1;
@@ -607,6 +627,7 @@ export function zoomCue() {
 }
 
 /* ---------- pointer ---------- */
+let painted = null;
 function hitTest(x, y) {
   if (y < geo.y0) return { type: "scrub", idx: -1 };
   const grab = 6;
@@ -622,8 +643,10 @@ function hitTest(x, y) {
     const hit = test(state.selectedIdx);
     if (hit) return hit;
   }
-  for (let i = state.subtitles.length - 1; i >= 0; i--) {
-    const hit = test(i);
+  const order = painted && !tracksDirty && painted.x === view.x && painted.width === view.W && painted.pps === view.pps
+    ? painted.order : visibleCues();
+  for (let i = order.length - 1; i >= 0; i--) {
+    const hit = test(order[i]);
     if (hit) return hit;
   }
   return { type: "scrub", idx: -1 };
@@ -631,7 +654,7 @@ function hitTest(x, y) {
 
 const CURSOR = { "resize-start": "ew-resize", "resize-end": "ew-resize", move: "grab", scrub: "default" };
 
-function snap(ms, ignoreIdx, alt) {
+function snap(ms, alt) {
   drag.snapX = null;
   if (alt) return ms;
   const reach = (6 / view.pps) * 1000;
@@ -647,12 +670,9 @@ function snap(ms, ignoreIdx, alt) {
   consider(state.currentTimeMs);
   const lo = ms - reach;
   const hi = ms + reach;
-  for (let i = 0; i < state.subtitles.length; i++) {
-    if (i === ignoreIdx) continue;
-    const c = state.subtitles[i];
-    if (c.start_ms >= lo && c.start_ms <= hi) consider(c.start_ms);
-    if (c.end_ms >= lo && c.end_ms <= hi) consider(c.end_ms);
-  }
+  const edges = drag.edges;
+  const start = lowerBound(edges, (edge) => edge - lo);
+  for (let i = start; i < edges.length && edges[i] <= hi; i++) consider(edges[i]);
   if (best === null) return ms;
   drag.snapX = xOf(best);
   return best;
@@ -673,18 +693,22 @@ function moveDrag(x, alt) {
     pushHistory(drag.type === "move" ? "拖动字幕" : "拖动边缘", drag.before);
     scroller.style.cursor = drag.type === "move" ? "grabbing" : "ew-resize";
   }
+  if (!drag.others) {
+    drag.others = state.subtitles.filter((c) => c !== cue).sort(byTime);
+    drag.edges = drag.others.flatMap((c) => [c.start_ms, c.end_ms]).sort((a, b) => a - b);
+  }
   if (drag.type === "resize-start") {
-    const t = snap(ms - drag.grabDelta, drag.idx, alt);
+    const t = snap(ms - drag.grabDelta, alt);
     cue.start_ms = isMotion(cue) ? trimMotionTime(cue, "start", Math.round(t)) : Math.round(clamp(t, 0, Math.max(0, cue.end_ms - MIN_CUE_MS)));
   } else if (drag.type === "resize-end") {
-    const t = snap(ms - drag.grabDelta, drag.idx, alt);
+    const t = snap(ms - drag.grabDelta, alt);
     cue.end_ms = isMotion(cue) ? trimMotionTime(cue, "end", Math.round(t)) : Math.round(Math.max(t, cue.start_ms + MIN_CUE_MS));
   } else {
     const dur = drag.origEnd - drag.origStart;
     const raw = Math.max(0, drag.origStart + (ms - drag.startMs));
-    const byStart = snap(raw, drag.idx, alt);
+    const byStart = snap(raw, alt);
     const snapStartX = drag.snapX;
-    const byEnd = snap(raw + dur, drag.idx, alt) - dur;
+    const byEnd = snap(raw + dur, alt) - dur;
     const snapEndX = drag.snapX;
     if (snapStartX !== null && (snapEndX === null || Math.abs(byStart - raw) <= Math.abs(byEnd - raw))) {
       drag.snapX = snapStartX;
@@ -873,7 +897,8 @@ export function initTimeline() {
     syncSpacer();
     setView(view.x);
   });
-  on("cue", ({ live, what }) => {
+  on("cue", ({ live, what, idx }) => {
+    if (drag && idx !== drag.idx) drag.others = null;
     if (what !== "text") tracksDirty = true;
     if (!live) syncSpacer();
     invalidate("strip", "head");

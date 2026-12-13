@@ -100,8 +100,8 @@ function bindRow(row, idx, pos) {
   }
   setVal(r.zh, cue.zh || "");
   setVal(r.en, cue.en || "");
-  r.en.readOnly = isMotion(cue);
-  r.en.placeholder = isMotion(cue) ? "跟随标注" : "外语台词（英 / 日 / 韩 / 多语种）";
+  r.en.readOnly = false;
+  r.en.placeholder = isMotion(cue) ? "外语标注（选填）" : "外语台词（英 / 日 / 韩 / 多语种）";
   bindMeta(row, cue, idx);
   row.classList.toggle("selected", idx === state.selectedIdx);
   row.classList.toggle("playing", idx === playingIdx);
@@ -435,6 +435,10 @@ function bindEvents() {
       pushHistory(field === "zh" ? "编辑中文" : "编辑外语", capture());
       editedSinceFocus = true;
     }
+    if (state.isDemo) {
+      state.isDemo = false;
+      toast("已将演示台词转为可保存的字幕，可按撤销恢复演示");
+    }
     cue[field] = e.target.value;
     state.dirty = true;
     emit("cue", { idx, what: "text" });
@@ -562,6 +566,11 @@ function bindEvents() {
   byId("btnNewCue").addEventListener("click", () => addCueAt(state.currentTimeMs));
 }
 
+export function setListFollow(enabled) {
+  followList = enabled;
+  byId("btnListFollow").setAttribute("aria-pressed", String(enabled));
+}
+
 export function setSeekOnClick(on_) {
   seekOnClick = on_;
   byId("chkSeek").checked = on_;
@@ -571,6 +580,10 @@ export const getSeekOnClick = () => seekOnClick;
 export function initScript() {
   bindEvents();
   filterSeg = bindSeg(byId("filterChips"), (v) => setFilter(v));
+  byId("btnListFollow").addEventListener("click", () => {
+    setListFollow(!followList);
+    emit("pref", { followList });
+  });
   byId("chkSeek").addEventListener("change", (e) => {
     setSeekOnClick(e.target.checked);
     emit("pref", { seekOnClick });

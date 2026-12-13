@@ -271,7 +271,6 @@ export function pushHistory(label, snapshot = capture()) {
   if (undoStack.length > HISTORY_MAX) undoStack.shift();
   redoStack = [];
   state.dirty = true;
-  state.isDemo = false;
   emit("history");
 }
 /** Identity of the latest step; lets a toast know whether its undo still applies. */
@@ -281,10 +280,10 @@ export const canRedo = () => redoStack.length > 0;
 export const undoLabel = () => undoStack.at(-1)?.label || "";
 export const redoLabel = () => redoStack.at(-1)?.label || "";
 
-function restore(snapshot) {
-  const data = JSON.parse(snapshot);
-  state.subtitles = data.subs;
-  state.isDemo = Boolean(data.demo);
+function restore(data) {
+  // Undoing an import after a movie was opened must not bring the placeholders back.
+  state.subtitles = data.demo && state.mediaLoaded ? [] : data.subs;
+  state.isDemo = Boolean(data.demo && !state.mediaLoaded);
   state.assOriginalStyle = data.assOriginalStyle ?? null;
   setSubtitleSource(data.sourceName || "");
   state.selectedIdx = Math.max(0, Math.min(data.sel, state.subtitles.length - 1));
@@ -302,19 +301,28 @@ function restore(snapshot) {
 export function undo() {
   const entry = undoStack.pop();
   if (!entry) return null;
-  const hasStyle = Boolean(JSON.parse(entry.snapshot).style);
-  redoStack.push({ label: entry.label, snapshot: capture({ includeStyle: hasStyle }) });
-  restore(entry.snapshot);
+  const data = JSON.parse(entry.snapshot);
+  redoStack.push({ label: entry.label, snapshot: capture({ includeStyle: Boolean(data.style) }) });
+  restore(data);
   return entry.label;
 }
 export function redo() {
   const entry = redoStack.pop();
   if (!entry) return null;
-  const hasStyle = Boolean(JSON.parse(entry.snapshot).style);
-  undoStack.push({ label: entry.label, snapshot: capture({ includeStyle: hasStyle }) });
-  restore(entry.snapshot);
+  const data = JSON.parse(entry.snapshot);
+  undoStack.push({ label: entry.label, snapshot: capture({ includeStyle: Boolean(data.style) }) });
+  restore(data);
   return entry.label;
 }
+
+// An edit session may contain many keystrokes or drag events but only one undo step.
+let revision = 0;
+on("cue", () => revision++);
+on("cues", () => revision++);
+on("style", () => revision++);
+export const jobMark = () => ({ revision, media: state.mediaId, cues: state.subtitles, history: historyMark() });
+export const isCurrent = (mark) => mark.revision === revision && mark.media === state.mediaId &&
+  mark.cues === state.subtitles && mark.history === historyMark();
 
 /** The list without the demo lines: placeholders are never part of someone's work. */
 export const ownCues = () => (state.isDemo ? [] : state.subtitles);
@@ -342,10 +350,11 @@ function setSubtitleSource(name) {
 }
 
 export function replaceCues(list, label, {
-  select = 0, sourceName = state.subtitleFileName, includeStyle = false, assOriginalStyle = state.assOriginalStyle,
+  select = 0, demo = false, sourceName = state.subtitleFileName, includeStyle = false, assOriginalStyle = state.assOriginalStyle,
 } = {}) {
   const resetSourcePreset = assOriginalStyle !== state.assOriginalStyle && state.activePresetId === ASS_ORIGINAL_PRESET_ID;
   pushHistory(label, capture({ includeStyle: includeStyle || resetSourcePreset }));
+  state.isDemo = demo;
   state.subtitles = normalizeCues(list);
   state.assOriginalStyle = assOriginalStyle;
   if (resetSourcePreset) state.activePresetId = "";

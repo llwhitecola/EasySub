@@ -2,17 +2,12 @@
 <html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="UTF-8" />
+  <!-- The native pywebview bridge builds JS methods dynamically. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'none'" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>EasySub Studio · 傻瓜双语字幕工坊</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 26 26'%3E%3Crect width='26' height='26' rx='7' fill='%23161615'/%3E%3Crect x='5' y='10' width='16' height='2.6' rx='1.3' fill='%23fff'/%3E%3Crect x='8' y='15.4' width='10' height='2.6' rx='1.3' fill='%23fff' opacity='.5'/%3E%3C/svg%3E" />
-  <script>
-    /* Pick the theme before first paint: ?theme= comes from the desktop shell. */
-    (function () {
-      var t = new URLSearchParams(location.search).get("theme");
-      if (t !== "light" && t !== "dark") t = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-      document.documentElement.dataset.theme = t;
-    })();
-  </script>
+  <script src="js/theme-init.js"></script>
   <link rel="stylesheet" href="css/tokens.css" />
   <link rel="stylesheet" href="css/base.css" />
   <link rel="stylesheet" href="css/shell.css" />
@@ -177,7 +172,7 @@
             </div>
           </div>
 
-          <div class="scrub" id="scrub" aria-hidden="true"><div class="scrub-track"><canvas id="cueMap" height="1"></canvas><i></i></div><b class="scrub-knob"></b><span class="scrub-hover num"></span></div>
+          <div class="scrub" id="scrub" role="slider" tabindex="0" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div class="scrub-track"><canvas id="cueMap" height="1"></canvas><i></i></div><b class="scrub-knob"></b><span class="scrub-hover num"></span></div>
 
           <div class="transport">
             <div class="tc-read num"><span id="tcNow">00:00.00</span><em>/</em><span id="tcDur">00:00.00</span></div>
@@ -220,6 +215,7 @@
                 <input id="inpSearch" type="text" placeholder="筛选中文或外语台词" spellcheck="false" />
                 <button type="button" id="btnClearSearch" aria-label="清除筛选"><svg class="i"><use href="#i-close"/></svg></button>
               </label>
+              <button class="icon-btn" id="btnListFollow" type="button" aria-pressed="true" aria-label="列表跟随播放" data-tip="列表跟随播放：自动滚动到当前台词"><svg class="i"><use href="#i-follow"/></svg></button>
               <button class="btn btn-sm" id="btnFind" type="button" aria-pressed="false" data-tip="批量查找和替换" data-keys="Ctrl H"><svg class="i"><use href="#i-replace"/></svg>替换</button>
               <button class="btn btn-sm" id="btnNewCue" type="button" data-tip="在播放位置新建一句" data-keys="Insert"><svg class="i"><use href="#i-plus"/></svg>新建</button>
             </div>
@@ -621,7 +617,8 @@
           <div class="fix"><div class="fix-txt"><b>断句孤行</b><small id="fixOrphanNote"></small></div><div class="seg" id="fixOrphan" role="radiogroup" aria-label="断句孤行"><button type="button" role="radio" data-value="merge">合并成一句</button><button type="button" role="radio" data-value="ai_split">AI 切分</button><button type="button" role="radio" data-value="none">不处理</button></div></div>
           <label class="fix"><div class="fix-txt"><b>清除音效与说话人标签</b><small>去掉「（相机卷片声）」「（早生）」等提示，保留对白、场景说明和歌词</small></div><span class="switch"><input type="checkbox" id="fixSdh" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>拆分双人同轴对话</b><small id="fixDualNote">把“- 甲 - 乙”拆成前后两句并去掉“-”，单句孤立“-”一并清除</small></div><span class="switch"><input type="checkbox" id="fixDualSpeaker" checked /></span></label>
-          <label class="fix"><div class="fix-txt"><b>智能分割长句</b><small id="fixLongNote">按语法意群、声波气口与词义锚点拆开超长句，倒装与快语速句自动转为平衡折行</small></div><span class="switch"><input type="checkbox" id="fixSplitLong" checked /></span></label>
+          <label class="fix"><div class="fix-txt"><b>智能分割长句</b><small id="fixLongNote">按语法意群和声波气口拆开超长句，倒装与快语速句自动转为平衡折行</small></div><span class="switch"><input type="checkbox" id="fixSplitLong" checked /></span></label>
+          <label class="fix" id="fixAnchorRow"><div class="fix-txt"><b>在线词义对齐</b><small>本次精修会将候选双语长句的外语片段发给 Google 翻译，关闭时在本地分割</small></div><span class="switch"><input type="checkbox" id="fixOnlineAnchors" /></span></label>
           <label class="fix"><div class="fix-txt"><b>清除制作组署名</b><small id="fixCreditsNote">删除片头片尾“翻译/校对/时间轴/仅供交流”等单语署名行</small></div><span class="switch"><input type="checkbox" id="fixCredits" /></span></label>
           <label class="fix"><div class="fix-txt"><b>修平时间重叠</b><small>修剪前后打架的时间，播放时不再上下跳闪</small></div><span class="switch"><input type="checkbox" id="fixOverlap" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>AI 补全漏译</b><small>把仍缺中文或外语的对白自动识别语种并翻译补齐，使用 AI 面板里的引擎</small></div><span class="switch"><input type="checkbox" id="fixFill" /></span></label>

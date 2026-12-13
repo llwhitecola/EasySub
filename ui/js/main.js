@@ -1,7 +1,7 @@
 /* EasySub Studio: boot order and wiring. */
 
 import { $, $$, byId } from "./util.js";
-import { DEFAULT_STYLE, capture, emit, invalidate, pushHistory, replaceCues, state } from "./store.js";
+import { jobMark, DEFAULT_STYLE, capture, emit, invalidate, pushHistory, replaceCues, state } from "./store.js";
 import { initMenus, initModals, initTooltips, toast, withBusy } from "./feedback.js";
 import { call, callQuiet, whenReady } from "./bridge.js";
 import { initPlayer } from "./player.js";
@@ -21,7 +21,7 @@ import { initSmartFix, openSmartFix } from "./smartfix.js";
 import { initLyrics, openLyrics } from "./lyrics.js";
 import { initPulse } from "./pulse.js";
 import { initAura } from "./aura.js";
-import { addCueAt, cleanPunctuation, clearAll, fixSwappedColumns, markEndNext, markStart, shiftAll, sortByTime } from "./cues.js";
+import { acceptReply, addCueAt, cleanPunctuation, clearAll, fixSwappedColumns, markEndNext, markStart, shiftAll, sortByTime } from "./cues.js";
 
 const AUTOSAVE_MS = 25000;
 
@@ -107,8 +107,9 @@ function offerDraft(meta) {
   };
   btn.onclick = async () => {
     wrap.hidden = true; // one click only
+    const mark = jobMark();
     const res = await call("load_autosave_draft");
-    if (!res.ok) {
+    if (!res.ok || !acceptReply(mark)) {
       wrap.hidden = false;
       return res.error && toast(res.error, { type: "error" });
     }
@@ -197,6 +198,7 @@ async function boot() {
     populateSettings(data.settings);
     applyPrefs(data.settings.ui || {});
   }
+  if (data.settings_warning) toast(data.settings_warning, { type: "error", ms: 12000 });
   if (data.autosave_meta?.count > 0) offerDraft(data.autosave_meta);
   startAutosave();
   invalidate("overlay", "strip", "head", "list");

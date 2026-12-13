@@ -10,7 +10,7 @@ import { deleteCue, markEndNext, markStart, selectCue, addCueAt } from "./cues.j
 import { inTheatre, setGuides, setSample, toggleTheatre } from "./stage.js";
 import { setScene } from "./scenes.js";
 import { refreshTimelineColors, setFollow } from "./timeline.js";
-import { cueVisible, setSeekOnClick, stepCue } from "./script.js";
+import { cueVisible, setListFollow, setSeekOnClick, stepCue } from "./script.js";
 import { closeFind, openFind } from "./find.js";
 import { openExport } from "./exporter.js";
 import { openVideoDialog } from "./media.js";
@@ -233,11 +233,16 @@ function bindKeys() {
     const mod = e.ctrlKey || e.metaKey;
     const key = e.key.toLowerCase();
 
-    // Stop the browser's own reload / find / print / history keys everywhere.
-    if (["F3", "F5", "F7"].includes(e.key) || (mod && ["f", "h", "p", "r", "s", "o", "j", "u", "g", "d", "k"].includes(key))) e.preventDefault();
-    if (modalOpen()) return;
+    // Keep browser reload and navigation from discarding the project.
+    if (["F3", "F5", "F7"].includes(e.key) || (mod && ["p", "r", "j", "u", "d"].includes(key))) e.preventDefault();
+    if (modalOpen()) {
+      if (mod && ["h", "s", "o", "k"].includes(key)) e.preventDefault();
+      return;
+    }
 
     const typing = isTyping(e.target);
+    if (mod && typing && key === "k") return;
+    if (mod && ["f", "h", "s", "o", "g", "k"].includes(key)) e.preventDefault();
     if (mod) {
       if (key === "k") return openPalette();
       if (key === "h") return openFind();
@@ -341,6 +346,7 @@ export function applyPrefs(prefs = {}) {
   if (Number.isFinite(prefs.volume)) setVolume(prefs.volume, prefs.volume === 0);
   if (typeof prefs.guides === "boolean") setGuides(prefs.guides);
   if (typeof prefs.follow === "boolean") setFollow(prefs.follow);
+  if (typeof prefs.followList === "boolean") setListFollow(prefs.followList);
   if (typeof prefs.seekOnClick === "boolean") setSeekOnClick(prefs.seekOnClick);
   if (["mid", "light"].includes(prefs.scene)) {
     setScene(prefs.scene);

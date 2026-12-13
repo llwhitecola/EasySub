@@ -3,7 +3,7 @@
 import { $, byId, h } from "./util.js";
 import { callQuiet } from "./bridge.js";
 import { confirmBox, openModal, toast } from "./feedback.js";
-import { historyMark, normalizeCues, replaceCues, sameCues, state } from "./store.js";
+import { isCurrent, normalizeCues, replaceCues, sameCues, state } from "./store.js";
 import { undoAction } from "./cues.js";
 
 const POLL_MS = 360;
@@ -97,7 +97,13 @@ export async function followTask(job) {
         toast(st.error, { type: "error" });
       } else {
         finish("done", String(st.message || "完成").replace("（可按 Ctrl+Z 撤销）", ""));
-        await job.onDone?.(st);
+        try {
+          await job.onDone?.(st);
+        } catch (error) {
+          console.error("任务结果处理失败", error);
+          finish("fail", "任务完成，但处理结果时出错");
+          toast("处理任务结果时出错，请检查当前字幕后重试", { type: "error" });
+        }
       }
       break;
     }
@@ -112,22 +118,21 @@ export async function followTask(job) {
    film changed while it ran, the result waits in the header until someone decides. */
 let pending = null;
 
-/** Taken when a job starts; tells later whether the list is still the one it was given. */
-export const jobMark = () => ({ history: historyMark(), media: state.mediaId, cues: state.subtitles });
+export { jobMark } from "./store.js";
 
-function applyNow({ subs, label, message, select }) {
+function applyNow({ subs, label, message, select, demo = false }) {
   const next = normalizeCues(subs);
   if (sameCues(next, state.subtitles)) {
     toast(message); // nothing to change: no undo step
     return;
   }
-  replaceCues(subs, label, { select });
+  replaceCues(subs, label, { select, demo });
   toast(message, { type: "success", action: undoAction(), ms: 7000 });
 }
 
 export function applyTaskResult(job) {
   const { mark } = job;
-  if (historyMark() === mark.history && state.mediaId === mark.media && state.subtitles === mark.cues) {
+  if (isCurrent(mark)) {
     applyNow(job);
     return true;
   }

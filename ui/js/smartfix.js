@@ -1,7 +1,7 @@
 /* Smart fix: scan the list, show what is wrong, repair it in one undoable step. */
 
 import { $, byId, prefersReducedMotion } from "./util.js";
-import { state } from "./store.js";
+import { isCurrent, state } from "./store.js";
 import { closeModal, openModal, toast, withBusy } from "./feedback.js";
 import { bindSeg } from "./controls.js";
 import { call } from "./bridge.js";
@@ -106,8 +106,8 @@ async function scan() {
   const longNote = byId("fixLongNote");
   if (longNote) {
     longNote.textContent = d.long_cue_count
-      ? `检测到 ${d.long_cue_count} 句超长台词，将按语法意群、声波气口与词义锚点切分（倒装与快语速句自动转为平衡折行）`
-      : "按语法意群、声波气口与词义锚点拆开超长句，倒装与快语速句自动转为平衡折行";
+      ? `检测到 ${d.long_cue_count} 句超长台词，将按语法意群和声波气口切分（倒装与快语速句自动转为平衡折行）`
+      : "按语法意群和声波气口拆开超长句，倒装与快语速句自动转为平衡折行";
   }
 }
 
@@ -117,6 +117,7 @@ export function openSmartFix() {
   if (!taskRunning()) {
     clearTimeout(fixCloseTimer);
     byId("fixProgress").hidden = true;
+    byId("fixOnlineAnchors").checked = false;
     scan();
   }
 }
@@ -128,11 +129,13 @@ async function run(btn) {
   return withBusy(btn, async () => {
     const punct = byId("fixPunct").checked;
     const mark = jobMark();
+    const demo = state.isDemo;
     const options = {
       orphan_mode: orphanMode,
       clean_sdh: byId("fixSdh").checked,
       split_dual_speaker: Boolean(byId("fixDualSpeaker")?.checked ?? true),
       split_long_cues: Boolean(byId("fixSplitLong")?.checked ?? true),
+      online_anchors: byId("fixSplitLong").checked && byId("fixOnlineAnchors").checked,
       clean_credits: Boolean(byId("fixCredits")?.checked),
       fix_overlaps: byId("fixOverlap").checked,
       fill_missing_ai: byId("fixFill").checked,
@@ -141,11 +144,12 @@ async function run(btn) {
     if (options.orphan_mode === "ai_split" || options.fill_missing_ai) {
       options.film_metadata = await filmMetadataForTranslation();
     }
-    if (state.mediaId !== mark.media || state.subtitles !== mark.cues) {
+    if (!isCurrent(mark)) {
       return toast("当前影片或字幕已切换，请重新开始精修");
     }
     const res = await call("start_smart_bilingual_autofix", mark.cues, options);
     if (!res.ok) return toast(res.error || "没能启动精修", { type: "error" });
+    byId("fixOnlineAnchors").checked = false;
     clearTimeout(fixCloseTimer);
     followTask({
       label: "FIX",
@@ -161,7 +165,7 @@ async function run(btn) {
           if (p.ok) subs = p.subtitles;
         }
         const message = String(st.message || "精修完成").replace("（可按 Ctrl+Z 撤销）", "").replace(/！$/, "");
-        const applied = applyTaskResult({ subs, label: "智能精修", mark, message, select: state.selectedIdx });
+        const applied = applyTaskResult({ subs, label: "智能精修", mark, demo, message, select: state.selectedIdx });
         clearTimeout(fixCloseTimer);
         fixCloseTimer = setTimeout(() => {
           byId("fixProgress").hidden = true;
@@ -188,6 +192,11 @@ export function initSmartFix() {
   });
   orphanSeg.set(orphanMode, { animate: false });
   byId("fixOrphanNote").textContent = ORPHAN_NOTE[orphanMode];
+  const split = byId("fixSplitLong");
+  split.addEventListener("change", () => {
+    byId("fixAnchorRow").hidden = !split.checked;
+    if (!split.checked) byId("fixOnlineAnchors").checked = false;
+  });
   const fill = byId("fixFill");
   const syncFill = () => {
     byId("fixSkipRow").hidden = !fill.checked;

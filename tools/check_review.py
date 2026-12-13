@@ -1,0 +1,348 @@
+"""Offline regression cases for import, export, editing and translation."""
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import wave
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
+
+import httpx
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import app
+from core.frame_reader import FrameReader
+from core import media_ai as ai, subtitles as sub
+
+
+def cue(start=0, end=2000, zh="", en="", **extra):
+    return dict(start_ms=start, end_ms=end, zh=zh, en=en, **extra)
+
+
+class SubtitleTests(unittest.TestCase):
+    def test_sdh_prefixes(self):
+        text = "字幕（田中）ですよ。\n（田中）次の文"
+        self.assertEqual(sub._sdh_speaker_prefixes(text), {text.rindex("（"): "田中"})
+        tags = "[]" * 4000
+        self.assertEqual(len(sub._sdh_speaker_prefixes(tags + "こんにちは")), 4000)
+        self.assertEqual(sub._sdh_speaker_prefixes(tags), {})
+
+    def test_missing_separator(self):
+        text = "1\n00:00:01,000 --> 00:00:02,000\nHello\n2\n00:00:03,000 --> 00:00:04,000\nWorld"
+        for data in (text, "WEBVTT\n\n" + text.replace(",", "."), text.replace("\n2\n", "\n\n2\n")):
+            self.assertEqual([(r["start_ms"], r["en"]) for r in sub.parse_srt_or_vtt(data)],
+                             [(1000, "Hello"), (3000, "World")])
+        data = "WEBVTT\n\nNOTE note\n00:00.000 --> 00:02.000\nskip\n\nname\n00:02.000 --> 00:03.000 align:start\n42\n00:03.000 --> 00:05.000\nA --> B"
+        self.assertEqual([r["en"] or r["zh"] for r in sub.parse_srt_or_vtt(data)], ["42", "A --> B"])
+
+    def test_srt_timing_compatibility(self):
+        data = ("1 00:00:01,000 --> 00:00:03,000\n{i}Look{/i}\n"
+                "00:10.000 --> 00:20.000 is an example")
+        rows = sub.parse_srt_or_vtt(data, "en")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["en"], "Look 00:10.000 --> 00:20.000 is an example")
+        data = "WEBVTT\n\n00:01.000 --> 00:02.000\nA\n00:03.000 --> 00:04.000 line:90% align:start\nB"
+        self.assertEqual([r["en"] for r in sub.parse_srt_or_vtt(data)], ["A", "B"])
+
+    def test_literal_text(self):
+        text = r"Look {this} up a\Nb \new \home {x} C:\docs"
+        raw = "1\n00:00:00,000 --> 00:00:02,000\n<i>" + text + "</i>"
+        self.assertEqual(sub.parse_srt_or_vtt(raw)[0]["en"], text)
+        self.assertEqual(sub.parse_srt_or_vtt(raw.replace("<i>", r"{\an8}<i>"))[0]["en"], text)
+        ass = sub.export_ass([cue(en=text)], {"en": {"size": 30}})
+        self.assertEqual(sub.parse_ass(ass, "en")[0]["en"], text)
+        self.assertEqual(sub.clean_subtitle_tags(r"{\i1}A\NB{\i0}"), "A\nB")
+
+    def test_escape_after_wrapping(self):
+        for token in (r"\N", r"\home", "{foo}", r"{\an8}", r"\{here\}"):
+            for left in range(25, 36):
+                text = "中" * left + token + "文" * (60 - left)
+                ass = sub.export_ass([cue(zh=text)], sub.DEFAULT_PRESETS[0])
+                body = next(line.split(",", 9)[-1] for line in ass.splitlines() if line.startswith("Dialogue:"))
+                self.assertIn(r"\N", body)
+                self.assertEqual(sub.clean_subtitle_tags(body).replace("\n", ""), text)
+
+    def test_libass(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def render(text):
+                data = sub.export_ass([cue(en=text)], {"en": {"font": "Arial", "size": 64}, "blur": 0})
+                Path(folder, "cue.ass").write_text(data, encoding="utf-8-sig")
+                raw = subprocess.check_output([
+                    "ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=black:s=960x540:d=1",
+                    "-vf", "ass=cue.ass", "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+                ], cwd=folder, timeout=20)
+                y, x = np.nonzero(np.frombuffer(raw, np.uint8).reshape(540, 960) > 60)
+                return int(np.ptp(x)), int(np.ptp(y))
+            self.assertGreater(render("Look {this} up")[0], render("Look  up")[0] + 30)
+            width, height = render(r"a\Nb")
+            self.assertGreater(width, render("aNb")[0])
+            self.assertLess(height, 35)
+
+    def test_bad_ass(self):
+        good = "[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello, world"
+        self.assertEqual(sub.parse_ass(good)[0]["en"], "Hello, world")
+        with self.assertRaisesRegex(ValueError, "第 3 行"):
+            sub.parse_ass(good + "\nDialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,Hello")
+
+    def test_motion(self):
+        for mode, want in [("bilingual", r"出口\NExit"), ("en_only", "Exit"), ("zh_only", "出口")]:
+            row = cue(zh="出口", en="Exit", motion=[[0, .4, .3], [2000, .5, .4]])
+            ass = sub.export_ass([row], sub.DEFAULT_PRESETS[0], mode)
+            self.assertIn(r"\move(", ass)
+            self.assertTrue(ass.strip().endswith("}" + want))
+        row["zh"] = ""
+        self.assertIn("Exit", sub.export_ass([row], sub.DEFAULT_PRESETS[0]))
+
+    def ordered(self, rows, start, end):
+        for row in rows:
+            self.assertLessEqual(start, row["start_ms"])
+            self.assertLess(row["start_ms"], row["end_ms"])
+            start = row["end_ms"]
+        self.assertLessEqual(start, end)
+
+    def test_timing_invariants(self):
+        for duration in range(500, 2001, 17):
+            for ratio in (.18, .5, .82):
+                left, right = sub._snap_split_ms_to_waveform_valley(0, duration, round(duration * ratio), None)
+                self.assertTrue(250 <= left <= right <= duration - 250)
+                if duration >= 750:
+                    rows = sub._emit_three_staggered_cues(cue(0, duration - 100), cue(450, duration),
+                                                           "甲", "a" * 80, "乙", "b", "丙", "c")
+                    self.ordered(rows, 0, duration)
+                    self.assertTrue(all(r["end_ms"] - r["start_ms"] >= 250 for r in rows))
+        reverse = [cue(5000, 6000), cue(2000, 2500), cue(0, 10000, pos="top")]
+        self.assertEqual(sub.remaining_overlaps(reverse), 0)
+        self.assertEqual(sub.fix_overlapping_timestamps(reverse), (reverse, 0))
+        identical = [cue(0, 1), cue(0, 1)]
+        self.assertEqual(sub.remaining_overlaps(sub.fix_overlapping_timestamps(identical)[0]), 1)
+
+    def test_short_splits(self):
+        for txt in ("Stop. If you keep talking there will be consequences.", "Hello, world!",
+                    "Yes, I did not expect you to come back so soon."):
+            rows = sub.split_subtitle_cue_in_two(cue(1000, 1800, en=txt))
+            self.assertEqual(len(rows), 2)
+            self.ordered(rows, 1000, 1800)
+        tiny = cue(0, 300, en="Hello, world!")
+        self.assertEqual(sub.split_subtitle_cue_in_two(tiny), [tiny])
+        rows = sub._emit_three_staggered_cues(cue(0, 800), cue(700, 1200), "甲", "A", "乙", "B", "丙", "C")
+        self.assertEqual(len(rows), 3)
+        self.ordered(rows, 0, 1200)
+        rows, _ = sub.fix_split_orphan_lines([cue(0, 200, "我知道"), cue(100, 300, "你在哪里", "I know where you are")],
+                                             mode="ai_split", translator_fn=lambda *_: ["I know"])
+        self.ordered(rows, 0, 300)
+
+    def test_overlap(self):
+        for first, second in [(cue(1000, 3000), cue(1200, 1300)), (cue(0, 200), cue(100, 200))]:
+            top = cue(0, 9000, pos="top")
+            rows, n = sub.fix_overlapping_timestamps([first, top, second])
+            self.assertEqual(n, 1)
+            self.assertEqual(rows[1], top)
+            self.ordered(rows[::2], first["start_ms"], max(first["end_ms"], second["end_ms"]))
+        pair = [cue(0, 150), cue(100, 200)]
+        sub._repair_adjacent_cue_boundary(*pair)
+        self.ordered(pair, 0, 200)
+
+
+class MediaTests(unittest.TestCase):
+    def test_stalled_frame(self):
+        for cancel in (False, True):
+            with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(4)"],
+                                  stdout=subprocess.PIPE) as proc:
+                reader = FrameReader(proc, timeout=1 if cancel else .1, cancelled=lambda: cancel)
+                try:
+                    if cancel:
+                        self.assertEqual(reader.read(1), b"")
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "读取画面超时"):
+                            reader.read(1)
+                    self.assertNotEqual(proc.wait(timeout=2), 0)
+                finally:
+                    reader.close()
+                    if proc.poll() is None:
+                        proc.kill()
+
+    def test_pcm_chunk_boundary(self):
+        samples = np.arange(16000 * 30 + 3, dtype="<i2")
+
+        def extract(source, path):
+            with wave.open(str(path), "wb") as stream:
+                stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                stream.writeframes(samples.tobytes())
+
+        model = Mock()
+        model.transcribe.return_value = ([], Mock(language="en"))
+        with (
+            patch.object(ai, "extract_16k_wav", side_effect=extract),
+            patch.object(ai, "probe_media_duration", return_value=30.0),
+            patch.object(ai, "_load_local_whisper_model", return_value=model),
+        ):
+            ai.transcribe_video("input.mp4", config={"engine": "local"})
+        pcm = model.transcribe.call_args.args[0]
+        self.assertEqual(pcm.dtype, np.float32)
+        np.testing.assert_array_equal(pcm, samples.astype(np.float32) / 32768.0)
+
+    def test_audio_timeout(self):
+        with patch.object(ai.subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 1)) as run:
+            with self.assertRaisesRegex(RuntimeError, "音频超时"):
+                ai.extract_16k_wav("input.mp4", "output.wav")
+            self.assertIn("-nostdin", run.call_args.args[0])
+            self.assertGreater(run.call_args.kwargs["timeout"], 0)
+
+
+class DesktopTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.root = Path(td.name)
+        isolated = patch.multiple(app, USER_DATA_DIR=self.root, SETTINGS_PATH=self.root / "settings.json",
+                                  CUSTOM_PRESETS_PATH=self.root / "presets.json",
+                                  AUTOSAVE_PATH=self.root / "autosave.json",
+                                  STATE=app.AppState(), _SETTINGS_WARNING="")
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        self.api = app.DesktopBridgeApi()
+
+    def test_settings(self):
+        app.SETTINGS_PATH.write_text("{invalid", encoding="utf-8")
+        boot = self.api.get_initial_bootstrap()
+        self.assertIn("备份", boot["settings_warning"])
+        backup, = self.root.glob("settings.corrupt-*.json")
+        self.assertEqual(backup.read_text(), "{invalid")
+        keys = {field: f"sample-value-{field}" for field in ("llm_key", "asr_api_key", "tmdb_credential")}
+        saved = self.api.update_user_settings(keys)
+        self.assertNotIn("sample-value-", repr(saved))
+        values = self.api.get_initial_bootstrap()["settings"]
+        self.assertNotIn("sample-value-", repr(values))
+        self.api.update_user_settings(values)
+        for field, value in keys.items():
+            self.assertEqual(app.load_settings()[field], value)
+        self.assertEqual(self.api.reveal_api_key("llm_key")["value"], keys["llm_key"])
+        self.assertFalse(self.api.reveal_api_key("other")["ok"])
+        self.api.update_user_settings({"llm_key": ""})
+        self.assertEqual(app.load_settings()["llm_key"], "")
+
+    def test_diagnostics(self):
+        import logging
+        logger = logging.getLogger("easysub.tasks")
+        try:
+            try:
+                raise RuntimeError("private details")
+            except RuntimeError as exc:
+                app._report_failure(exc)
+            log = (self.root / "easysub.log").read_text(encoding="utf-8")
+            self.assertIn("RuntimeError", log)
+            self.assertNotIn("private details", log)
+        finally:
+            for handler in list(logger.handlers):
+                logger.removeHandler(handler)
+                handler.close()
+
+    def test_media(self):
+        video = self.root / "demo.mp4"
+        video.write_bytes(b"abcdef")
+        app.STATE.playable_path = video
+        app.STATE.media["1"] = video
+        with ThreadingHTTPServer(("127.0.0.1", 0), app.LocalStudioHTTPHandler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+            thread.start()
+            try:
+                with httpx.Client(base_url=f"http://127.0.0.1:{server.server_port}", trust_env=False) as client:
+                    self.assertEqual(client.head("/media?id=1").status_code, 200)
+                    data = client.get("/media?id=1", headers={"Range": "bytes=2-4"})
+                    self.assertEqual((data.status_code, data.content), (206, b"cde"))
+                    self.assertEqual(client.get("/media?id=missing").status_code, 404)
+                    self.assertEqual(client.head("/media").status_code, 404)
+                    self.assertEqual(client.get("/media?id=1", headers={"Host": "example.invalid"}).status_code, 403)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_import_warning(self):
+        path = self.root / "test.ass"
+        path.write_text("[Events]\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello, world\n"
+                        "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,Oops", encoding="utf-8")
+        result = self.api.load_subtitle_by_path(str(path))
+        self.assertEqual(result["count"], 1)
+        self.assertIn("第 3 行", result["warning"])
+
+    def test_sup_failure_releases_slot(self):
+        app.STATE.window = Mock()
+        app.STATE.window.create_file_dialog.return_value = str(self.root / "output.sup")
+        with (
+            patch("core.sup_export.export_editor_subtitles_to_sup", side_effect=RuntimeError("读取画面超时")),
+            patch.object(app, "_report_failure"),
+            patch.object(app.threading, "Thread", side_effect=lambda target, **kw: Mock(start=target)),
+        ):
+            self.api.export_current_to_sup_dialog("bilingual", [cue(en="hello")], sub.DEFAULT_PRESETS[0])
+            self.assertIn("读取画面超时", app.STATE.get_task()["error"])
+            self.assertTrue(app.STATE.try_start_task("next task"))
+
+    def test_batch_is_local(self):
+        row = cue(0, 9000, "因为我相信经过这么长时间的等待，你终于能明白我一直想要告诉你的这件事了。",
+                  "I believe that after all this time you can finally understand what I have been trying to tell you.")
+        with patch.object(sub, "_fetch_fast_zh_anchor_hints", return_value=[]) as fetch:
+            self.api.split_long_cues_batch([row])
+            fetch.assert_not_called()
+            with patch.object(app.threading, "Thread", side_effect=lambda target, **kw: Mock(start=target)):
+                self.api.start_smart_bilingual_autofix([row], {})
+                fetch.assert_not_called()
+                self.api.start_smart_bilingual_autofix([row], {"online_anchors": True})
+                fetch.assert_called()
+
+
+class TranslationTests(unittest.TestCase):
+    def transport(self, fn):
+        client = httpx.Client
+        return patch.object(httpx, "Client", side_effect=lambda **kw: client(transport=httpx.MockTransport(fn), **kw))
+
+    def test_alignment_opt_in(self):
+        row = cue(0, 9000, "我说如果明天下雨我们就留在家里，否则我们就一起去公园里散步。",
+                  "I said we should probably stay home if it rains tomorrow, otherwise we can take a walk in the park.")
+        with patch.object(sub, "_fetch_fast_zh_anchor_hints", return_value=[]) as fetch:
+            sub.smart_split_long_subtitles([row])
+            fetch.assert_not_called()
+            sub.smart_split_long_subtitles([row], use_fast_anchor_hints=True)
+            fetch.assert_called()
+        sent = []
+        def handler(req):
+            sent.extend(parse_qs(req.content.decode())["q"])
+            return httpx.Response(200, json=["甲", "乙"])
+        with self.transport(handler):
+            self.assertEqual(sub._fetch_fast_zh_anchor_hints(["A", "B", "A"]), ["甲", "乙", "甲"])
+        self.assertEqual(sent, ["A", "B"])
+
+    def test_http_failures(self):
+        with self.transport(lambda req: httpx.Response(400)), self.assertRaisesRegex(ai.TranslationServiceError, "400"):
+            ai.translate_subtitles([cue(en="Do you hear that?")])
+        with self.transport(lambda req: httpx.Response(400) if req.method == "POST" else
+                            httpx.Response(200, json={"responseData": {"translatedText": "听到了吗？"}})):
+            stats = {}
+            ai.translate_subtitles([cue(en="Do you hear that?")], stats=stats)
+            self.assertEqual(stats["translated"], 1)
+            self.assertNotIn("service_error", stats)
+
+    def test_retry_deadline(self):
+        request = Mock(return_value='{"0":"听见了"}')
+        with patch.object(ai.time, "monotonic", side_effect=[0, 1, 181]):
+            result, error = ai._translate_indexed_with_retry({"0": "I hear it", "1": "Bye"}, request, "zh-CN", "")
+        request.assert_called_once()
+        self.assertEqual(result, {"0": "听见了"})
+        self.assertIn("补译", error)
+
+    def test_retry_budget(self):
+        calls = []
+        def request(keys, retry):
+            calls.append(keys)
+            return '{"0":"听见了"}' if not retry else '{}'
+        result, error = ai._translate_indexed_with_retry({str(i): "Hello" for i in range(18)}, request, "zh-CN", "")
+        self.assertEqual(result, {"0": "听见了"})
+        self.assertIn("补译", error)
+        self.assertLessEqual(len(calls), 12)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -28,7 +28,8 @@ function paintOverlay() {
   const topIdx = cueAt(state.currentTimeMs, true);
   const idx = cueAt(state.currentTimeMs, false);
   const opts = { W, H, style: state.style, langMode: state.langMode, timeMs: state.currentTimeMs };
-  const showMotion = state.hasRealVideo && state.langMode !== "en_only" && motionCues.some(activeMotion);
+  const showMotion = state.hasRealVideo && motionCues.some((note) => activeMotion(note) &&
+    ((state.langMode !== "en_only" && trimmed(note.zh)) || (state.langMode !== "zh_only" && trimmed(note.en))));
   if (topIdx >= 0) drawCue(ctx, { ...opts, cue: state.subtitles[topIdx] });
 
   const cue = idx >= 0 ? state.subtitles[idx] : null;

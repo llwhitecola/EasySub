@@ -1,12 +1,12 @@
 /* Import dialog: open a file, merge a second file, pair rows in the table, paste text. */
 
 import { $$, byId } from "./util.js";
-import { ownCues, replaceCues } from "./store.js";
+import { jobMark, ownCues, replaceCues } from "./store.js";
 import { closeModal, openModal, toast, withBusy } from "./feedback.js";
 import { bindSeg } from "./controls.js";
 import { call } from "./bridge.js";
 import { applyLoadedSubtitles } from "./media.js";
-import { undoAction } from "./cues.js";
+import { acceptReply, undoAction } from "./cues.js";
 
 let tabs = null;
 
@@ -26,8 +26,9 @@ function showPane(name) {
 
 async function pickReplace(btn) {
   return withBusy(btn, async () => {
+    const mark = jobMark();
     const res = await call("pick_subtitle_file", "replace", "auto", "time", []);
-    if (res.cancelled) return;
+    if (res.cancelled || !acceptReply(mark)) return;
     if (applyLoadedSubtitles(res)) closeModal("modalImport");
   });
 }
@@ -35,6 +36,7 @@ async function pickReplace(btn) {
 async function pickMerge(btn) {
   return withBusy(btn, async () => {
     if (!ownCues().length) return toast("请先打开第一份字幕，再合并第二份");
+    const mark = jobMark();
     const res = await call(
       "pick_subtitle_file",
       "merge",
@@ -44,8 +46,9 @@ async function pickMerge(btn) {
       byId("selMergeBase").value,
       Math.max(0, Number(byId("numMergeTol").value) || 0),
     );
-    if (res.cancelled) return;
+    if (res.cancelled || !acceptReply(mark)) return;
     if (!res.ok) return res.error && toast(res.error, { type: "error" });
+    if (res.warning) toast(res.warning, { type: "error", ms: 10000 });
     replaceCues(res.subtitles, "合并双语");
     closeModal("modalImport");
     const detail = res.matched_count !== undefined ? `：配对 ${res.matched_count} 组，单独保留 ${res.unmatched_secondary || 0} 句` : "";
@@ -56,6 +59,7 @@ async function pickMerge(btn) {
 async function pairRows(previewOnly, btn) {
   return withBusy(btn, async () => {
     if (!ownCues().length) return toast("还没有字幕");
+    const mark = jobMark();
     const res = await call(
       "merge_table_bilingual_rows",
       ownCues(),
@@ -64,6 +68,7 @@ async function pairRows(previewOnly, btn) {
       byId("selPairMode").value,
       previewOnly,
     );
+    if (!acceptReply(mark)) return;
     if (!res.ok) return res.error && toast(res.error, { type: "error" });
     const report = byId("pairReport");
     report.textContent = res.report || "";
@@ -88,7 +93,9 @@ async function importPaste(btn) {
       return;
     }
     const merge = byId("chkPasteMerge").checked;
+    const mark = jobMark();
     const res = await call("import_pasted_script", text, byId("selPasteMode").value, merge, ownCues());
+    if (!acceptReply(mark)) return;
     if (!res.ok) return res.error && toast(res.error, { type: "error" });
     if (!res.subtitles?.length) return toast("没有识别到台词");
     replaceCues(res.subtitles, "粘贴台词", {

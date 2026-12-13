@@ -132,7 +132,7 @@ def ensure_playable_video(video_path: str | Path, temp_dir: Path) -> Path:
     try:
         # Try fast stream copy video + AAC audio first (very fast for MKV/MOV/TS with H.264)
         cmd_remux = [
-            "ffmpeg",
+            "ffmpeg", "-nostdin",
             "-y",
             "-i",
             str(src),
@@ -155,7 +155,7 @@ def ensure_playable_video(video_path: str | Path, temp_dir: Path) -> Path:
 
         # Fallback full fast transcode if codec isn't MP4-compatible (e.g. WMV / AVI MPEG4)
         cmd_transcode = [
-            "ffmpeg",
+            "ffmpeg", "-nostdin",
             "-y",
             "-i",
             str(src),
@@ -191,7 +191,7 @@ def extract_waveform_peaks(
     """
     sample_rate = peaks_per_sec * 80  # e.g. 2000 Hz mono PCM
     cmd = [
-        "ffmpeg",
+        "ffmpeg", "-nostdin",
         "-v",
         "error",
         "-i",
@@ -239,7 +239,7 @@ def extract_waveform_peaks(
 
 def extract_16k_wav(video_path: str | Path, wav_path: Path) -> None:
     cmd = [
-        "ffmpeg",
+        "ffmpeg", "-nostdin",
         "-y",
         "-v",
         "error",
@@ -254,7 +254,10 @@ def extract_16k_wav(video_path: str | Path, wav_path: Path) -> None:
         "pcm_s16le",
         str(wav_path),
     ]
-    res = subprocess.run(cmd, capture_output=True, creationflags=WIN_NO_WINDOW)
+    try:
+        res = subprocess.run(cmd, capture_output=True, creationflags=WIN_NO_WINDOW, timeout=1800)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("FFmpeg 提取音频超时，请检查媒体文件或缩短片段。") from exc
     if res.returncode != 0 or not wav_path.exists():
         err = res.stderr.decode("utf-8", errors="ignore")
         raise RuntimeError(f"FFmpeg 提取音频失败: {err[:300]}")
@@ -265,6 +268,8 @@ def _load_local_whisper_model(model_size: str, progress: ProgressCallback | None
         if model_size in _WHISPER_CACHE:
             return _WHISPER_CACHE[model_size]
 
+        # Only one local ASR job runs at once. Free the old model before allocating a new one.
+        _WHISPER_CACHE.clear()
         import sys
         import types
 
@@ -445,8 +450,15 @@ def transcribe_video(
             progress("正在进行 AI 多语种语音识别与自动断句打轴…", 25)
 
         with wave.open(str(wav_path), "rb") as wf:
-            pcm_bytes = wf.readframes(wf.getnframes())
-        audio_np = np.frombuffer(pcm_bytes, dtype=np.int16).astype(np.float32) / 32768.0
+            audio_np = np.empty(wf.getnframes(), dtype=np.float32)
+            offset = 0
+            while offset < audio_np.size:
+                block = np.frombuffer(wf.readframes(16000 * 30), dtype="<i2")
+                if not block.size:
+                    raise RuntimeError("音频文件提前结束，请重新提取。")
+                audio_np[offset:offset + block.size] = block
+                offset += block.size
+            audio_np /= 32768.0
 
         # Ensure compatibility across faster-whisper versions if 'yue' isn't supported on older tiny/base models
         effective_lang = lang_arg
@@ -618,7 +630,7 @@ def _translate_batch_google_clients5(
                     results[i : i + len(chunk)] = batch
             if failures >= 2:
                 return results, service_error
-    return results, service_error if failures else ""
+    return results, service_error
 
 
 def _translate_batch_mymemory(
@@ -677,6 +689,9 @@ def _translate_batch_mymemory(
                 blocked = next((code for _, code in wave if code in (401, 403, 429)), None)
                 if blocked is not None:
                     return results, f"MyMemory 翻译请求失败（状态 {blocked}）"
+                rejected = next((code for _, code in wave if code and 400 <= code < 500), None)
+                if rejected:
+                    service_error = f"MyMemory 翻译请求失败（状态 {rejected}）"
                 if all(code == 0 or (code is not None and code >= 500) for _, code in wave):
                     failed_waves += 1
                     service_error = "MyMemory 翻译服务暂时不可用。"
@@ -684,7 +699,7 @@ def _translate_batch_mymemory(
                         return results, service_error
                 else:
                     failed_waves = 0
-        return results, service_error if failed_waves else ""
+        return results, service_error
 
 
 def parse_glossary_pairs(glossary_raw: str) -> list[tuple[str, str]]:
@@ -1056,18 +1071,17 @@ def test_llm_api_connection(api_base: str, api_key: str, model: str) -> dict[str
         }
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
-        detail = exc.response.text[:160]
         if code == 401:
             return {"ok": False, "error": "API Key 验证失败 (HTTP 401)：请检查 Key 是否正确或已过期"}
         if code == 402:
             return {"ok": False, "error": "API 账户余额不足 (HTTP 402)：请检查对应平台额度"}
         if code == 404:
             return {"ok": False, "error": f"接口地址或模型名称不存在 (HTTP 404)：请确认 Base URL 末尾含 /v1 且模型名 {mdl} 正确"}
-        return {"ok": False, "error": f"API 请求返回错误 (HTTP {code})：{detail}"}
+        return {"ok": False, "error": f"API 请求返回错误（HTTP {code}），请检查接口配置。"}
     except TranslationServiceError as exc:
         return {"ok": False, "error": str(exc)}
     except Exception as exc:
-        return {"ok": False, "error": f"无法连接到 API 服务器：{exc}"}
+        return {"ok": False, "error": f"无法连接到 API 服务器（{type(exc).__name__}），请检查网络与接口地址。"}
 
 
 def _resolve_agent_persona_prompt(
@@ -1331,9 +1345,20 @@ def _translate_indexed_with_retry(
     """Recover omitted or invalid keys without replacing translations already received."""
     results: dict[str, str] = {}
 
+    # Share the budget across grouped recovery, individual keys and transport retries.
+    remaining = 12
+    deadline = time.monotonic() + 180
+
+    def attempt(keys: list[str], retry: bool) -> str:
+        nonlocal remaining
+        if remaining <= 0 or time.monotonic() >= deadline:
+            raise TranslationServiceError("当前批次补译达到次数或时间上限，请稍后补译缺失句。")
+        remaining -= 1
+        return request(keys, retry)
+
     def fill(keys: list[str], retry: bool) -> list[str]:
         try:
-            raw = _request_translation(lambda: request(keys, retry))
+            raw = _request_translation(lambda: attempt(keys, retry))
             parsed = _strip_reasoning_and_parse_json(raw)
         except ValueError:
             return keys
@@ -1354,12 +1379,14 @@ def _translate_indexed_with_retry(
 
     try:
         missed = fill(list(sources), retry=False)
+        singles = []
         for start in range(0, len(missed), 5):
             group = missed[start : start + 5]
             unresolved = fill(group, retry=True)
             if len(group) > 1:
-                for key in unresolved:
-                    fill([key], retry=True)
+                singles.extend(unresolved)
+        for key in singles:
+            fill([key], retry=True)
     except TranslationServiceError as exc:
         return results, str(exc)
     return results, ""
@@ -1377,6 +1404,8 @@ def translate_single_cue_with_context(
     """
     cfg = config or {}
     src_field = "en" if direction == "en_to_zh" else "zh"
+    if not 0 <= row_idx < len(subtitles):
+        raise ValueError("行号超出范围")
     target_row = subtitles[row_idx]
     src_txt = (target_row.get(src_field) or "").strip()
     if not src_txt:
@@ -1460,6 +1489,7 @@ def _translate_batch_llm(
     persona_prompt: str = "",
     story_context: str = "",
     preset_id: str = "us_drama",
+    stats: TranslationStats | None = None,
 ) -> list[str]:
     """Standalone list translator via LLM (used for helper phrase/split tasks)."""
     target_desc = _lang_meta(to_lang)["desc"]
@@ -1503,6 +1533,8 @@ def _translate_batch_llm(
             if service_error:
                 if not any(results):
                     raise TranslationServiceError(service_error)
+                if stats is not None:
+                    stats["service_error"] = service_error
                 if progress:
                     progress(service_error, 100)
                 break
@@ -1549,6 +1581,7 @@ def translate_texts_list(
             persona_prompt=_resolve_agent_persona_prompt(cfg, src_lang=src_lang, to_lang=to_lang),
             story_context=str(cfg.get("story_context") or "").strip(),
             preset_id=preset_id,
+            stats=stats,
         )
 
     turns = [_extract_dual_speaker_turns(line) or [line] for line in source_texts]

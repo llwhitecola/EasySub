@@ -120,24 +120,24 @@ def check_fallback(name: str, style: dict, item: dict, order: str) -> bool:
     return ok
 
 
-def check_classic_bluray(style: dict) -> bool:
+def check_cmct_bluray(style: dict) -> bool:
     ass = export_ass([cue()], style, ink=[HINT])
     expected_styles = (
-        "Style: chs,方正黑体_GBK,66,&H00DBDBDB,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,1,1,2,10,10,20,1",
-        "Style: eng,Tahoma,45,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,1,1,2,10,10,20,1",
+        "Style: CMCT-Chs,华文楷体,75,&H00E0E0E0,&H00000000,&H000D0500,&H00000000,0,0,0,0,100,100,0,0,1,1.1,1.1,2,10,10,60,1",
+        "Style: CMCT-Eng,Cronos Pro,52,&H003CF1F3,&H00000000,&H000D0500,&H00000000,0,0,0,0,100,100,0,0,1,1.1,1.1,2,10,10,60,1",
     )
     ok = all(line in ass.splitlines() for line in expected_styles)
-    ok &= "YCbCr Matrix: None" in ass and r"\blur" not in ass
+    ok &= "YCbCr Matrix: None" in ass and r"\blur3" in ass
     expected_gap = DEFAULT_PRESETS[0]["line_gap"]
     ok &= style["line_gap"] == expected_gap
-    ok &= check_hint("经典蓝光与默认模板使用相同行距", style, cue(), HINT, expected_gap)
+    ok &= check_hint("CMCT 蓝光与默认模板使用相同行距", style, cue(), HINT, expected_gap)
     legacy = {**style, "line_gap_mode": "ass_margin", "line_gap": 125}
     old_rows = events(export_ass([cue()], legacy, ink=[HINT]))
-    ok &= {event["style"]: event["margin_v"] for event in old_rows} == {"chs": 145, "eng": 20}
+    ok &= {event["style"]: event["margin_v"] for event in old_rows} == {"CMCT-Chs": 185, "CMCT-Eng": 60}
     # A per-cue preset must switch away from the old project's fixed-margin mode.
     override = cue(style_override={**style, "line_gap_mode": "ink"})
-    ok &= check_hint("旧工程中的经典蓝光本句样式", legacy, override, HINT, expected_gap)
-    print(("通过  " if ok else "失败  ") + "经典蓝光保留原字体颜色，兼容旧工程距底位置")
+    ok &= check_hint("旧工程中的CMCT 蓝光本句样式", legacy, override, HINT, expected_gap)
+    print(("通过  " if ok else "失败  ") + "CMCT 蓝光保留原字体颜色，兼容旧工程距底位置")
     return ok
 
 
@@ -189,6 +189,7 @@ def main() -> int:
         else:
             results.append(check_hint(preset["name"], style, cue(), HINT))
 
+    results.append(check_cmct_bluray(next(p for p in DEFAULT_PRESETS if p["id"] == "cmct_bluray_movie")))
     box_style = copy.deepcopy(DEFAULT_PRESETS[0])
     box_style["box_mode"] = True
     results.append(check_box("黑底盒模式", box_style, cue()))

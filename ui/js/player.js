@@ -188,7 +188,10 @@ function paintTime() {
   byId("tcNow").textContent = fmtTime(state.currentTimeMs);
   byId("tcDur").textContent = fmtTime(state.durationMs);
   const p = state.durationMs > 0 ? clamp(state.currentTimeMs / state.durationMs, 0, 1) : 0;
-  byId("scrub").style.setProperty("--p", p.toFixed(5));
+  const bar = byId("scrub");
+  bar.style.setProperty("--p", p.toFixed(5));
+  bar.setAttribute("aria-valuenow", String(Math.round(p * 100)));
+  bar.setAttribute("aria-valuetext", fmtTime(state.currentTimeMs));
 }
 
 function paintPlayState() {
@@ -203,6 +206,15 @@ function paintPlayState() {
 function bindScrub() {
   const bar = byId("scrub");
   const hover = $(".scrub-hover", bar);
+  bar.addEventListener("keydown", (e) => {
+    const step = e.shiftKey ? 100 : 1500;
+    const times = { Home: 0, End: state.durationMs, ArrowLeft: state.currentTimeMs - step,
+      ArrowRight: state.currentTimeMs + step, ArrowUp: state.currentTimeMs + step, ArrowDown: state.currentTimeMs - step };
+    if (!Object.hasOwn(times, e.key)) return;
+    e.stopPropagation();
+    e.preventDefault();
+    seekTo(clamp(times[e.key], 0, state.durationMs));
+  });
   let dragging = false;
   const at = (e) => {
     const r = bar.getBoundingClientRect();

@@ -1,13 +1,14 @@
 /* AI dialog: Whisper dictation, free translation, and the film-translation agent. */
 
 import { $, $$, byId, debounce, h } from "./util.js";
-import { state } from "./store.js";
+import { isCurrent, state } from "./store.js";
 import { closeModal, onModalClose, openModal, toast, withBusy } from "./feedback.js";
 import { call, callQuiet } from "./bridge.js";
 import { bindSeg } from "./controls.js";
 import { applyTaskResult, followTask, jobMark, taskRunning } from "./tasks.js";
 import { filmMetadataForTranslation, initTmdb, setTmdbSeason } from "./tmdb.js";
 
+const SAVED_SECRET = "••••••••";
 let workflow = "asr_and_translate";
 let presetPrompts = null;
 let seasonBatch = { files: [] };
@@ -281,11 +282,12 @@ async function run(btn) {
   if (workflow === "translate_season") return withBusy(btn, runSeason);
   return withBusy(btn, async () => {
     const mark = jobMark();
+    const demo = state.isDemo;
     const settings = collectSettings();
     const activeWorkflow = workflow;
     const filmMetadata = activeWorkflow !== "asr_only" && settings.trans_provider === "llm"
       ? await filmMetadataForTranslation() : null;
-    if (state.mediaId !== mark.media || state.subtitles !== mark.cues) {
+    if (!isCurrent(mark)) {
       return toast("当前影片或字幕已切换，请重新开始翻译");
     }
     const res = await call("start_ai_workflow", activeWorkflow, mark.cues, {
@@ -313,6 +315,7 @@ async function run(btn) {
         const applied = applyTaskResult({
           subs,
           label: "AI 生成",
+          demo: translateOnly && demo,
           mark,
           message: st.message || `AI 处理完成，共 ${subs.length} 句`,
           select: translateOnly ? state.selectedIdx : 0,
@@ -360,8 +363,26 @@ export function initAi() {
   dir.dataset.value = "en_to_zh";
   dirSeg.set("en_to_zh", { animate: false });
 
+  const revealed = new WeakSet();
+  let revealSession = 0;
+  function hideKey(button) {
+    const input = byId(button.dataset.reveal);
+    if (revealed.delete(input)) input.value = SAVED_SECRET;
+    input.type = "password";
+    button.setAttribute("aria-pressed", "false");
+  }
+
   for (const [, [id]] of Object.entries(FIELDS)) {
     const node = byId(id);
+    if (node.type === "password") {
+      node.addEventListener("focus", () => {
+        if (node.value === SAVED_SECRET) node.select();
+      });
+      node.addEventListener("input", () => {
+        revealed.delete(node); // A typed replacement still needs to be saved.
+        if (node.value.includes("•")) node.value = node.value.replaceAll("•", "");
+      });
+    }
     node.addEventListener("input", () => {
       // Pasting a key means the person wants the model, not the free engine.
       if (id === "aiLlmKey" && node.value.trim().length > 5) byId("aiTransProvider").value = "llm";
@@ -393,12 +414,24 @@ export function initAi() {
     else if (!btn.hidden) btn.disabled = false;
   });
   // Closing the dialog right after typing must not lose the last keystrokes.
-  onModalClose("modalAi", () => persistNow());
+  onModalClose("modalAi", () => {
+    revealSession++;
+    for (const b of $$("[data-reveal]")) hideKey(b);
+    persistNow();
+  });
   for (const b of $$("[data-reveal]")) {
-    b.addEventListener("click", () => {
+    b.addEventListener("click", async () => {
       const inp = byId(b.dataset.reveal);
-      inp.type = inp.type === "password" ? "text" : "password";
-      b.setAttribute("aria-pressed", String(inp.type === "text"));
+      if (inp.type === "text") return hideKey(b);
+      if (inp.value === SAVED_SECRET) {
+        const session = revealSession;
+        const res = await call("reveal_api_key", inp.id === "aiLlmKey" ? "llm_key" : "asr_api_key");
+        if (!res.ok || session !== revealSession || inp.value !== SAVED_SECRET || inp.type !== "password") return;
+        revealed.add(inp);
+        inp.value = res.value || "";
+      }
+      inp.type = "text";
+      b.setAttribute("aria-pressed", "true");
     });
   }
   setWorkflow(workflow);

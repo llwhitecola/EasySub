@@ -207,12 +207,32 @@ def main() -> int:
             check("字幕处理可用", isinstance(r, dict) and r.get("ok"), r)
             r = page.ev("window.pywebview.api.test_llm_connection({llm_base:'http://127.0.0.1:9',llm_key:'x',llm_model:'y'})")
             check("AI 模块可用（连不上时给出正常提示）", isinstance(r, dict) and r.get("ok") is False and r.get("error"), r)
-            page.ev("window.pywebview.api.update_user_settings({smoke_test: 1})")
+            settings = page.ev("window.pywebview.api.update_user_settings({smoke_test: 1})")
+            check("设置不回传密钥原文", settings.get("settings", {}).get("llm_key") == "••••••••")
+            check("在线对齐默认关闭", page.ev("document.getElementById('fixOnlineAnchors')?.checked === false"))
+            page.ev("window.dispatchEvent(new KeyboardEvent('keydown',{ key: 'F3' }))")
+            demo = page.ev("import('./js/store.js').then(mod => mod.state.isDemo)")
+            check("演示打轴不写入工程", demo is True)
+
             saved = Path(data) / "EasySubStudio" / "settings.json"
             check("设置写入用户数据目录", saved.exists() and json.loads(saved.read_text("utf-8")).get("smoke_test") == 1)
             if shot:
                 time.sleep(1.5)
                 shot.write_bytes(base64.b64decode(page.call("Page.captureScreenshot", format="png")["data"]))
+            masked = page.ev("""(async () => {
+                const { populateSettings, openAi } = await import('./js/ai.js');
+                const { closeModal } = await import('./js/feedback.js');
+                populateSettings((await window.pywebview.api.get_initial_bootstrap()).settings);
+                openAi();
+                const input = document.getElementById('aiLlmKey');
+                document.querySelector('[data-reveal="aiLlmKey"]').click();
+                for (let n = 0; n < 100 && input.type !== 'text'; n++)
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                const shown = input.type === 'text' && input.value === 'x';
+                closeModal('modalAi');
+                return shown && input.type === 'password' && input.value === '••••••••';
+            })()""")
+            check("仅主动查看时显示测试密钥，关闭后恢复遮罩", masked is True)
             check("界面没有报错", not page.errors, page.errors)
 
             close_window(proc)

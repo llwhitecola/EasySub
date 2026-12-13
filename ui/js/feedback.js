@@ -90,6 +90,14 @@ export function initTooltips() {
     current = target;
     timer = setTimeout(() => current === target && place(target), performance.now() < warmUntil ? 60 : 480);
   });
+  document.addEventListener("focusin", (e) => {
+    const target = e.target.closest?.("[data-tip]");
+    if (!target?.dataset.tip || !e.target.matches(":focus-visible")) return;
+    hide();
+    current = target;
+    timer = setTimeout(() => current === target && place(target), 350);
+  });
+  document.addEventListener("focusout", hide);
   document.addEventListener("pointerdown", hide, true);
   document.addEventListener("keydown", hide, true);
   window.addEventListener("blur", hide);

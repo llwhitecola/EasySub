@@ -30,17 +30,42 @@ def main() -> int:
         print(f"缺少依赖：{', '.join(missing)}，请先 pip install -r requirements-build.txt", file=sys.stderr)
         return 1
 
+    # Check that this faster-whisper version can still import without bundled PyAV.
+    # Do it in an isolated process so the stub cannot affect packaging itself.
+    subprocess.run([
+        sys.executable, "-c",
+        "import sys, types; sys.modules['av'] = types.ModuleType('av'); from faster_whisper import WhisperModel",
+    ], check=True, timeout=60)
+
     work = ROOT / "build"
     work.mkdir(exist_ok=True)
     stamp = work / "version.txt"
     stamp.write_text(version, encoding="utf-8")
 
+    numbers = tuple(map(int, version.split("-")[0].split("."))) + (0,)
+    resource = work / "windows-version.txt"
+    resource.write_text(
+        f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={numbers}, prodvers={numbers}, fileType=1),
+  kids=[StringFileInfo([StringTable('080404B0', [
+    StringStruct('ProductName', 'EasySub Studio'),
+    StringStruct('FileDescription', 'EasySub Studio'),
+    StringStruct('FileVersion', '{version}'),
+    StringStruct('ProductVersion', '{version}')
+  ])]), VarFileInfo([VarStruct('Translation', [2052, 1200])])])""", encoding="utf-8"
+    )
+
     cmd = [sys.executable, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--noconsole"]
+    cmd += ["--version-file", str(resource)]
     cmd += ["--name", f"EasySubStudio-v{version}", "--icon", str(ROOT / "icon.ico")]
     cmd += ["--distpath", str(ROOT / "dist"), "--workpath", str(work), "--specpath", str(work)]
     cmd += ["--add-data", f"{ROOT / 'ui'};ui", "--add-data", f"{stamp};."]
     opencv = Path(importlib.util.find_spec("cv2").origin).parent
-    cmd += ["--add-data", f"{opencv / 'LICENSE*.txt'};licenses/OpenCV"]
+    licenses = sorted(opencv.glob("LICENSE*.txt"))
+    if not licenses:
+        raise SystemExit("未找到 OpenCV 许可文件，请检查依赖版本")
+    for license_file in licenses:
+        cmd += ["--add-data", f"{license_file};licenses/OpenCV"]
     cmd += ["--collect-data", "faster_whisper"]
     for name in COLLECT_ALL:
         cmd += ["--collect-all", name]

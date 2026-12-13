@@ -134,6 +134,14 @@ function setStyleField(key, value, lang, from) {
   const cue = scopedCue();
   if (!cue) {
     const target = lang ? state.style[lang] : state.style;
+    if (target[key] === value && !(key === "color" && lang && target.gradient)) return;
+    const field = [lang, key].join(".");
+    const now = performance.now();
+    if (lastStyleEdit?.style !== state.style || lastStyleEdit.field !== field ||
+        lastStyleEdit.mark !== historyMark() || now - lastStyleEdit.at > 850) {
+      pushHistory("修改全局样式", capture({ includeStyle: true }));
+    }
+    lastStyleEdit = { style: state.style, field, mark: historyMark(), at: now };
     target[key] = value;
     if (key === "color" && lang) target.gradient = null;
     styleChanged(from);
@@ -179,12 +187,11 @@ export function presetForCue(preset, cue) {
   const style = styleFromPreset(preset);
   const motion = isMotion(cue);
   if (motion || isStaticNote(cue)) {
-    delete style.en;
+    if (!motion) delete style.en;
     delete style.line_gap;
     delete style.line_gap_mode;
   }
   if (motion) {
-    delete style.order;
     delete style.margin_v;
   }
   for (const lang of ["zh", "en"]) {
@@ -355,16 +362,16 @@ function syncControls() {
   byId("presetGrid").classList.toggle("for-cue", Boolean(cue));
   byId("presetGrid").setAttribute("aria-label", cue ? "本句模板" : "全局模板");
   byId("langSeg").hidden = Boolean(cue);
-  byId("orderSeg").hidden = motion;
+  byId("orderSeg").hidden = false;
   byId("faderMargin").hidden = motion;
   byId("faderGap").hidden = note || motion;
   const marginLabel = note ? "距顶高度" : "距底高度";
   $(".fader-head span", ui.margin.root).textContent = marginLabel;
   $('input[type="range"]', ui.margin.root).setAttribute("aria-label", marginLabel);
   $('input[type="number"]', ui.margin.root).setAttribute("aria-label", `${marginLabel}数值`);
-  byId("cardEn").hidden = note || motion;
-  byId("styleLangCards").classList.toggle("single", note || motion);
-  ui.zh.title.textContent = note || motion ? "标注文字" : "中文";
+  byId("cardEn").hidden = note;
+  byId("styleLangCards").classList.toggle("single", note);
+  ui.zh.title.textContent = note ? "标注文字" : motion ? "标注文字（双语 / 中文）" : "中文";
   paintScope();
   invalidate("presetstate");
   orderSeg.set(s.order === "en_top" ? "en_top" : "zh_top");
@@ -440,8 +447,9 @@ export function initStyles() {
       syncControls();
       return;
     }
+    if (state.activePresetId === p.id && !isModified()) return;
+    pushHistory("切换样式模板", capture({ includeStyle: true }));
     applyStyle(p, p.id);
-    state.dirty = true;
   };
   grid.addEventListener("click", (e) => {
     const card = e.target.closest(".preset");
@@ -495,8 +503,9 @@ export function initStyles() {
   byId("btnStyleReset").addEventListener("click", () => {
     const p = activePreset();
     if (!p) return;
+    if (state.activePresetId === p.id && !isModified()) return;
+    pushHistory("还原全局样式", capture({ includeStyle: true }));
     applyStyle(p, p.id);
-    state.dirty = true;
   });
   byId("btnAssOriginalStyle").addEventListener("click", () => {
     const preset = originalPreset();
