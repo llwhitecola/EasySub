@@ -132,7 +132,7 @@ def translate_season(
     progress: Callable[[str, int], None],
     stop: Event,
 ) -> dict[str, Any]:
-    from core.media_ai import TranslationStats, translate_subtitles
+    from core.media_ai import TranslationStats, parse_glossary_pairs, translate_subtitles
 
     episodes = metadata.get("episodes") or {}
     shared = {key: value for key, value in metadata.items() if key != "episodes"}
@@ -144,6 +144,7 @@ def translate_season(
             season_target = _detect_season_target(files, stop)
     source_field = "en" if direction == "en_to_zh" else "zh"
     source_label = "外语" if source_field == "en" else "中文"
+    accumulated_glossary: dict[str, tuple[str, str]] = {}
     results = []
     for index, item in enumerate(files):
         if stop.is_set():
@@ -174,14 +175,28 @@ def translate_season(
         episode = None if item["multiple"] else item["episode"]
         context = {**shared, "episode": episode, **episodes.get(str(episode), {})}
         stats: TranslationStats = {}
+        ep_glossary: list[tuple[str, str]] = []
         try:
             config = config_for(context)
+            if season_target or accumulated_glossary:
+                config = dict(config)
             if season_target:
-                config = {**config, "foreign_lang": season_target}
+                config["foreign_lang"] = season_target
+            if accumulated_glossary:
+                user_pairs = parse_glossary_pairs(str(config.get("glossary") or ""))
+                merged = dict(accumulated_glossary)
+                for uk, uv in user_pairs:
+                    merged[uk.casefold()] = (uk, uv)
+                config["glossary"] = "\n".join(f"{s}={d}" for s, d in merged.values())
             translated = translate_subtitles(
                 subtitles, direction=direction, overwrite_existing=overwrite,
                 config=config, progress=report, stats=stats,
+                discovered_glossary_out=ep_glossary,
             )
+            for src_term, dst_term in ep_glossary:
+                key = src_term.casefold()
+                if key not in accumulated_glossary and len(accumulated_glossary) < 40:
+                    accumulated_glossary[key] = (src_term, dst_term)
         except Exception as exc:
             # The remaining files use the same provider and configuration.
             row.update(status="failed", error=str(exc))

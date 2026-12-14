@@ -901,26 +901,33 @@ def _build_language_pair_guidance(src_lang: str, to_lang: str, preset_id: str) -
 def _strip_reasoning_and_parse_json(raw_content: str) -> dict[str, Any]:
     """
     Robustly parse JSON object from any OpenAI-compatible or reasoning LLM response
-    (strips DeepSeek-R1 <think>...</think> blocks, markdown code fences, and trailing prose).
+    (strips DeepSeek-R1 <think>...</think> blocks, markdown code fences, trailing commas, and prose).
     """
     cleaned = re.sub(r"<think>[\s\S]*?</think>", "", raw_content or "", flags=re.IGNORECASE).strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
     cleaned = re.sub(r"\s*```$", "", cleaned).strip()
-    try:
-        obj = json.loads(cleaned)
-        if isinstance(obj, dict):
-            return obj
-    except Exception:
-        pass
+
+    def _loads_dict(candidate: str) -> dict[str, Any] | None:
+        for text in (candidate, re.sub(r",\s*([}\]])", r"\1", candidate)):
+            try:
+                obj = json.loads(text)
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+        return None
+
+    parsed = _loads_dict(cleaned)
+    if parsed is not None:
+        return parsed
 
     # Fallback: locate outermost {...} object
     first_brace = cleaned.find("{")
     last_brace = cleaned.rfind("}")
     if first_brace != -1 and last_brace > first_brace:
-        snippet = cleaned[first_brace : last_brace + 1]
-        obj = json.loads(snippet)
-        if isinstance(obj, dict):
-            return obj
+        parsed = _loads_dict(cleaned[first_brace : last_brace + 1])
+        if parsed is not None:
+            return parsed
     raise ValueError(f"大模型返回内容未能解析为有效 JSON：{cleaned[:160]}")
 
 
@@ -974,7 +981,12 @@ def _post_chat_completion(
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    is_reasoner = "reasoner" in model.lower() or "r1" in model.lower()
+    is_reasoner = bool(
+        re.search(
+            r"(?:^|[/:\-])(?:o1|o3|o4)(?:$|[/:\-])|reasoner|deepseek-r1|\br1\b",
+            model.lower(),
+        )
+    )
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
@@ -991,6 +1003,9 @@ def _post_chat_completion(
         resp = c.post(url, headers=headers, json=req_payload)
         if resp.status_code == 400 and "response_format" in req_payload:
             req_payload.pop("response_format", None)
+            resp = c.post(url, headers=headers, json=req_payload)
+        if resp.status_code == 400 and "temperature" in req_payload:
+            req_payload.pop("temperature", None)
             resp = c.post(url, headers=headers, json=req_payload)
         resp.raise_for_status()
         try:
@@ -1099,35 +1114,38 @@ def _resolve_agent_persona_prompt(
     return full_prompt
 
 
+_LATIN_CYR_PROP_RE = re.compile(
+    r"\b[A-Z\u00c0-\u00d6\u00d8-\u00de\u0410-\u042f\u0401][a-z\u00df-\u00f6\u00f8-\u00ff\u0430-\u044f\u0451]{2,}"
+    r"(?:\s+[A-Z\u00c0-\u00d6\u00d8-\u00de\u0410-\u042f\u0401][a-z\u00df-\u00f6\u00f8-\u00ff\u0430-\u044f\u0451]{2,})*\b"
+)
+_JP_PROP_RE = re.compile(
+    r"(?:[\u30a1-\u30fa][\u30a1-\u30fc・]{1,12}"
+    r"|[\u4e00-\u9fff\u3041-\u3096\u30a1-\u30fa]{1,6}(?:さん|くん|君|ちゃん|様|さま|先生|先輩|殿)"
+    r"|[「『][^」』]{2,12}[」』])"
+)
+_KO_PROP_RE = re.compile(
+    r"[가-힣]{2,5}\s*(?:씨|님|선배|선생님|교수님|박사님|팀장님|부장님|대표님|형|오빠|언니|누나)"
+)
+_PROP_SKIP_COMMON = {
+    "The", "This", "That", "What", "When", "Where", "Why", "How", "Who",
+    "You", "They", "There", "Here", "Yes", "Not", "But", "And", "For",
+    "Stay", "Come", "Don", "Are", "His", "Her", "Our", "All", "Now",
+    "Well", "Just", "Let", "Let's", "Wait", "Look", "Hey", "Okay", "Yeah",
+    "Good", "Right", "Sorry", "Please", "Thanks", "Thank", "Stop", "Get",
+    "Les", "Des", "Une", "Dans", "Pour", "Mais", "Vous", "Nous",
+    "Der", "Die", "Das", "Und", "Nicht", "Ich", "Sie", "Wir",
+    "Los", "Las", "Por", "Para", "Con", "Una", "Pero", "Como",
+    "Что", "Как", "Это", "Она", "Они", "Мне", "Нет", "Все",
+}
+_PROP_SKIP_JP_KATAKANA = {"ホント", "ダメ", "マジ", "ウソ", "イヤ", "ムリ", "チョット", "ハハ", "エエ"}
+
+
 def _mine_existing_bilingual_anchors(subtitles: list[dict[str, Any]], max_anchors: int = 16) -> list[str]:
     """
     Extract reference bilingual lines containing proper nouns across English, European/Cyrillic,
     Japanese (Katakana names / honorifics / bracketed terms), and Korean (honorific/vocative names)
     from already-translated rows so the Agent automatically learns existing character/place names!
     """
-    latin_cyr_prop_re = re.compile(
-        r"\b[A-Z\u00c0-\u00d6\u00d8-\u00de\u0410-\u042f\u0401][a-z\u00df-\u00f6\u00f8-\u00ff\u0430-\u044f\u0451]{2,}"
-        r"(?:\s+[A-Z\u00c0-\u00d6\u00d8-\u00de\u0410-\u042f\u0401][a-z\u00df-\u00f6\u00f8-\u00ff\u0430-\u044f\u0451]{2,})*\b"
-    )
-    jp_prop_re = re.compile(
-        r"(?:[\u30a1-\u30fa][\u30a1-\u30fc・]{1,12}"
-        r"|[\u4e00-\u9fff\u3041-\u3096\u30a1-\u30fa]{1,6}(?:さん|くん|君|ちゃん|様|さま|先生|先輩|殿)"
-        r"|[「『][^」』]{2,12}[」』])"
-    )
-    ko_prop_re = re.compile(
-        r"[가-힣]{2,5}\s*(?:씨|님|선배|선생님|교수님|박사님|팀장님|부장님|대표님|형|오빠|언니|누나)"
-    )
-    skip_common = {
-        "The", "This", "That", "What", "When", "Where", "Why", "How", "Who",
-        "You", "They", "There", "Here", "Yes", "Not", "But", "And", "For",
-        "Stay", "Come", "Don", "Are", "His", "Her", "Our", "All", "Now",
-        "Les", "Des", "Une", "Dans", "Pour", "Mais", "Vous", "Nous",
-        "Der", "Die", "Das", "Und", "Nicht", "Ich", "Sie", "Wir",
-        "Los", "Las", "Por", "Para", "Con", "Una", "Pero", "Como",
-        "Что", "Как", "Это", "Она", "Они", "Мне", "Нет", "Все",
-    }
-    skip_jp_katakana = {"ホント", "ダメ", "マジ", "ウソ", "イヤ", "ムリ", "チョット", "ハハ", "エエ"}
-
     seen_terms: set[str] = set()
     anchors: list[str] = []
     for row in subtitles:
@@ -1135,11 +1153,11 @@ def _mine_existing_bilingual_anchors(subtitles: list[dict[str, Any]], max_anchor
         en = (row.get("en") or "").strip()
         if not zh or not en or len(en) > 95 or len(zh) > 45:
             continue
-        found: list[str] = [m for m in latin_cyr_prop_re.findall(en) if m not in skip_common]
+        found: list[str] = [m for m in _LATIN_CYR_PROP_RE.findall(en) if m not in _PROP_SKIP_COMMON]
         if has_jp_kana(en) or has_cjk(en):
-            found.extend(m for m in jp_prop_re.findall(en) if m not in skip_jp_katakana)
+            found.extend(m for m in _JP_PROP_RE.findall(en) if m not in _PROP_SKIP_JP_KATAKANA)
         if has_hangul(en):
-            found.extend(ko_prop_re.findall(en))
+            found.extend(_KO_PROP_RE.findall(en))
         new_terms = [t for t in found if t.lower() not in seen_terms]
         if new_terms:
             for t in new_terms:
@@ -1148,6 +1166,43 @@ def _mine_existing_bilingual_anchors(subtitles: list[dict[str, Any]], max_anchor
             if len(anchors) >= max_anchors:
                 break
     return anchors
+
+
+def _extract_frequent_proper_noun_candidates(
+    subtitles: list[dict[str, Any]],
+    indices: list[int],
+    src_field: str,
+    max_terms: int = 24,
+) -> list[str]:
+    """
+    Scan all target lines locally (zero API cost) to find recurring proper-noun candidates
+    so Stage 1 doesn't miss key character/place names that fall outside uniform sampling.
+    """
+    counts: Counter[str] = Counter()
+    canonical: dict[str, str] = {}
+    for i in indices:
+        text = (subtitles[i].get(src_field) or "").strip()
+        if not text:
+            continue
+        found: list[str] = []
+        for match in _LATIN_CYR_PROP_RE.finditer(text):
+            term = match.group(0).strip()
+            if term in _PROP_SKIP_COMMON:
+                continue
+            # Require either mid-sentence capitalization, multi-word name, or non-initial occurrence
+            is_mid = match.start() > 0 and not re.search(r"[.!?…\-]\s*$", text[: match.start()])
+            if is_mid or " " in term:
+                found.append(term)
+        if has_jp_kana(text) or has_cjk(text):
+            found.extend(m for m in _JP_PROP_RE.findall(text) if m not in _PROP_SKIP_JP_KATAKANA)
+        if has_hangul(text):
+            found.extend(_KO_PROP_RE.findall(text))
+        for term in set(found):
+            key = term.casefold()
+            counts[key] += 1
+            canonical.setdefault(key, term)
+    ranked = [canonical[k] for k, c in counts.most_common() if c >= 2]
+    return ranked[:max_terms]
 
 
 def _agent_stage1_discover_brief(
@@ -1165,23 +1220,33 @@ def _agent_stage1_discover_brief(
 ) -> tuple[str, list[tuple[str, str]]]:
     """
     Stage 1 of SubTranslationAgent:
-    Pre-scan sampled lines across the movie + existing bilingual anchors to build a unified
-    Synopsis Brief & Auto-Discovered Proper-Noun Glossary before batch translation starts!
+    Pre-scan sampled lines + full-script high-frequency proper nouns + existing bilingual anchors
+    to build a unified Synopsis Brief & Auto-Discovered Proper-Noun Glossary before batch translation!
     """
     total_t = len(indices_to_translate)
     if total_t < 8:
         return "", user_glossary
 
-    # Sample up to 26 lines evenly across the untranslated script
-    step = max(1, total_t // 26)
-    sampled_indices = indices_to_translate[::step][:26]
+    # Sample up to 36 lines evenly across the untranslated script
+    step = max(1, total_t // 36)
+    sampled_indices = indices_to_translate[::step][:36]
     src_field = "en" if _is_zh_lang(to_lang) else "zh"
     sampled_lines = [
         (subtitles[i].get(src_field) or "").strip()
         for i in sampled_indices
         if (subtitles[i].get(src_field) or "").strip()
     ]
+    freq_terms = _extract_frequent_proper_noun_candidates(
+        subtitles, indices_to_translate, src_field, max_terms=24
+    )
+    existing_keys = {uk.casefold() for uk, _ in user_glossary}
+    freq_terms = [t for t in freq_terms if t.casefold() not in existing_keys]
 
+    freq_block = (
+        "\n【全片高频专名候选（优先核对并统一译名）】\n" + "、".join(freq_terms)
+        if freq_terms
+        else ""
+    )
     anchor_block = (
         "\n【本片已有人工双语对白参考（必须沿用其中译名！）】\n" + "\n".join(existing_anchors[:14])
         if existing_anchors
@@ -1193,15 +1258,15 @@ def _agent_stage1_discover_brief(
 
     sys_msg = (
         f"你是多语种影视字幕译前审片与术语建档 Agent（源语言：{src_lang_name} ➔ 目标语言：{target_lang_name}）。\n"
-        "请快速通读以下剧本抽样台词，输出紧凑 JSON 对象：\n"
+        "请快速通读以下剧本抽样台词与高频专名候选，输出紧凑 JSON 对象：\n"
         "{\n"
-        '  "brief": "一句话概括影片语种、题材、人物关系/敬语辈分与对话基调（60字内）",\n'
+        '  "brief": "一句话概括影片语种、题材、人物关系/敬语辈分与对话基调（80字内）",\n'
         f'  "glossary": {{"原文专有名词或人名词干（不含助词后缀）": "{target_lang_name}统一标准译名"}}\n'
         "}\n"
-        "注意：glossary 仅收录高把握的人名、地名、家族、组织或核心设定词（最多 15 项）；"
+        "注意：glossary 仅收录高把握的人名、地名、家族、组织或核心设定词（最多 25 项），剔除普通实词；"
         "日语/韩语词条请去掉「は/が/を/이/가/은/는」等语法助词仅保留专名词干；若已有参考译名必须严格一致！"
     )
-    user_msg = "【抽样台词】\n" + "\n".join(sampled_lines) + anchor_block + user_ctx_block
+    user_msg = "【抽样台词】\n" + "\n".join(sampled_lines) + freq_block + anchor_block + user_ctx_block
 
     try:
         raw = _request_translation(
@@ -1253,12 +1318,20 @@ _SPACE_PAUSE_DRAMA_PRESETS = {
 
 def _polish_subtitle_output_line(text: str, to_lang: str, preset_id: str) -> str:
     t = (text or "").strip()
-    # Strip any echoed duration tag like '[1.5s] '
+    # Collapse accidental multi-line JSON values into a single subtitle line
+    t = re.sub(r"\r\n|\r", "\n", t)
+    t = re.sub(r"\s*\n\s*", " ", t).strip()
+    # Normalize full-width speaker dashes at turn starts (e.g. '－甲 －乙' -> '- 甲 - 乙')
+    t = re.sub(r"^－(?![－\d])\s*", "- ", t)
+    t = re.sub(r"(?:(?<=\s)|(?<=[!！?？。.;；”\"'』」]))－(?![－\d])\s*(?=\S)", " - ", t)
+    # Strip any echoed duration tag like '[1.5s] ' at start or right after a speaker dash
     t = re.sub(r"^\[\d+(?:\.\d+)?s\]\s*", "", t).strip()
+    t = re.sub(r"(^-\s*|(?<=\s)-\s*)\[\d+(?:\.\d+)?s\]\s*", r"\1", t).strip()
     if _is_zh_lang(to_lang):
-        t = re.sub(r"[。\.]+([\"”』」]?)$", r"\1", t)
         if has_cjk(t):
+            t = re.sub(r"\.{3,}", "……", t)
             t = t.replace("?", "？").replace("!", "！")
+        t = re.sub(r"(?<!\.)[。\.](?!\.)([\"”』」]?)$", r"\1", t)
         if preset_id in _SPACE_PAUSE_DRAMA_PRESETS:
             t = re.sub(r"[，、；]+([\"”』」]?)$", r"\1", t)
             t = re.sub(r"[，、]", " ", t)
@@ -1270,12 +1343,19 @@ def _polish_subtitle_output_line(text: str, to_lang: str, preset_id: str) -> str
     return t
 
 
-def _validated_translation(value: object, source: str, to_lang: str, preset_id: str) -> str:
+def _validate_translation_with_reason(
+    value: object, source: str, to_lang: str, preset_id: str
+) -> tuple[str, str]:
+    if isinstance(value, dict):
+        for field in ("translation", "text", "zh", "en", "value"):
+            if isinstance(value.get(field), str):
+                value = value[field]
+                break
     if not isinstance(value, str):
-        return ""
+        return "", "返回值必须是纯文本字符串"
     text = _polish_subtitle_output_line(value, to_lang, preset_id)
     if not any(ch.isalnum() for ch in text):
-        return ""
+        return "", "译文为空或缺少有效文字"
     source_key = re.sub(r"[\W_]", "", source).casefold()
     if re.sub(r"[\W_]", "", text).casefold() == source_key:
         if _is_zh_lang(to_lang):
@@ -1284,15 +1364,20 @@ def _validated_translation(value: object, source: str, to_lang: str, preset_id: 
                 any(word.islower() for word in words) or source.rstrip().endswith(("?", "!", "？", "！"))
             )
             if has_jp_kana(source) or has_hangul(source) or (not has_cjk(source) and has_dialogue_words):
-                return ""
+                return "", "不可原样照抄原文，请完整译为目标语言"
         elif is_chinese_clean(source) and (
             to_lang.lower() != "ja" or (len(source_key) >= 4 and _ZH_EXCLUSIVE_GRAMMAR_RE.search(source))
         ):
             # Chinese and Japanese can share short Han names and terms.
-            return ""
+            return "", "不可原样照抄中文原文，请完整译为目标外语"
     source_turns = _extract_dual_speaker_turns(source)
     if source_turns and len(_extract_dual_speaker_turns(text) or []) != len(source_turns):
-        return ""
+        return "", f"该句为 {len(source_turns)} 人同轴对话，必须保留相同轮次并用“- ”分隔每位说话人"
+    return text, ""
+
+
+def _validated_translation(value: object, source: str, to_lang: str, preset_id: str) -> str:
+    text, _ = _validate_translation_with_reason(value, source, to_lang, preset_id)
     return text
 
 
@@ -1341,9 +1426,13 @@ def _translate_indexed_with_retry(
     request: Callable[[list[str], bool], str],
     to_lang: str,
     preset_id: str,
+    *,
+    partial_results: dict[str, str] | None = None,
+    failure_reasons: dict[str, str] | None = None,
 ) -> tuple[dict[str, str], str]:
     """Recover omitted or invalid keys without replacing translations already received."""
-    results: dict[str, str] = {}
+    results: dict[str, str] = partial_results if partial_results is not None else {}
+    reasons: dict[str, str] = failure_reasons if failure_reasons is not None else {}
 
     # Share the budget across grouped recovery, individual keys and transport retries.
     remaining = 12
@@ -1356,13 +1445,23 @@ def _translate_indexed_with_retry(
         remaining -= 1
         return request(keys, retry)
 
+    def _lookup_key(parsed: dict[str, Any], key: str) -> object:
+        if key in parsed:
+            return parsed[key]
+        for alias in (f"#{key}", f"line_{key}", f" {key} "):
+            if alias in parsed:
+                return parsed[alias]
+        return None
+
     def fill(keys: list[str], retry: bool) -> list[str]:
         try:
             raw = _request_translation(lambda: attempt(keys, retry))
             parsed = _strip_reasoning_and_parse_json(raw)
         except ValueError:
+            for key in keys:
+                reasons[key] = "上一次输出未能解析为合法 JSON，请严格仅输出 JSON 对象"
             return keys
-        if not any(key in parsed for key in keys):
+        if not any(_lookup_key(parsed, key) is not None for key in keys):
             for name in ("target_lines", "translations", "result", "data"):
                 nested = parsed.get(name)
                 if isinstance(nested, dict):
@@ -1370,10 +1469,17 @@ def _translate_indexed_with_retry(
                     break
         missing = []
         for key in keys:
-            text = _validated_translation(parsed.get(key), sources[key], to_lang, preset_id)
+            raw_val = _lookup_key(parsed, key)
+            if raw_val is None:
+                reasons[key] = "上一次输出遗漏了该键名，必须补齐"
+                missing.append(key)
+                continue
+            text, reason = _validate_translation_with_reason(raw_val, sources[key], to_lang, preset_id)
             if text:
                 results[key] = text
+                reasons.pop(key, None)
             else:
+                reasons[key] = reason
                 missing.append(key)
         return missing
 
@@ -1390,6 +1496,13 @@ def _translate_indexed_with_retry(
     except TranslationServiceError as exc:
         return results, str(exc)
     return results, ""
+
+
+def _format_retry_hints(keys: list[str], failure_reasons: dict[str, str]) -> str:
+    notes = [f'"{k}": {failure_reasons[k]}' for k in keys if failure_reasons.get(k)]
+    if not notes:
+        return "\n这是补译，只输出本次提供的键名。"
+    return "\n这是补译，只输出本次提供的键名。请特别修正以下校验问题：" + "；".join(notes)
 
 
 def translate_single_cue_with_context(
@@ -1412,9 +1525,10 @@ def translate_single_cue_with_context(
         return ""
 
     src_lang, to_lang = _resolve_translation_langs(direction, cfg, sample_foreign_texts=subtitles)
+    context_rows = subtitles
     if src_lang.lower() == "ja":
-        rows, _ = clean_sdh_and_hearing_tags(subtitles, remove_empty_rows=False)
-        src_txt = rows[row_idx].get(src_field, "")
+        context_rows, _ = clean_sdh_and_hearing_tags(subtitles, remove_empty_rows=False)
+        src_txt = context_rows[row_idx].get(src_field, "")
         if not src_txt:
             return ""
 
@@ -1426,14 +1540,16 @@ def translate_single_cue_with_context(
         persona = _resolve_agent_persona_prompt(cfg, src_lang=src_lang, to_lang=to_lang)
         glossary_pairs = parse_glossary_pairs(str(cfg.get("glossary") or ""))
         story_ctx = str(cfg.get("story_context") or "").strip()
+        existing_anchors = _mine_existing_bilingual_anchors(context_rows, max_anchors=8)
         for_tag = _lang_meta(src_lang if direction == "en_to_zh" else to_lang)["tag"]
 
+        dur_s = max(0.3, (int(target_row.get("end_ms", 2000)) - int(target_row.get("start_ms", 0))) / 1000.0)
         neighbors: list[str] = []
-        for k in range(max(0, row_idx - 3), min(len(subtitles), row_idx + 4)):
+        for k in range(max(0, row_idx - 3), min(len(context_rows), row_idx + 4)):
             if k == row_idx:
-                neighbors.append(f">>> [目标句 #{k+1}] 原文: {src_txt}")
+                neighbors.append(f">>> [目标句 #{k+1}][{dur_s:.1f}s] 原文: {src_txt}")
             else:
-                r = subtitles[k]
+                r = context_rows[k]
                 neighbors.append(
                     f"[上下文 #{k+1}] {for_tag}: {(r.get('en') or '').strip()} | ZH: {(r.get('zh') or '').strip()}"
                 )
@@ -1443,34 +1559,46 @@ def translate_single_cue_with_context(
             if glossary_pairs
             else ""
         )
+        anchor_str = (
+            "\n【本片既有双语参考句】" + " | ".join(existing_anchors[:6])
+            if existing_anchors
+            else ""
+        )
         ctx_str = f"\n【影片背景】{story_ctx}" if story_ctx else ""
         target_desc = _lang_meta(to_lang)["desc"]
         sys_msg = (
-            f"{persona}{ctx_str}{gloss_str}\n"
-            f"请结合上下相邻台词的语境与已有译名，仅将标记为 >>> [目标句] 的原文翻译为{target_desc}。\n"
+            f"{persona}{ctx_str}{gloss_str}{anchor_str}\n"
+            f"请结合上下相邻台词的语境与已有译名，仅将标记为 >>> [目标句] 的原文翻译为{target_desc}（不要在译文中输出 [1.5s] 时长标签）。\n"
             f"{_COMPLETE_TRANSLATION_PROMPT}\n"
             '严格只输出 JSON：{"translation": "译文内容"}'
         )
+        user_msg = "\n".join(neighbors)
         with httpx.Client(timeout=45.0, trust_env=not _prefer_direct_no_proxy(llm_base)) as client:
-            raw = _request_translation(lambda: _post_chat_completion(
-                client,
-                api_base=llm_base,
-                api_key=llm_key,
-                model=llm_model,
-                messages=[
-                    {"role": "system", "content": sys_msg},
-                    {"role": "user", "content": "\n".join(neighbors)},
-                ],
-                temperature=0.25,
-                json_mode=True,
-            ))
-            try:
-                parsed = _strip_reasoning_and_parse_json(raw)
-            except ValueError:
-                parsed = {}
-            out = _validated_translation(parsed.get("translation"), src_txt, to_lang, preset_id)
-            if out:
-                return out
+            last_reason = ""
+            for attempt_i in range(2):
+                prompt = sys_msg + (f"\n上一次输出未通过校验（{last_reason}），请修正后重新输出。" if attempt_i and last_reason else "")
+                raw = _request_translation(lambda: _post_chat_completion(
+                    client,
+                    api_base=llm_base,
+                    api_key=llm_key,
+                    model=llm_model,
+                    messages=[
+                        {"role": "system", "content": prompt},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    temperature=0.25 if attempt_i == 0 else 0.15,
+                    json_mode=True,
+                ))
+                try:
+                    parsed = _strip_reasoning_and_parse_json(raw)
+                except ValueError:
+                    last_reason = "未能解析为合法 JSON"
+                    continue
+                out, last_reason = _validate_translation_with_reason(
+                    parsed.get("translation"), src_txt, to_lang, preset_id
+                )
+                if out:
+                    return out
 
     effective_cfg = dict(cfg)
     effective_cfg["foreign_lang"] = src_lang if direction == "en_to_zh" else to_lang
@@ -1513,8 +1641,10 @@ def _translate_batch_llm(
                 f"{_COMPLETE_TRANSLATION_PROMPT}\n"
                 '严格要求：必须仅输出合法的 JSON 对象，键名与输入完全一致（"0", "1"...），值为单行译文字符串，不合并、不遗漏任何一行。'
             )
+            failure_reasons: dict[str, str] = {}
+
             def request(keys: list[str], retry: bool) -> str:
-                prompt = sys_prompt + ("\n这是补译，只输出本次提供的键名。" if retry else "")
+                prompt = sys_prompt + (_format_retry_hints(keys, failure_reasons) if retry else "")
                 return _post_chat_completion(
                     client,
                     api_base=api_base,
@@ -1526,7 +1656,9 @@ def _translate_batch_llm(
                     ],
                 )
 
-            translated, service_error = _translate_indexed_with_retry(numbered_input, request, to_lang, preset_id)
+            translated, service_error = _translate_indexed_with_retry(
+                numbered_input, request, to_lang, preset_id, failure_reasons=failure_reasons
+            )
             for key, text in translated.items():
                 results[start + int(key)] = text
 
@@ -1625,6 +1757,73 @@ def translate_texts_list(
     return result
 
 
+def _plan_translation_batches(
+    subtitles: list[dict[str, Any]],
+    indices: list[int],
+    *,
+    max_batch: int = 18,
+    min_scene_cut: int = 10,
+    scene_gap_ms: int = 6000,
+) -> list[tuple[list[int], bool]]:
+    """
+    Partition target row indices into `(batch_indices, is_sparse)` chunks:
+      - Dense runs cut at natural scene pauses (>= `scene_gap_ms`) when available.
+      - Distant scattered rows (gap > 4 rows) are separated so unrelated scenes never share
+        false prev/next dialogue context; many isolated 1~2-line gaps are packed into compact
+        sparse batches carrying per-line local context.
+    """
+    if not indices:
+        return []
+
+    runs: list[list[int]] = [[indices[0]]]
+    for r_idx in indices[1:]:
+        if r_idx - runs[-1][-1] > 4:
+            runs.append([r_idx])
+        else:
+            runs[-1].append(r_idx)
+
+    tiny_run_count = sum(1 for run in runs if len(run) <= 2)
+    pack_tiny = tiny_run_count > 4
+
+    batches: list[tuple[list[int], bool]] = []
+    sparse_buf: list[int] = []
+
+    def _flush_sparse() -> None:
+        nonlocal sparse_buf
+        if sparse_buf:
+            batches.append((sparse_buf, len(sparse_buf) > 1))
+            sparse_buf = []
+
+    for run in runs:
+        if pack_tiny and len(run) <= 2:
+            if len(sparse_buf) + len(run) > 8:
+                _flush_sparse()
+            sparse_buf.extend(run)
+            continue
+
+        _flush_sparse()
+        pos = 0
+        n = len(run)
+        while pos < n:
+            if n - pos <= max_batch:
+                batches.append((run[pos:], False))
+                break
+            best_cut = pos + max_batch
+            best_gap = -1
+            for cut in range(pos + min_scene_cut, pos + max_batch):
+                prev_end = int(subtitles[run[cut - 1]].get("end_ms", 0))
+                next_start = int(subtitles[run[cut]].get("start_ms", prev_end))
+                gap = next_start - prev_end
+                if gap >= scene_gap_ms and gap > best_gap:
+                    best_gap = gap
+                    best_cut = cut
+            batches.append((run[pos:best_cut], False))
+            pos = best_cut
+
+    _flush_sparse()
+    return batches
+
+
 def translate_subtitles(
     subtitles: list[dict[str, Any]],
     direction: str = "en_to_zh",
@@ -1633,6 +1832,7 @@ def translate_subtitles(
     progress: ProgressCallback | None = None,
     skip_foreign_notes: bool = False,
     stats: TranslationStats | None = None,
+    discovered_glossary_out: list[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """
     Translate missing (or all) bilingual fields across subtitles.
@@ -1704,7 +1904,7 @@ def translate_subtitles(
                     progress("🧠 Agent 阶段 1/3：正在通读全片抽样语境并建立专有名词译名档案…", 14)
                 discovered_brief, active_glossary = _agent_stage1_discover_brief(
                     client,
-                    subtitles=updated,
+                    subtitles=source_rows,
                     indices_to_translate=indices_to_translate,
                     src_lang=src_lang,
                     to_lang=to_lang,
@@ -1715,6 +1915,8 @@ def translate_subtitles(
                     existing_anchors=existing_anchors,
                     user_glossary=user_glossary,
                 )
+            if discovered_glossary_out is not None and active_glossary:
+                discovered_glossary_out[:] = list(active_glossary)
 
             brief_section = ""
             if story_context or discovered_brief:
@@ -1727,68 +1929,100 @@ def translate_subtitles(
                 )
             anchor_section = ""
             if existing_anchors:
-                anchor_section = "\n【本片既有双语参考句】：" + " | ".join(existing_anchors[:6])
+                anchor_section = "\n【本片既有双语参考句】：" + " | ".join(existing_anchors[:10])
 
             target_desc = _lang_meta(to_lang)["desc"]
             sys_prompt = (
                 f"{persona_prompt}{brief_section}{gloss_section}{anchor_section}\n\n"
                 "【输出格式铁律】\n"
-                f"用户将提供一段包含 prev_context（前文参考）、target_lines（待译台词，含时长 dur）与 next_context（后文预读）的剧本片段。\n"
+                f"用户将提供待译台词 target_lines（含时长 dur）以及只读上下文（prev_context_readonly / next_context_readonly 或逐句 local_context_readonly）。\n"
                 f"请仅针对 target_lines 中的每一项结合前后语境译为{target_desc}，并严格只输出 JSON 对象：\n"
                 '{"0": "第0项译文", "1": "第1项译文", ...}\n'
-                "绝不要输出 prev_context 或 next_context，绝不要合并或漏掉任何键名，译文中不要包含 [1.5s] 时长标签！\n"
+                "绝不要输出上下文参考句，绝不要合并或漏掉任何键名，译文中不要包含 [1.5s] 时长标签！\n"
                 f"{_COMPLETE_TRANSLATION_PROMPT}"
             )
 
-            batch_size = 18
+            source_by_row = dict(zip(indices_to_translate, source_texts))
+            planned_batches = _plan_translation_batches(updated, indices_to_translate, max_batch=18)
+            processed_so_far = 0
 
-            for b_start in range(0, len(indices_to_translate), batch_size):
-                batch_indices = indices_to_translate[b_start : b_start + batch_size]
-                first_row_i = batch_indices[0]
-                last_row_i = batch_indices[-1]
+            def _format_ctx_row(row_i: int, batch_trans_map: dict[int, str]) -> str:
+                pr = updated[row_i]
+                p_en = (source_rows[row_i].get("en") or "").strip() if src_field == "en" else (pr.get("en") or "").strip()
+                p_zh = (source_rows[row_i].get("zh") or "").strip() if src_field == "zh" else (pr.get("zh") or "").strip()
+                if row_i in batch_trans_map:
+                    if dst_field == "zh":
+                        p_zh = batch_trans_map[row_i]
+                    else:
+                        p_en = batch_trans_map[row_i]
+                if not p_en and not p_zh:
+                    return ""
+                return f"#{row_i+1} {for_tag}: {p_en} | ZH: {p_zh}"
 
-                # Sliding window: up to 4 preceding rows (with fresh translations!) + up to 3 lookahead rows
-                prev_ctx = []
-                for pi in range(max(0, first_row_i - 4), first_row_i):
-                    pr = updated[pi]
-                    p_en = (pr.get("en") or "").strip()
-                    p_zh = (pr.get("zh") or "").strip()
-                    if p_en or p_zh:
-                        prev_ctx.append(f"#{pi+1} {for_tag}: {p_en} | ZH: {p_zh}")
-
-                next_ctx = []
-                for ni in range(last_row_i + 1, min(len(updated), last_row_i + 4)):
-                    nr = updated[ni]
-                    n_src = (nr.get(src_field) or "").strip()
-                    if n_src:
-                        next_ctx.append(f"#{ni+1}: {n_src}")
-
+            for batch_indices, is_sparse in planned_batches:
                 target_payload: dict[str, str] = {}
                 sources: dict[str, str] = {}
+                key_to_row: dict[str, int] = {}
                 for offset, r_idx in enumerate(batch_indices):
                     row = updated[r_idx]
                     dur_s = max(0.3, (int(row.get("end_ms", 2000)) - int(row.get("start_ms", 0))) / 1000.0)
                     key = str(offset)
-                    sources[key] = source_texts[b_start + offset]
+                    sources[key] = source_by_row[r_idx]
                     target_payload[key] = f"[{dur_s:.1f}s] {sources[key]}"
+                    key_to_row[key] = r_idx
 
-                done = b_start + len(batch_indices)
-                pct = min(94, 22 + int(done / len(indices_to_translate) * 70))
+                processed_so_far += len(batch_indices)
+                pct = min(94, 22 + int(processed_so_far / len(indices_to_translate) * 70))
                 if progress:
                     progress(
-                        f"🧠 Agent 阶段 2/3：上下文滑动精翻 {done} / {len(indices_to_translate)} 句…",
+                        f"🧠 Agent 阶段 2/3：上下文滑动精翻 {processed_so_far} / {len(indices_to_translate)} 句…",
                         pct,
                     )
+
+                partial_results: dict[str, str] = {}
+                failure_reasons: dict[str, str] = {}
 
                 def request(keys: list[str], retry: bool) -> str:
                     if retry and progress:
                         progress(f"正在补译当前批次的 {len(keys)} 句漏译台词…", pct)
-                    user_payload = {
-                        "prev_context_readonly": prev_ctx,
-                        "target_lines": {k: target_payload[k] for k in keys},
-                        "next_context_readonly": next_ctx,
-                    }
-                    prompt = sys_prompt + ("\n这是补译，只输出本次提供的键名。" if retry else "")
+                    batch_trans_map = {key_to_row[k]: v for k, v in partial_results.items() if k in key_to_row}
+                    if is_sparse:
+                        local_ctx: dict[str, dict[str, list[str]]] = {}
+                        for k in keys:
+                            ri = key_to_row[k]
+                            p_list = [
+                                line for pi in range(max(0, ri - 2), ri)
+                                if (line := _format_ctx_row(pi, batch_trans_map))
+                            ]
+                            n_list = [
+                                f"#{ni+1}: {(source_rows[ni].get(src_field) or '').strip()}"
+                                for ni in range(ri + 1, min(len(updated), ri + 3))
+                                if (source_rows[ni].get(src_field) or "").strip()
+                            ]
+                            local_ctx[k] = {"prev": p_list, "next": n_list}
+                        user_payload: dict[str, Any] = {
+                            "target_lines": {k: target_payload[k] for k in keys},
+                            "local_context_readonly": local_ctx,
+                        }
+                    else:
+                        focus_rows = [key_to_row[k] for k in keys]
+                        first_r = min(focus_rows)
+                        last_r = max(focus_rows)
+                        prev_ctx = [
+                            line for pi in range(max(0, first_r - 4), first_r)
+                            if (line := _format_ctx_row(pi, batch_trans_map))
+                        ]
+                        next_ctx = [
+                            f"#{ni+1}: {(source_rows[ni].get(src_field) or '').strip()}"
+                            for ni in range(last_r + 1, min(len(updated), last_r + 4))
+                            if (source_rows[ni].get(src_field) or "").strip()
+                        ]
+                        user_payload = {
+                            "prev_context_readonly": prev_ctx,
+                            "target_lines": {k: target_payload[k] for k in keys},
+                            "next_context_readonly": next_ctx,
+                        }
+                    prompt = sys_prompt + (_format_retry_hints(keys, failure_reasons) if retry else "")
                     return _post_chat_completion(
                         client,
                         api_base=llm_base,
@@ -1800,7 +2034,14 @@ def translate_subtitles(
                         ],
                     )
 
-                translated, service_error = _translate_indexed_with_retry(sources, request, to_lang, preset_id)
+                translated, service_error = _translate_indexed_with_retry(
+                    sources,
+                    request,
+                    to_lang,
+                    preset_id,
+                    partial_results=partial_results,
+                    failure_reasons=failure_reasons,
+                )
                 for key, value in translated.items():
                     updated[batch_indices[int(key)]][dst_field] = value
                 translated_count += len(translated)

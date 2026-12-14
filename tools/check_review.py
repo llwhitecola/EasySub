@@ -348,6 +348,93 @@ class TranslationTests(unittest.TestCase):
         self.assertIn("补译", error)
         self.assertLessEqual(len(calls), 12)
 
+    def test_polish_and_json_resilience(self):
+        self.assertEqual(ai._polish_subtitle_output_line("等等...", "zh-CN", "us_drama"), "等等……")
+        self.assertEqual(ai._polish_subtitle_output_line("好吧。", "zh-CN", "us_drama"), "好吧")
+        self.assertEqual(
+            ai._polish_subtitle_output_line("－[1.2s] 不，没有反应！\n－这个更重。", "zh-CN", "us_drama"),
+            "- 不 没有反应！ - 这个更重",
+        )
+        parsed = ai._strip_reasoning_and_parse_json('<think>plan</think>```json\n{"0": "你好",}\n```')
+        self.assertEqual(parsed, {"0": "你好"})
+
+    def test_agent_batching_and_proper_nouns(self):
+        rows = [cue(i * 1500, i * 1500 + 1200, en=f"Line {i} for Vance.") for i in range(25)]
+        # Insert a 10-second scene break between cue 11 and 12
+        for i in range(12, 25):
+            rows[i]["start_ms"] += 10_000
+            rows[i]["end_ms"] += 10_000
+        batches = ai._plan_translation_batches(rows, list(range(25)), max_batch=18)
+        self.assertEqual(batches[0], (list(range(12)), False))
+        self.assertEqual(batches[1], (list(range(12, 25)), False))
+
+        # Sparse scattered missing rows should be packed as sparse batches
+        sparse_indices = [0, 10, 20, 30, 40, 50]
+        sparse_rows = [cue(i * 1000, i * 1000 + 800, zh="已有", en=f"Row {i}") for i in range(55)]
+        sparse_batches = ai._plan_translation_batches(sparse_rows, sparse_indices, max_batch=18)
+        self.assertTrue(any(is_sparse for _, is_sparse in sparse_batches))
+
+        terms = ai._extract_frequent_proper_noun_candidates(rows, list(range(25)), "en")
+        self.assertIn("Vance", terms)
+
+    def test_agent_retry_feedback_and_dynamic_context(self):
+        import json as _json
+
+        rows = [
+            cue(0, 1500, en="Where is Vance?"),
+            cue(1600, 3200, en="- No, it's not! - This one's heavier."),
+        ]
+        captured = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = _json.loads(req.content.decode("utf-8"))
+            captured.append(body)
+            if len(captured) == 1:
+                # First try: key 0 succeeds, key 1 forgets '- ' dual-speaker separator
+                reply = '{"0": "万斯在哪", "1": "不没有反应 这个更重"}'
+            else:
+                # Retry should include key 0's fresh translation in prev_context_readonly and feedback hint
+                reply = '{"1": "- 不 没有反应！ - 这个更重"}'
+            return httpx.Response(200, json={"choices": [{"message": {"content": reply}, "finish_reason": "stop"}]})
+
+        cfg = {"provider": "llm", "llm_base": "http://127.0.0.1:8000/v1", "llm_key": "k", "llm_model": "test-model", "agent_mode": False}
+        stats = {}
+        with self.transport(handler):
+            out = ai.translate_subtitles(rows, direction="en_to_zh", config=cfg, stats=stats)
+        self.assertEqual(stats["translated"], 2)
+        self.assertEqual(stats["missing"], 0)
+        self.assertEqual(out[0]["zh"], "万斯在哪")
+        self.assertEqual(out[1]["zh"], "- 不 没有反应！ - 这个更重")
+        self.assertEqual(len(captured), 2)
+        retry_sys = captured[1]["messages"][0]["content"]
+        retry_user = _json.loads(captured[1]["messages"][1]["content"])
+        self.assertIn("同轴对话", retry_sys)
+        self.assertTrue(any("万斯在哪" in line for line in retry_user["prev_context_readonly"]))
+
+    def test_single_cue_retry_keeps_context(self):
+        import json as _json
+
+        rows = [
+            cue(0, 1500, zh="你认识万斯吗", en="Do you know Vance?"),
+            cue(1600, 3200, zh="", en="- No! - Yes!"),
+            cue(3300, 4800, zh="走吧", en="Let's go."),
+        ]
+        calls = []
+
+        def handler(req: httpx.Request) -> httpx.Response:
+            body = _json.loads(req.content.decode("utf-8"))
+            calls.append(body)
+            reply = '{"translation": "不 是的"}' if len(calls) == 1 else '{"translation": "- 不！ - 是的！"}'
+            return httpx.Response(200, json={"choices": [{"message": {"content": reply}, "finish_reason": "stop"}]})
+
+        cfg = {"provider": "llm", "llm_base": "http://127.0.0.1:8000/v1", "llm_key": "k", "llm_model": "test-model"}
+        with self.transport(handler):
+            res = ai.translate_single_cue_with_context(rows, 1, direction="en_to_zh", config=cfg)
+        self.assertEqual(res, "- 不！ - 是的！")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Do you know Vance?", calls[1]["messages"][1]["content"])
+        self.assertIn("同轴对话", calls[1]["messages"][0]["content"])
+
 
 if __name__ == "__main__":
     unittest.main()

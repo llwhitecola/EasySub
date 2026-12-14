@@ -131,21 +131,21 @@ EasySub Studio 的原创代码及官方发布的可执行程序**仅供非商业
 
 ```bash
 pip install -r requirements-build.txt
-python tools/build_exe.py 1.9.27
-python tools/smoke_test.py dist/EasySubStudio-v1.9.27.exe
+python tools/build_exe.py 1.9.28
+python tools/smoke_test.py dist/EasySubStudio-v1.9.28.exe
 ```
 
 > `smoke_test.py` 会自动拉起刚编好的 exe 检查窗口就绪、版本号、后端模板、内置字体、字幕处理与正常退出，所有测试数据均写入临时目录。
 
 ### 触发 GitHub Actions 自动发版
 
-1. 在 `release-notes/` 下新增对应版本的更新说明（如 `release-notes/v1.9.27.md`，首行 `# 标题` 作为 Release 标题，下载说明与 SHA-256 会自动附带）。
+1. 在 `release-notes/` 下新增对应版本的更新说明（如 `release-notes/v1.9.28.md`，首行 `# 标题` 作为 Release 标题，下载说明与 SHA-256 会自动附带）。
 2. 提交到 `main` 并推送版本标签：
    ```bash
-   git tag v1.9.27
-   git push origin v1.9.27
+   git tag v1.9.28
+   git push origin v1.9.28
    ```
-   GitHub Actions 会自动在 Windows Runner 上打包并执行烟雾测试，全部通过后自动创建 Release 并上传 `.exe`；带后缀的标签（如 `v1.9.27-beta1`）会自动标记为 Pre-release。
+   GitHub Actions 会自动在 Windows Runner 上打包并执行烟雾测试，全部通过后自动创建 Release 并上传 `.exe`；带后缀的标签（如 `v1.9.28-beta1`）会自动标记为 Pre-release。
 3. 如需先演练，可将分支推送至 `ci/*`：执行完整构建与草稿发布核对，随后自动删除草稿。
 
 ---
