@@ -281,6 +281,11 @@ class DesktopTests(unittest.TestCase):
             self.assertIn("读取画面超时", app.STATE.get_task()["error"])
             self.assertTrue(app.STATE.try_start_task("next task"))
 
+    def test_punctuation_respects_dual_option(self):
+        rows = [cue(0, 3000, "- 你去哪 - 我去车站", "- Where to? - The station.")]
+        self.assertEqual(len(self.api.clean_us_drama_punctuation(rows, False)["subtitles"]), 1)
+        self.assertEqual(len(self.api.clean_us_drama_punctuation(rows)["subtitles"]), 2)
+
     def test_batch_is_local(self):
         row = cue(0, 9000, "因为我相信经过这么长时间的等待，你终于能明白我一直想要告诉你的这件事了。",
                   "I believe that after all this time you can finally understand what I have been trying to tell you.")

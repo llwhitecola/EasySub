@@ -661,9 +661,11 @@ class DesktopBridgeApi:
         return {"ok": True}
 
     def clean_us_drama_punctuation(
-        self, subtitles: list[dict[str, Any]]
+        self, subtitles: list[dict[str, Any]], split_dual_speaker: bool = True
     ) -> dict[str, Any]:
-        return format_us_drama_punctuation(subtitles, waveform=STATE.waveform)
+        return format_us_drama_punctuation(
+            subtitles, split_dual_speaker=split_dual_speaker, waveform=STATE.waveform
+        )
 
     def split_cue_item(
         self,
@@ -847,7 +849,9 @@ class DesktopBridgeApi:
                         summary_parts.append(f"智能分割长句 {long_st['split_count']} 处")
                     protected_cnt = long_st["inverted_protected"] + long_st["fast_protected"]
                     if protected_cnt > 0:
-                        summary_parts.append(f"保护倒装/快语速长句 {protected_cnt} 句转平衡折行")
+                        summary_parts.append(f"保留倒装或时间不足的长句 {protected_cnt} 句")
+                    if long_st["boundary_protected"]:
+                        summary_parts.append(f"保留未找到可靠断点或未启用拆分的长句 {long_st['boundary_protected']} 句")
 
                 # 3. Repair remaining overlapping timestamps
                 if options.get("fix_overlaps", True):

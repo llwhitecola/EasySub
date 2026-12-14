@@ -161,7 +161,8 @@ async function run(btn) {
         let subs = st.result?.subtitles;
         if (!subs) return;
         if (punct) {
-          const p = await call("clean_us_drama_punctuation", subs);
+          // The speaker pass already ran if requested. Punctuation must not split again.
+          const p = await call("clean_us_drama_punctuation", subs, false);
           if (p.ok) subs = p.subtitles;
         }
         const message = String(st.message || "精修完成").replace("（可按 Ctrl+Z 撤销）", "").replace(/！$/, "");

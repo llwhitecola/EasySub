@@ -201,6 +201,7 @@ export async function splitCue(idx) {
   const mark = jobMark();
   const res = await call("split_cue_item", cue, wfHint, prevRef, nextRef);
   if (!acceptReply(mark)) return;
+  if (res.no_boundary) return toast("没有找到可靠的断句位置，已保留原句");
   if (res.too_short) return toast("这句不足 0.5 秒，无法再拆成两句，已保留原时间");
   if (!res.ok) {
     if (res.error) toast(res.error, { type: "error" });
@@ -331,19 +332,19 @@ export async function splitLongCues({ quiet = false } = {}) {
   const res = await call("split_long_cues_batch", state.subtitles);
   if (!acceptReply(mark)) return;
   if (!res.ok) return res.error && toast(res.error, { type: "error" });
-  const prot = (res.inverted_protected || 0) + (res.fast_protected || 0);
+  const prot = (res.inverted_protected || 0) + (res.fast_protected || 0) + (res.boundary_protected || 0);
   if (!res.split_count) {
     if (!quiet) {
       toast(
         prot
-          ? `没有可安全切轴的超长句，${prot} 句倒装或快语速长句已自动转为平衡双行折行`
+          ? `有 ${prot} 句因语序、时长或断点不明确而保留原时间轴`
           : "当前没有需要切分的超长句",
       );
     }
     return "无需切分";
   }
   replaceCues(res.subtitles, "智能分割长句", { select: state.selectedIdx, demo: state.isDemo });
-  const protMsg = prot ? `（另有 ${prot} 句倒装/快语速句已保护为平衡折行）` : "";
+  const protMsg = prot ? `（另有 ${prot} 句保留原时间轴）` : "";
   toast(`已智能分割 ${res.split_count} 处长句${protMsg}`, { type: "success", action: undoAction() });
   return `拆了 ${res.split_count} 处`;
 }
