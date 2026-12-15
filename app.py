@@ -215,6 +215,7 @@ def load_settings(*, for_update: bool = False) -> dict[str, Any]:
         "trans_zh_variant": "zh-CN",
         "trans_preset": "us_drama",
         "trans_agent_mode": True,
+        "trans_review_mode": False,
         "trans_context": "",
         "trans_custom_prompt": "",
         "trans_glossary": "",
@@ -253,6 +254,18 @@ def load_settings(*, for_update: bool = False) -> dict[str, Any]:
     return defaults
 
 
+def _review_summary(*runs: dict[str, Any]) -> str:
+    reviewed = sum(run.get("reviewed", 0) for run in runs)
+    revised = sum(run.get("revised", 0) for run in runs)
+    skipped = sum(run.get("review_skipped", 0) for run in runs)
+    if not reviewed and not skipped:
+        return ""
+    message = f"已审校 {reviewed} 句，修订 {revised} 句"
+    if skipped:
+        message += f"，{skipped} 句未完成审校，保留初译"
+    return message
+
+
 def _build_trans_cfg(settings: dict[str, Any], film_metadata: object = None) -> dict[str, Any]:
     provider = settings.get("trans_provider", "free")
     story_context = settings.get("trans_context") or ""
@@ -266,6 +279,7 @@ def _build_trans_cfg(settings: dict[str, Any], film_metadata: object = None) -> 
         "zh_variant": settings.get("trans_zh_variant", "zh-CN"),
         "preset": settings.get("trans_preset", "us_drama"),
         "agent_mode": bool(settings.get("trans_agent_mode", True)),
+        "review_mode": provider == "llm" and settings.get("trans_review_mode") is True,
         "story_context": story_context,
         "custom_prompt": settings.get("trans_custom_prompt", ""),
         "glossary": settings.get("trans_glossary", ""),
@@ -704,7 +718,7 @@ class DesktopBridgeApi:
         semantically split the neighbor's long text into both rows and repair overlapping timestamps!
         Otherwise fall back to normal single-row AI translation.
         """
-        from core.media_ai import translate_single_cue_with_context, translate_texts_list
+        from core.media_ai import TranslationStats, translate_single_cue_with_context, translate_texts_list
 
         if row_idx < 0 or row_idx >= len(subtitles):
             return {"ok": False, "error": "行号超出范围"}
@@ -745,8 +759,9 @@ class DesktopBridgeApi:
             return {"ok": False, "error": "请先输入中文或外语任意一栏"}
         direction = "en_to_zh" if (has_en and not has_zh) else ("zh_to_en" if (has_zh and not has_en) else "en_to_zh")
         try:
+            stats: TranslationStats = {}
             out_txt = translate_single_cue_with_context(
-                subtitles, row_idx, direction=direction, config=trans_cfg
+                subtitles, row_idx, direction=direction, config=trans_cfg, stats=stats
             )
             if not out_txt:
                 return {"ok": False, "error": "未收到完整译文，请重试"}
@@ -755,8 +770,11 @@ class DesktopBridgeApi:
                 updated[row_idx]["zh"] = out_txt
             else:
                 updated[row_idx]["en"] = out_txt
-            engine_tag = "AI 翻译 Agent (结合上下文)" if trans_cfg["provider"] == "llm" and trans_cfg["llm_key"] else "神经网络翻译"
-            return {"ok": True, "mode": "single_trans", "subtitles": updated, "message": f"{engine_tag} 单句补全完成！"}
+            engine_tag = "AI 翻译 Agent (结合上下文)" if trans_cfg["provider"] == "llm" else "神经网络翻译"
+            message = f"{engine_tag} 单句补全完成"
+            if summary := _review_summary(stats):
+                message += f"，{summary}"
+            return {"ok": True, "mode": "single_trans", "subtitles": updated, "message": message}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
@@ -895,6 +913,8 @@ class DesktopBridgeApi:
                     missing = to_chinese["missing"] + to_foreign.get("missing", 0)
                     if filled > 0:
                         summary_parts.append(f"AI 补全漏译 {filled} 句")
+                    if summary := _review_summary(to_chinese, to_foreign):
+                        summary_parts.append(summary)
                     if missing:
                         summary_parts.append(f"仍有 {missing} 句未收到完整译文")
                     service_error = to_chinese.get("service_error") or to_foreign.get("service_error")
@@ -1301,6 +1321,8 @@ class DesktopBridgeApi:
                         message += f"，{label} {counts[key]} 集"
                 if remaining:
                     message += f"，未处理 {remaining} 集"
+                if summary := _review_summary(*result["files"]):
+                    message += f"。{summary}"
                 if result["files"] and (service_error := result["files"][-1].get("service_error")):
                     message += f"。{service_error}"
                 STATE.set_task(False, message, 100, result=result)
@@ -1406,6 +1428,8 @@ class DesktopBridgeApi:
                 message = f"AI 处理完成，共 {len(subs)} 句字幕"
                 if translation_stats:
                     message += f"，已翻译 {translation_stats['translated']} 句"
+                if summary := _review_summary(translation_stats):
+                    message += f"，{summary}"
                 if translation_stats.get("missing"):
                     message += f"，仍有 {translation_stats['missing']} 句未收到完整译文"
                 if translation_stats.get("service_error"):

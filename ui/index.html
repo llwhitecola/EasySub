@@ -514,14 +514,18 @@
               <div class="grid-2 agent-row">
                 <div class="lbl"><span class="lbl-row">翻译 Agent 人设<button class="link" type="button" id="btnPrompt">查看和微调提示词</button></span>
                   <select class="field" id="aiTransPreset" aria-label="翻译 Agent 人设"><option value="us_drama" selected>影视剧集、院线大片（通用默认）</option><option value="jp_anime_drama">日剧、日本动漫、剧场版（敬语/主语补全/口癖）</option><option value="kr_drama_variety">韩剧、韩国电影、韩综（尊卑语体/亲疏称谓）</option><option value="euro_arthouse">欧洲与多语种电影节佳作（法/德/西/俄）</option><option value="scifi_epic">科幻、奇幻史诗（沙丘、权游、星战）</option><option value="doc_tech">纪录片、科普学术（BBC、NHK、TED、访谈）</option><option value="sitcom_humor">情景喜剧、综艺脱口秀</option><option value="anime_game">二次元热血番、剧情向 3A 游戏</option><option value="custom">自定义提示词</option></select></div>
-                <label class="switch" data-tip="先通读全片统一人名术语，再结合上下各 4 句和每句时长翻译"><input type="checkbox" id="aiAgentMode" checked /><span>三阶段 Agent：全片术语自学习 + 上下文精翻</span></label>
+                <label class="switch" data-tip="待译满 8 句时，从头到尾抽样并提取高频专名。关闭后仍会参考邻近对白、字幕时长和手动译名。"><input type="checkbox" id="aiAgentMode" checked /><span>三阶段 Agent：全片术语自学习 + 上下文精翻</span></label>
+              </div>
+              <div class="agent-review">
+                <label class="switch"><input type="checkbox" id="aiReviewMode" aria-describedby="aiReviewHint" /><span>AI 二次审校</span></label>
+                <span class="hint" id="aiReviewHint">用当前模型复查新译文的错漏、称谓和语气。会增加模型调用和耗时，可能产生额外费用。</span>
               </div>
               <div class="lbl" id="wrapPrompt" hidden><span>提示词（选内置人设时作为补充要求，选“自定义”时完全接管）</span><pre class="prompt-base" id="promptBase"></pre><textarea class="field" id="aiCustomPrompt" rows="3" spellcheck="false" placeholder="例如：保持冷峻克制的硬汉台词风格，军事呼号保留简写"></textarea></div>
             </div>
 
             <div class="grid-2">
               <label class="lbl"><span>影片背景（选填，翻译更准）</span><input class="field" id="aiContext" type="text" spellcheck="false" placeholder="例如：《沙丘2》，保罗与弗雷曼人对抗哈克南家族" /></label>
-              <label class="lbl"><span>人名与专有名词（选填，逗号分隔）</span><input class="field" id="aiGlossary" type="text" spellcheck="false" placeholder="フリーレン=芙莉莲, 도현=道贤, Spice=香料" /></label>
+              <label class="lbl"><span>人名与专有名词（原文=译名，逗号分隔，选填）</span><input class="field" id="aiGlossary" type="text" spellcheck="false" placeholder="フリーレン=芙莉莲, 도현=道贤, Spice=香料" /></label>
             </div>
             <div class="agent tmdb-panel" id="secTmdb">
               <div class="box-head"><h4 id="tmdbHeading">TMDB 影视背景</h4><label class="switch"><input id="aiTmdbAutoMatch" type="checkbox" checked /><span>打开文件时自动匹配</span></label></div>

@@ -132,7 +132,7 @@ def translate_season(
     progress: Callable[[str, int], None],
     stop: Event,
 ) -> dict[str, Any]:
-    from core.media_ai import TranslationStats, parse_glossary_pairs, translate_subtitles
+    from core.media_ai import TranslationStats, translate_subtitles
 
     episodes = metadata.get("episodes") or {}
     shared = {key: value for key, value in metadata.items() if key != "episodes"}
@@ -178,25 +178,17 @@ def translate_season(
         ep_glossary: list[tuple[str, str]] = []
         try:
             config = config_for(context)
-            if season_target or accumulated_glossary:
-                config = dict(config)
             if season_target:
-                config["foreign_lang"] = season_target
-            if accumulated_glossary:
-                user_pairs = parse_glossary_pairs(str(config.get("glossary") or ""))
-                merged = dict(accumulated_glossary)
-                for uk, uv in user_pairs:
-                    merged[uk.casefold()] = (uk, uv)
-                config["glossary"] = "\n".join(f"{s}={d}" for s, d in merged.values())
+                config = {**config, "foreign_lang": season_target}
+            # Preserve punctuation inside model-generated terms. Only user input uses comma syntax.
             translated = translate_subtitles(
                 subtitles, direction=direction, overwrite_existing=overwrite,
                 config=config, progress=report, stats=stats,
+                inherited_glossary=list(accumulated_glossary.values()),
                 discovered_glossary_out=ep_glossary,
             )
             for src_term, dst_term in ep_glossary:
-                key = src_term.casefold()
-                if key not in accumulated_glossary and len(accumulated_glossary) < 40:
-                    accumulated_glossary[key] = (src_term, dst_term)
+                accumulated_glossary.setdefault(src_term.casefold(), (src_term, dst_term))
         except Exception as exc:
             # The remaining files use the same provider and configuration.
             row.update(status="failed", error=str(exc))

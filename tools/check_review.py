@@ -206,6 +206,28 @@ class DesktopTests(unittest.TestCase):
         self.addCleanup(isolated.stop)
         self.api = app.DesktopBridgeApi()
 
+    def test_optional_review_setting_and_workflow(self):
+        self.assertFalse(app.load_settings()["trans_review_mode"])
+        self.assertFalse(app._build_trans_cfg({"trans_review_mode": True})["review_mode"])
+        self.api.update_user_settings({
+            "trans_provider": "llm", "llm_base": "http://localhost/v1",
+            "trans_agent_mode": False, "trans_review_mode": True,
+        })
+        self.assertTrue(self.api.get_initial_bootstrap()["settings"]["trans_review_mode"])
+        with (
+            patch.object(app.threading, "Thread") as thread,
+            patch.object(ai, "_post_chat_completion", side_effect=[
+                '{"0":"走吧"}', '{"r1":{"revision":"别走"}}',
+            ]),
+        ):
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            self.assertTrue(self.api.start_ai_workflow("translate_only", [cue(en="Don't go!")], {})["ok"])
+        status = app.STATE.get_task()
+        self.assertEqual(status["result"]["subtitles"][0]["zh"], "别走")
+        self.assertIn("已审校 1 句，修订 1 句", status["message"])
+        self.api.update_user_settings({"trans_review_mode": False})
+        self.assertFalse(app._build_trans_cfg(app.load_settings())["review_mode"])
+
     def test_settings(self):
         app.SETTINGS_PATH.write_text("{invalid", encoding="utf-8")
         boot = self.api.get_initial_bootstrap()

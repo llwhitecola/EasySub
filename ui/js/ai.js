@@ -28,6 +28,7 @@ const FIELDS = {
   trans_zh_variant: ["aiZhVariant", "zh-CN"],
   trans_preset: ["aiTransPreset", "us_drama"],
   trans_agent_mode: ["aiAgentMode", true],
+  trans_review_mode: ["aiReviewMode", false],
   trans_custom_prompt: ["aiCustomPrompt", ""],
   trans_context: ["aiContext", ""],
   trans_glossary: ["aiGlossary", ""],
@@ -45,7 +46,7 @@ export function populateSettings(s) {
   for (const [key, [id, dflt]] of Object.entries(FIELDS)) {
     const node = byId(id);
     const v = s?.[key];
-    if (node.type === "checkbox") node.checked = v === undefined || v === null ? dflt : v !== false;
+    if (node.type === "checkbox") node.checked = typeof v === "boolean" ? v : dflt;
     else if (node.tagName === "SELECT") node.value = Array.from(node.options).some((o) => o.value === v) ? v : dflt;
     else node.value = typeof v === "string" && v ? v : dflt;
   }
@@ -203,7 +204,11 @@ function paintSeasonFiles(result = null) {
       skipped: "已跳过 · 目标文件已存在",
       failed: row?.error || "处理失败",
     };
-    const message = row ? messages[row.status] : result ? "未处理" : "";
+    let message = row ? messages[row.status] : result ? "未处理" : "";
+    if (row?.reviewed != null) {
+      message += " · 已审校 " + row.reviewed + " 句，修订 " + row.revised + " 句";
+      if (row.review_skipped) message += "，" + row.review_skipped + " 句未完成审校，保留初译";
+    }
     return h("li", {}, h("strong", {}, file.name),
       message && h("small", { title: row?.output }, message + (row?.output ? " · " + row.output : "")));
   }));

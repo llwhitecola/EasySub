@@ -78,7 +78,11 @@ EasySub Studio 的原创代码及官方发布的可执行程序**仅供非商业
 - **离线/在线语音听写**：内置免费离线 `Faster-Whisper`（自动适配显卡/CPU 与国内镜像下载），同时支持 OpenAI 兼容语音转写接口。
 - **免配置批量翻译 + 影视精翻 Agent**：
   - 内置免配置神经网络翻译，无需 API Key 开箱即用。
-  - 支持 DeepSeek / 硅基流动 / 通义千问 / OpenAI / Kimi / Ollama 等大模型，提供 6 种内置译者人设、三阶段全片术语自学习与上下文精翻，支持一键测试连接。
+  - 支持 DeepSeek / 硅基流动 / 通义千问 / OpenAI / Kimi / Ollama 等大模型，提供 8 种内置译者人设和自定义提示词，支持一键测试连接。
+  - 开启三阶段 Agent 后，待译满 8 句时会从首句到末句均匀抽取最多 36 句，结合高频专名整理译名。整季翻译会跨集沿用本次任务中学到的译名，每批仅附上原文匹配的词条。手动填写的“原文=译名”优先。
+  - 精翻会参考字幕时长与相邻对白。补译时保留已通过校验的译文，为不连续的台词分别提供上下文。相邻字幕间隔达到 6 秒时停止向外取上下文。
+  - **AI 二次审校（默认关闭）** 在「AI 影视精翻 Agent」设置中单独开启。初译完成后，当前模型分批对照原文和语境，复查本次新译的字幕，重点检查错漏、否定、称谓和翻译腔。通过校验的修改会自动应用，未完成审校的句子保留初译。完成提示会列出审校和修订句数。
+  - 二次审校适用于单句补全、批量翻译、智能精修中的 AI 补全和整季翻译。开启后会增加模型调用、耗时和可能的费用。只想补全缺失字幕时，请保持「覆盖已有译文」关闭。
 - **TMDB 影视背景联动**：填写 TMDB 读取令牌或 API Key 后，自动按视频或字幕文件名匹配影片与分集，将剧情梗概、角色表与 Wikidata 别名作为精翻参考（自定义术语表始终优先）。
 
 ### 🩺 一键智能精修 & 增强双语合轴
@@ -131,21 +135,21 @@ EasySub Studio 的原创代码及官方发布的可执行程序**仅供非商业
 
 ```bash
 pip install -r requirements-build.txt
-python tools/build_exe.py 1.9.28
-python tools/smoke_test.py dist/EasySubStudio-v1.9.28.exe
+python tools/build_exe.py 1.9.29
+python tools/smoke_test.py dist/EasySubStudio-v1.9.29.exe
 ```
 
 > `smoke_test.py` 会自动拉起刚编好的 exe 检查窗口就绪、版本号、后端模板、内置字体、字幕处理与正常退出，所有测试数据均写入临时目录。
 
 ### 触发 GitHub Actions 自动发版
 
-1. 在 `release-notes/` 下新增对应版本的更新说明（如 `release-notes/v1.9.28.md`，首行 `# 标题` 作为 Release 标题，下载说明与 SHA-256 会自动附带）。
+1. 在 `release-notes/` 下新增对应版本的更新说明（如 `release-notes/v1.9.29.md`，首行 `# 标题` 作为 Release 标题，下载说明与 SHA-256 会自动附带）。
 2. 提交到 `main` 并推送版本标签：
    ```bash
-   git tag v1.9.28
-   git push origin v1.9.28
+   git tag v1.9.29
+   git push origin v1.9.29
    ```
-   GitHub Actions 会自动在 Windows Runner 上打包并执行烟雾测试，全部通过后自动创建 Release 并上传 `.exe`；带后缀的标签（如 `v1.9.28-beta1`）会自动标记为 Pre-release。
+   GitHub Actions 会自动在 Windows Runner 上打包并执行烟雾测试，全部通过后自动创建 Release 并上传 `.exe`；带后缀的标签（如 `v1.9.29-beta1`）会自动标记为 Pre-release。
 3. 如需先演练，可将分支推送至 `ci/*`：执行完整构建与草稿发布核对，随后自动删除草稿。
 
 ---
@@ -172,6 +176,7 @@ python tools/smoke_test.py dist/EasySubStudio-v1.9.28.exe
 python tools/check_layout.py   # 字幕预设行距、折行与 ASS 导出校验
 python tools/check_split.py    # 长短句断点、双语对白对齐与时长保护
 python tools/check_review.py   # 导入导出、时间轴、翻译与媒体边界（需带 libass 的 FFmpeg）
+python tools/check_agent.py    # 离线模拟译前抽样、跨集译名、上下文补译与错行防护
 node tools/check_editor.mjs    # 编辑冲突、样式撤销与演示稿（Node.js 22.12+）
 python tools/check_merge.py    # 双语合轴、双人拆句与智能精修校验
 python tools/check_sup.py      # 蓝光 SUP 全范围色彩、渐变与调色板量化校验

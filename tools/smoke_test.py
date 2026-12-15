@@ -210,6 +210,7 @@ def main() -> int:
             settings = page.ev("window.pywebview.api.update_user_settings({smoke_test: 1})")
             check("设置不回传密钥原文", settings.get("settings", {}).get("llm_key") == "••••••••")
             check("在线对齐默认关闭", page.ev("document.getElementById('fixOnlineAnchors')?.checked === false"))
+            check("AI 二次审校默认关闭", page.ev("document.getElementById('aiReviewMode')?.checked === false"))
             page.ev("window.dispatchEvent(new KeyboardEvent('keydown',{ key: 'F3' }))")
             demo = page.ev("import('./js/store.js').then(mod => mod.state.isDemo)")
             check("演示打轴不写入工程", demo is True)
