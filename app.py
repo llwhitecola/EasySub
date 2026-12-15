@@ -44,6 +44,16 @@ except ImportError:
     raise
 
 # Only lightweight pure-Python subtitle parser is imported at startup for instant window launch!
+from core.export_naming import (
+    DEFAULT_EXPORT_NAMING_STYLE,
+    EXPORT_NAMING_STYLES,
+    EXPORT_PAIR_LABELS as _EXPORT_PAIR_LABELS,
+    build_export_filename,
+    normalize_naming_style,
+    resolve_export_stem,
+    resolve_export_suffix,
+    strip_subtitle_stem_tags,
+)
 from core.subtitles import (
     DEFAULT_PRESETS,
     _find_best_orphan_neighbor,
@@ -103,6 +113,8 @@ class AppState:
         self.server_port: int = 0
         self.window: webview.Window | None = None
         self.video_path: Path | None = None
+        self.subtitle_path: Path | None = None
+        self.last_export_dir: Path | None = None
         self.playable_path: Path | None = None
         self.waveform: dict[str, Any] | None = None
         self.draft_rotated: bool = False
@@ -231,6 +243,7 @@ def load_settings(*, for_update: bool = False) -> dict[str, Any]:
         "llm_base": "https://api.deepseek.com/v1",
         "llm_key": "",
         "llm_model": "deepseek-chat",
+        "export_naming_style": DEFAULT_EXPORT_NAMING_STYLE,
         "ui": {},
     }
     with _SETTINGS_LOCK:
@@ -351,35 +364,32 @@ def _build_trans_cfg(
     return cfg
 
 
-_EXPORT_PAIR_LABELS: dict[str, tuple[str, str]] = {
-    "en": ("中英双语", "英文字幕"),
-    "ja": ("中日双语", "日文字幕"),
-    "ko": ("中韩双语", "韩文字幕"),
-    "fr": ("中法双语", "法文字幕"),
-    "de": ("中德双语", "德文字幕"),
-    "es": ("中西双语", "西语字幕"),
-    "ru": ("中俄双语", "俄文字幕"),
-    "pt": ("中葡双语", "葡语字幕"),
-    "it": ("中意双语", "意语字幕"),
-    "th": ("中泰双语", "泰文字幕"),
-    "vi": ("中越双语", "越语字幕"),
-    "ar": ("中阿双语", "阿语字幕"),
-    "id": ("中印双语", "印尼字幕"),
-    "hi": ("中印双语", "印地字幕"),
-    "tr": ("中土双语", "土语字幕"),
-}
-
-
 def _resolve_export_lang_suffix(
-    lang_mode: str, subtitles: list[dict[str, Any]], settings: dict[str, Any] | None = None
+    lang_mode: str,
+    subtitles: list[dict[str, Any]],
+    settings: dict[str, Any] | None = None,
+    naming_style: str | None = None,
 ) -> str:
-    s = settings or {}
-    if lang_mode == "zh_only":
-        return "繁体中字" if str(s.get("trans_zh_variant") or "").lower() == "zh-tw" else "中文字幕"
-    cfg_fl = str(s.get("trans_foreign_lang") or "auto").strip().lower()
-    fl = detect_foreign_track_lang(subtitles) if cfg_fl in ("", "auto") else cfg_fl
-    bi_lbl, for_lbl = _EXPORT_PAIR_LABELS.get(fl, ("双语字幕", "外语字幕"))
-    return for_lbl if lang_mode == "en_only" else bi_lbl
+    return resolve_export_suffix(lang_mode, subtitles, settings, naming_style=naming_style)
+
+
+def _resolve_default_export_dir(subtitle_path_hint: str | None = None) -> str:
+    candidates: list[Path] = []
+    if STATE.video_path:
+        candidates.append(STATE.video_path.parent)
+    if subtitle_path_hint:
+        candidates.append(Path(subtitle_path_hint).parent)
+    if STATE.subtitle_path:
+        candidates.append(STATE.subtitle_path.parent)
+    if STATE.last_export_dir:
+        candidates.append(STATE.last_export_dir)
+    for folder in candidates:
+        try:
+            if folder.is_dir():
+                return str(folder)
+        except OSError:
+            continue
+    return os.path.expanduser("~")
 
 
 def load_custom_presets() -> list[dict[str, Any]]:
@@ -710,6 +720,7 @@ class DesktopBridgeApi:
                 "video_path": str(STATE.video_path) if STATE.video_path else "",
                 "video_name": payload.get("video_name", ""),
                 "subtitle_file_name": payload.get("subtitle_file_name", ""),
+                "subtitle_path": payload.get("subtitle_path", ""),
                 "style": payload.get("style"),
                 "ass_original_style": payload.get("ass_original_style"),
                 "subtitles": payload.get("subtitles") or [],
@@ -1270,18 +1281,25 @@ class DesktopBridgeApi:
                     tolerance_ms=int(tolerance_ms),
                     return_stats=True,
                 )
+                if STATE.subtitle_path is None:
+                    STATE.subtitle_path = path
                 return {
                     "ok": True,
                     "file_name": path.name,
+                    "file_path": str(path),
+                    "file_stem": strip_subtitle_stem_tags(path.name),
                     "subtitles": merged,
                     "warning": warning,
                     "count": len(merged),
                     "matched_count": stats["matched_count"],
                     "unmatched_secondary": stats["unmatched_secondary"],
                 }
+            STATE.subtitle_path = path
             result = {
                 "ok": True,
                 "file_name": path.name,
+                "file_path": str(path),
+                "file_stem": strip_subtitle_stem_tags(path.name),
                 "subtitles": loaded,
                 "warning": warning,
                 "count": len(loaded),
@@ -1329,6 +1347,7 @@ class DesktopBridgeApi:
                     current_subtitles, parsed, secondary_lang=sec_lang, align_mode="index"
                 )
                 return {"ok": True, "subtitles": merged, "count": len(merged)}
+            STATE.subtitle_path = None
             return {"ok": True, "subtitles": parsed, "count": len(parsed)}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -1875,15 +1894,75 @@ class DesktopBridgeApi:
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 
+    def preview_export_names(
+        self,
+        lang_mode: str,
+        subtitles: list[dict[str, Any]],
+        custom_stem: str = "",
+        naming_style: str | None = None,
+        resolution: str = "1080p",
+        subtitle_name: str | None = None,
+        subtitle_path: str | None = None,
+        tmdb_metadata: dict[str, Any] | None = None,
+        default_stem: str = "",
+    ) -> dict[str, Any]:
+        settings = load_settings()
+        eff_style = normalize_naming_style(
+            naming_style if naming_style is not None else settings.get("export_naming_style")
+        )
+        sub_path = STATE.subtitle_path if subtitle_path is None else (subtitle_path or None)
+        sub_name = "" if subtitle_name is None else subtitle_name
+        auto_stem, auto_source = resolve_export_stem(
+            video_path=STATE.video_path,
+            subtitle_path=sub_path,
+            subtitle_name=sub_name,
+            tmdb_metadata=tmdb_metadata,
+            default_stem=default_stem,
+        )
+        stem, source = resolve_export_stem(
+            custom_stem=custom_stem,
+            video_path=STATE.video_path,
+            subtitle_path=sub_path,
+            subtitle_name=sub_name,
+            tmdb_metadata=tmdb_metadata,
+            default_stem=default_stem,
+        )
+        suffix = _resolve_export_lang_suffix(lang_mode, subtitles, settings, naming_style=eff_style)
+        style_suffixes = {
+            st: _resolve_export_lang_suffix(lang_mode, subtitles, settings, naming_style=st)
+            for st in EXPORT_NAMING_STYLES
+        }
+        return {
+            "ok": True,
+            "auto_stem": auto_stem,
+            "auto_source": auto_source,
+            "stem": stem,
+            "source": source,
+            "naming_style": eff_style,
+            "suffix": suffix,
+            "style_suffixes": style_suffixes,
+            "files": {
+                "ass": build_export_filename(stem, "ass", suffix, naming_style=eff_style),
+                "srt": build_export_filename(stem, "srt", suffix, naming_style=eff_style),
+                "sup": build_export_filename(stem, "sup", suffix, naming_style=eff_style, resolution=resolution),
+                "project": build_export_filename(stem, "project", "", naming_style=eff_style),
+            },
+        }
+
     def export_subtitle_dialog(
         self,
         fmt: str,
         lang_mode: str,
         subtitles: list[dict[str, Any]],
         style: dict[str, Any],
-        default_stem: str = "双语字幕",
+        default_stem: str = "",
         ink: list[Any] | None = None,
         ass_original_style: dict[str, Any] | None = None,
+        naming_style: str | None = None,
+        custom_stem: str = "",
+        subtitle_name: str | None = None,
+        subtitle_path: str | None = None,
+        tmdb_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """
         fmt: 'ass' | 'srt' | 'project'
@@ -1892,23 +1971,35 @@ class DesktopBridgeApi:
         if not STATE.window:
             return {"ok": False}
 
-        suffix_label = _resolve_export_lang_suffix(lang_mode, subtitles, load_settings())
-
-        stem = STATE.video_path.stem if STATE.video_path else default_stem
-        default_dir = str(STATE.video_path.parent) if STATE.video_path else os.path.expanduser("~")
+        settings = load_settings()
+        eff_style = normalize_naming_style(
+            naming_style if naming_style is not None else settings.get("export_naming_style")
+        )
+        suffix_label = _resolve_export_lang_suffix(lang_mode, subtitles, settings, naming_style=eff_style)
+        sub_path = STATE.subtitle_path if subtitle_path is None else (subtitle_path or None)
+        sub_name = "" if subtitle_name is None else subtitle_name
+        stem, _ = resolve_export_stem(
+            custom_stem=custom_stem,
+            video_path=STATE.video_path,
+            subtitle_path=sub_path,
+            subtitle_name=sub_name,
+            tmdb_metadata=tmdb_metadata,
+            default_stem=default_stem,
+        )
+        default_dir = _resolve_default_export_dir(str(sub_path) if sub_path else None)
 
         if fmt == "ass":
             ext = ".ass"
             ftypes = ("ASS 特效双语字幕 (*.ass)", "所有文件 (*.*)")
-            suggested = f"{stem}.{suffix_label}.ass"
+            suggested = build_export_filename(stem, "ass", suffix_label, naming_style=eff_style)
         elif fmt == "srt":
             ext = ".srt"
             ftypes = ("SRT 通用字幕 (*.srt)", "所有文件 (*.*)")
-            suggested = f"{stem}.{suffix_label}.srt"
+            suggested = build_export_filename(stem, "srt", suffix_label, naming_style=eff_style)
         else:
             ext = ".ebsub.json"
             ftypes = ("EasySub 项目工程 (*.json)", "所有文件 (*.*)")
-            suggested = f"{stem}.ebsub.json"
+            suggested = build_export_filename(stem, "project", "", naming_style=eff_style)
 
         save_target = STATE.window.create_file_dialog(
             DIALOG_SAVE,
@@ -1940,6 +2031,7 @@ class DesktopBridgeApi:
                 out_path.write_text(
                     json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
                 )
+            STATE.last_export_dir = out_path.parent
             return {"ok": True, "saved_path": str(out_path)}
         except Exception as exc:
             return {"ok": False, "error": f"导出保存失败: {exc}"}
@@ -1970,9 +2062,14 @@ class DesktopBridgeApi:
         style: dict[str, Any],
         resolution: str = "1080p",
         fps: str = "23.976",
-        default_stem: str = "双语字幕",
+        default_stem: str = "",
         ink: list[Any] | None = None,
         renderer: str = "libass",
+        naming_style: str | None = None,
+        custom_stem: str = "",
+        subtitle_name: str | None = None,
+        subtitle_path: str | None = None,
+        tmdb_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Export current editor subtitles + style directly into a Blu-ray PGS .sup file."""
         if not STATE.window:
@@ -1985,12 +2082,27 @@ class DesktopBridgeApi:
             (lang_mode != "en_only" and row.get("zh")) or (lang_mode != "zh_only" and row.get("en"))
         ) for row in subtitles):
             return {"ok": False, "error": "跟随标注的动态位置请使用 ASS 导出"}
-        dll = load_settings().get("sup_vsfiltermod_dll") if renderer == "vsfiltermod" else None
+        settings = load_settings()
+        dll = settings.get("sup_vsfiltermod_dll") if renderer == "vsfiltermod" else None
 
-        suffix_label = _resolve_export_lang_suffix(lang_mode, subtitles, load_settings())
-        stem = STATE.video_path.stem if STATE.video_path else default_stem
-        default_dir = str(STATE.video_path.parent) if STATE.video_path else os.path.expanduser("~")
-        suggested = f"{stem}.{suffix_label}.{resolution}.sup"
+        eff_style = normalize_naming_style(
+            naming_style if naming_style is not None else settings.get("export_naming_style")
+        )
+        suffix_label = _resolve_export_lang_suffix(lang_mode, subtitles, settings, naming_style=eff_style)
+        sub_path = STATE.subtitle_path if subtitle_path is None else (subtitle_path or None)
+        sub_name = "" if subtitle_name is None else subtitle_name
+        stem, _ = resolve_export_stem(
+            custom_stem=custom_stem,
+            video_path=STATE.video_path,
+            subtitle_path=sub_path,
+            subtitle_name=sub_name,
+            tmdb_metadata=tmdb_metadata,
+            default_stem=default_stem,
+        )
+        default_dir = _resolve_default_export_dir(str(sub_path) if sub_path else None)
+        suggested = build_export_filename(
+            stem, "sup", suffix_label, naming_style=eff_style, resolution=resolution
+        )
 
         save_target = STATE.window.create_file_dialog(
             DIALOG_SAVE,
@@ -2004,6 +2116,7 @@ class DesktopBridgeApi:
         out_path = Path(save_target if isinstance(save_target, str) else save_target[0])
         if out_path.suffix.lower() != ".sup":
             out_path = Path(str(out_path) + ".sup")
+        STATE.last_export_dir = out_path.parent
         if not STATE.try_start_task("正在启动蓝光 PGS (.sup) 图形字幕压制引擎…", 2):
             return {"ok": False, "error": "后台已有任务正在运行中，请稍候…"}
 

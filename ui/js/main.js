@@ -120,6 +120,7 @@ function offerDraft(meta) {
       replaceCues(draft.subtitles, "恢复草稿", {
         includeStyle: hasStyle,
         sourceName: draft.subtitle_file_name || "",
+        sourcePath: draft.subtitle_path || "",
         assOriginalStyle: draft.ass_original_style ?? null,
       });
     } else if (hasStyle) {
@@ -138,6 +139,7 @@ function startAutosave() {
     const res = await callQuiet("save_autosave_draft", {
       video_name: state.videoName,
       subtitle_file_name: state.subtitleFileName,
+      subtitle_path: state.subtitlePath,
       style: state.style,
       ass_original_style: state.assOriginalStyle,
       subtitles: state.subtitles,

@@ -11,6 +11,7 @@ from pathlib import Path
 from threading import Event
 from typing import Any
 
+from core.export_naming import build_season_output_stems
 from core.subtitles import detect_foreign_track_lang, export_srt, load_subtitle_file
 from core.tmdb import parse_media_name
 
@@ -164,11 +165,17 @@ def translate_season(
         )
 
     try:
-        for index, item in enumerate(files):
+        output_stems = build_season_output_stems([Path(item["path"]) for item in files])
+        for index, (item, clean_stem) in enumerate(zip(files, output_stems)):
             if stop.is_set():
                 break
             path = Path(item["path"])
-            dest = output_dir / f"{path.stem}.双语.srt"
+            dest = output_dir / f"{clean_stem}.双语.srt"
+            try:
+                if dest.resolve() == path.resolve():
+                    dest = output_dir / f"{path.stem}.双语.srt"
+            except OSError:
+                pass
             row = {"path": item["path"], "name": item["name"]}
             results.append(row)
 

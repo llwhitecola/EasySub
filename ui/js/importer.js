@@ -1,7 +1,7 @@
 /* Import dialog: open a file, merge a second file, pair rows in the table, paste text. */
 
 import { $$, byId } from "./util.js";
-import { jobMark, ownCues, replaceCues } from "./store.js";
+import { jobMark, ownCues, replaceCues, state } from "./store.js";
 import { closeModal, openModal, toast, withBusy } from "./feedback.js";
 import { bindSeg } from "./controls.js";
 import { call } from "./bridge.js";
@@ -49,7 +49,10 @@ async function pickMerge(btn) {
     if (res.cancelled || !acceptReply(mark)) return;
     if (!res.ok) return res.error && toast(res.error, { type: "error" });
     if (res.warning) toast(res.warning, { type: "error", ms: 10000 });
-    replaceCues(res.subtitles, "合并双语");
+    replaceCues(res.subtitles, "合并双语", state.subtitleFileName ? {} : {
+      sourceName: res.file_name || "",
+      sourcePath: res.file_path || "",
+    });
     closeModal("modalImport");
     const detail = res.matched_count !== undefined ? `：配对 ${res.matched_count} 组，单独保留 ${res.unmatched_secondary || 0} 句` : "";
     toast(`合并完成，共 ${res.count} 句${detail}`, { type: "success", action: undoAction() });
@@ -100,6 +103,7 @@ async function importPaste(btn) {
     if (!res.subtitles?.length) return toast("没有识别到台词");
     replaceCues(res.subtitles, "粘贴台词", {
       sourceName: merge ? undefined : "",
+      sourcePath: merge ? undefined : "",
       assOriginalStyle: merge ? undefined : null,
     });
     byId("txtPaste").value = "";

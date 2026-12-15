@@ -63,7 +63,7 @@ export async function loadVideo(path, { keepCues = false } = {}) {
   unplayable = false;
   state.mediaLoaded = true;
   state.videoName = res.video_name;
-  state.videoStem = res.video_stem || "双语字幕";
+  state.videoStem = res.video_stem || "";
   state.mediaDurationMs = Math.max(0, res.duration_ms || 0);
   attachMedia(res.media_url);
   if (!keepCues) clearDemo();
@@ -125,6 +125,7 @@ function replaceImportedCues(res, label) {
   if (res.warning) toast(res.warning, { type: "error", ms: 10000 });
   replaceCues(res.subtitles, label, {
     sourceName: res.file_name || "",
+    sourcePath: res.file_path || "",
     includeStyle: Boolean(res.style),
     assOriginalStyle: res.ass_original_style ?? null,
   });

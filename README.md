@@ -114,6 +114,7 @@ EasySub Studio 的原创代码及官方发布的可执行程序**仅供非商业
 - **多源导入合并**：导入已有双语 `.srt` / `.ass` / `.vtt` 自动拆分中英两栏；两份独立单语字幕按时间轴重叠智能对齐合并；支持粘贴纯文本一键成轴。
 
 ### 💿 专业 `.ASS` / `.SRT` 导出 & 蓝光 `.SUP` (PGS) 压制
+- **智能导出命名与多规范后缀**：自动按「影片 > 字幕/工程（自动剥离 `.eng` / `.中英双语` 等旧标签）> TMDB 季集片名 > 日期兜底」识别主名并跟随源文件目录，导出与 SUP 弹窗内可实时修改主名、预览完整文件名，并内置「中文标签」「字幕组缩写（`.chs&eng`）」「媒体库规范（`.zh-CN` / Plex / Infuse / Emby）」「与片名同名（无后缀）」4 种风格自动记忆。
 - **标准 `.ASS` 导出**：`1920×1080` 标准脚本，长句多行绝不发生中英文重叠。
 - **蓝光原盘 `.SUP` (PGS) 图形字幕引擎**：支持 `1080p` / `4K UHD` / `720p`、`23.976`–`59.94 fps`、顶部注释 + 底部双语双窗口偶数对齐 PGS 编码；采用 **`libimagequant` 感知调色板量化**与**全范围 RGB → BT.709 单次转换**（纯白/纯黑描边不发灰、抗锯齿与渐变细腻），并支持本地 `.ass` 整季批量直转 `.sup`，让芝杜、Infuse、Plex、Jellyfin 与蓝光碟机**无需安装字体即可 100% 还原特效**。
 
@@ -155,21 +156,21 @@ EasySub Studio 的原创代码及官方发布的可执行程序**仅供非商业
 
 ```bash
 pip install -r requirements-build.txt
-python tools/build_exe.py 1.9.31
-python tools/smoke_test.py dist/EasySubStudio-v1.9.31.exe
+python tools/build_exe.py 1.9.32
+python tools/smoke_test.py dist/EasySubStudio-v1.9.32.exe
 ```
 
 > `smoke_test.py` 会自动拉起刚编好的 exe 检查窗口就绪、版本号、后端模板、内置字体、字幕处理与正常退出，所有测试数据均写入临时目录。
 
 ### 触发 GitHub Actions 自动发版
 
-1. 在 `release-notes/` 下新增对应版本的更新说明（如 `release-notes/v1.9.31.md`，首行 `# 标题` 作为 Release 标题，下载说明与 SHA-256 会自动附带）。
+1. 在 `release-notes/` 下新增对应版本的更新说明（如 `release-notes/v1.9.32.md`，首行 `# 标题` 作为 Release 标题，下载说明与 SHA-256 会自动附带）。
 2. 提交到 `main` 并推送版本标签：
    ```bash
-   git tag v1.9.31
-   git push origin v1.9.31
+   git tag v1.9.32
+   git push origin v1.9.32
    ```
-   GitHub Actions 会自动在 Windows Runner 上打包并执行烟雾测试，全部通过后自动创建 Release 并上传 `.exe`；带后缀的标签（如 `v1.9.31-beta1`）会自动标记为 Pre-release。
+   GitHub Actions 会自动在 Windows Runner 上打包并执行烟雾测试，全部通过后自动创建 Release 并上传 `.exe`；带后缀的标签（如 `v1.9.32-beta1`）会自动标记为 Pre-release。
 3. 如需先演练，可将分支推送至 `ci/*`：执行完整构建与草稿发布核对，随后自动删除草稿。
 
 ---
@@ -180,6 +181,7 @@ python tools/smoke_test.py dist/EasySubStudio-v1.9.31.exe
 ### 目录结构
 - `app.py`：桌面端窗口容器（`pywebview` Edge WebView2）、后台预热、本地 `Range` 视频流服务与原生文件对话框桥接
 - `core/subtitles.py`：SRT/ASS/VTT/TXT 解析、中英拆分、增强双语合轴、标点清洗、智能拆句、平衡折行、6 套字幕组预设与 ASS/SRT 导出引擎
+- `core/export_naming.py`：智能导出文件名解析、旧语言/导出标签剥离与多播放器命名风格引擎
 - `core/lyrics_fx.py`：歌词特效工坊后端引擎（`\1vc` 四角渐变与节奏 `\t()` 动效标签生成）
 - `core/media_ai.py`：FFmpeg 声波峰值提取、离线 Faster-Whisper 语音识别、专有名词锁定与多引擎双语翻译服务
 - `core/motion.py`：视频目标动态追踪与跟随标注轨迹插值
@@ -194,6 +196,7 @@ python tools/smoke_test.py dist/EasySubStudio-v1.9.31.exe
 
 ### 本地回归检查
 ```bash
+python tools/check_export_naming.py      # 智能导出命名、标签清洗、多播放器后缀规范与桥接集成
 python tools/check_layout.py   # 字幕预设行距、折行与 ASS 导出校验
 python tools/check_split.py    # 长短句断点、双语对白对齐与时长保护
 python tools/check_review.py   # 导入导出、时间轴、翻译与媒体边界（需带 libass 的 FFmpeg）

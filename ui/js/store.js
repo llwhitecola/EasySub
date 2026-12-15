@@ -54,10 +54,11 @@ export const state = {
   hasRealVideo: false, // a <video> element is actually playing this file
   mediaLoaded: false, // a media file is loaded (even when it cannot be previewed)
   videoName: "",
-  videoStem: "双语字幕",
+  videoStem: "",
   mediaDurationMs: 0,
   mediaId: 0, // grows with every film that is actually opened
   subtitleFileName: "",
+  subtitlePath: "",
   durationMs: 18000,
   currentTimeMs: 1200,
   waveform: createDemoWaveform(),
@@ -261,6 +262,7 @@ export const capture = ({ includeStyle = false } = {}) =>
     sel: state.selectedIdx,
     demo: state.isDemo,
     sourceName: state.subtitleFileName,
+    sourcePath: state.subtitlePath,
     assOriginalStyle: state.assOriginalStyle,
     ...(includeStyle ? { style: state.style, presetId: state.activePresetId } : {}),
   });
@@ -285,7 +287,7 @@ function restore(data) {
   state.subtitles = data.demo && state.mediaLoaded ? [] : data.subs;
   state.isDemo = Boolean(data.demo && !state.mediaLoaded);
   state.assOriginalStyle = data.assOriginalStyle ?? null;
-  setSubtitleSource(data.sourceName || "");
+  setSubtitleSource(data.sourceName || "", data.sourcePath || "");
   state.selectedIdx = Math.max(0, Math.min(data.sel, state.subtitles.length - 1));
   if (data.style) {
     state.style = data.style;
@@ -343,14 +345,16 @@ const sameCue = (a, b) => ["zh", "en", "start_ms", "end_ms"].every((k) => a[k] =
 export const sameCues = (a, b) => a.length === b.length && a.every((c, i) => sameCue(c, b[i]));
 
 /** Replace all cues as one undoable step. */
-function setSubtitleSource(name) {
-  if (name === state.subtitleFileName) return;
+function setSubtitleSource(name, path = state.subtitlePath) {
+  const nextPath = name ? (path || "") : "";
+  if (name === state.subtitleFileName && nextPath === state.subtitlePath) return;
   state.subtitleFileName = name;
+  state.subtitlePath = nextPath;
   emit("subtitle-source", name);
 }
 
 export function replaceCues(list, label, {
-  select = 0, demo = false, sourceName = state.subtitleFileName, includeStyle = false, assOriginalStyle = state.assOriginalStyle,
+  select = 0, demo = false, sourceName = state.subtitleFileName, sourcePath = state.subtitlePath, includeStyle = false, assOriginalStyle = state.assOriginalStyle,
 } = {}) {
   const resetSourcePreset = assOriginalStyle !== state.assOriginalStyle && state.activePresetId === ASS_ORIGINAL_PRESET_ID;
   pushHistory(label, capture({ includeStyle: includeStyle || resetSourcePreset }));
@@ -358,7 +362,7 @@ export function replaceCues(list, label, {
   state.subtitles = normalizeCues(list);
   state.assOriginalStyle = assOriginalStyle;
   if (resetSourcePreset) state.activePresetId = "";
-  setSubtitleSource(sourceName);
+  setSubtitleSource(sourceName, sourcePath);
   state.selectedIdx = Math.max(0, Math.min(select, state.subtitles.length - 1));
   syncDuration();
   emit("cues", { bulk: true });

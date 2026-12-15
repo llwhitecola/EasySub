@@ -607,11 +607,31 @@
       <header class="sheet-head"><h2 id="ttlExport">导出字幕</h2><span class="head-note" id="exportCount"></span><button class="icon-btn modal-x" type="button" data-close aria-label="关闭"><svg class="i"><use href="#i-close"/></svg></button></header>
       <div class="sheet-body stack">
         <div class="seg seg-fill seg-tall" id="exportLang" role="radiogroup" aria-label="导出语言"><button type="button" role="radio" data-value="bilingual">双语字幕</button><button type="button" role="radio" data-value="zh_only">仅中文</button><button type="button" role="radio" data-value="en_only">仅外语</button></div>
+        <div class="export-name-box">
+          <div class="export-name-grid">
+            <label class="lbl">
+              <span class="lbl-row"><span>文件主名</span><em class="export-src" id="exportStemSource"></em></span>
+              <div class="export-stem-row">
+                <input class="field" id="exportStem" type="text" spellcheck="false" placeholder="自动使用影片或字幕文件名" />
+                <button class="btn btn-sm" type="button" id="btnExportStemReset" hidden title="恢复自动识别的文件名">重置</button>
+              </div>
+            </label>
+            <label class="lbl">
+              <span>后缀风格</span>
+              <select class="field" id="exportNamingStyle">
+                <option value="cn_label">中文标签（.中英双语）</option>
+                <option value="chs_eng">字幕组缩写（.chs&amp;eng）</option>
+                <option value="media_iso">媒体库规范（.zh-CN）</option>
+                <option value="none">与片名同名（无后缀）</option>
+              </select>
+            </label>
+          </div>
+        </div>
         <div class="outs">
-          <button class="out" type="button" id="expAss" data-autofocus><span class="out-ext num">ASS</span><span class="out-txt"><b>特效字幕 <em class="exp-lang">双语</em></b><small>保留字体、字宽、颜色、描边和柔边。PotPlayer、VLC、MPV 都能正常显示。</small></span><svg class="i"><use href="#i-export"/></svg></button>
-          <button class="out" type="button" id="expSup"><span class="out-ext num">SUP</span><span class="out-txt"><b>蓝光图形字幕</b><small>把样式压成图像，播放设备不装字体也完全一致。芝杜、Infuse、Plex、蓝光机适用。</small></span><svg class="i"><use href="#i-disc"/></svg></button>
-          <button class="out" type="button" id="expSrt"><span class="out-ext num">SRT</span><span class="out-txt"><b>通用字幕 <em class="exp-lang">双语</em></b><small>纯文本时间轴，兼容电视、手机和视频平台上传。</small></span><svg class="i"><use href="#i-export"/></svg></button>
-          <button class="out" type="button" id="expProject"><span class="out-ext num">JSON</span><span class="out-txt"><b>工程文件</b><small>字幕和样式一起保存，下次从“导入”打开继续编辑。</small></span><svg class="i"><use href="#i-disk"/></svg></button>
+          <button class="out" type="button" id="expAss" data-autofocus><span class="out-ext num">ASS</span><span class="out-txt"><b>特效字幕 <em class="exp-lang">双语</em></b><small>保留字体、字宽、颜色、描边和柔边。PotPlayer、VLC、MPV 都能正常显示。</small><span class="out-file" id="expAssName"></span></span><svg class="i"><use href="#i-export"/></svg></button>
+          <button class="out" type="button" id="expSup"><span class="out-ext num">SUP</span><span class="out-txt"><b>蓝光图形字幕</b><small>把样式压成图像，播放设备不装字体也完全一致。芝杜、Infuse、Plex、蓝光机适用。</small><span class="out-file" id="expSupName"></span></span><svg class="i"><use href="#i-disc"/></svg></button>
+          <button class="out" type="button" id="expSrt"><span class="out-ext num">SRT</span><span class="out-txt"><b>通用字幕 <em class="exp-lang">双语</em></b><small>纯文本时间轴，兼容电视、手机和视频平台上传。</small><span class="out-file" id="expSrtName"></span></span><svg class="i"><use href="#i-export"/></svg></button>
+          <button class="out" type="button" id="expProject"><span class="out-ext num">JSON</span><span class="out-txt"><b>工程文件</b><small>字幕和样式一起保存，下次从“导入”打开继续编辑。</small><span class="out-file" id="expProjectName"></span></span><svg class="i"><use href="#i-disk"/></svg></button>
         </div>
       </div>
     </div>
@@ -636,6 +656,27 @@
             <button class="btn" type="button" id="btnSupPlugin">选择 VSFilterMod.dll</button>
             <p class="hint" id="supPluginPath" style="overflow-wrap:anywhere" aria-live="polite"></p>
             <p class="hint">请使用支持 AviSynth 输入的 FFmpeg。FFmpeg、AviSynth+ 与插件须使用相同位数，建议使用 64 位。</p>
+          </div>
+          <div class="export-name-box">
+            <div class="export-name-grid">
+              <label class="lbl">
+                <span class="lbl-row"><span>文件主名</span><em class="export-src" id="supStemSource"></em></span>
+                <div class="export-stem-row">
+                  <input class="field" id="supStem" type="text" spellcheck="false" placeholder="自动使用影片或字幕文件名" />
+                  <button class="btn btn-sm" type="button" id="btnSupStemReset" hidden title="恢复自动识别的文件名">重置</button>
+                </div>
+              </label>
+              <label class="lbl">
+                <span>后缀风格</span>
+                <select class="field" id="supNamingStyle">
+                  <option value="cn_label">中文标签（.中英双语）</option>
+                  <option value="chs_eng">字幕组缩写（.chs&amp;eng）</option>
+                  <option value="media_iso">媒体库规范（.zh-CN）</option>
+                  <option value="none">与片名同名（无后缀）</option>
+                </select>
+              </label>
+            </div>
+            <p class="export-sup-preview"><span>将保存为</span><span class="out-file" id="supFilePreview"></span></p>
           </div>
           <div class="duo">
             <button class="duo-card" type="button" id="btnSupCurrent" data-autofocus><svg class="i"><use href="#i-film"/></svg><b>压制当前字幕</b><small>用样式面板里的设置渲染 <em class="num" id="supCurrentCount"></em></small></button>
