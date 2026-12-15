@@ -887,6 +887,209 @@ class TranslationMemoryTests(unittest.TestCase):
         self.assertIn('<details class="tm-section" id="tmSection">', html)  # collapsed by default (no open attr)
         mem_js = (ROOT / "ui" / "js" / "memory.js").read_text(encoding="utf-8")
         self.assertNotIn("innerHTML", mem_js)  # strict safe text rendering
+        self.assertNotIn("window.prompt", mem_js)  # never use browser prompt in pywebview
+
+    # 12. Regression tests for debug fixes
+    def test_12_manual_terms_without_bilingual_cross_title_pair_and_string_evidence_ids(self):
+        # 12a. Manual confirmed terms MUST work even when library has 0 bilingual pairs
+        with TranslationMemoryStore(self.db_path) as store:
+            m_manual = store.create_memory("ManualOnly S01", series_title="ManualOnly.S01E01.1080p.WEB-DL.mkv")
+            self.assertEqual(m_manual["series_title"], "ManualOnly")
+            store.upsert_term(m_manual["id"], source_term="Lumon", target_term="卢蒙", status="confirmed")
+            sess = MemorySession(store, m_manual["id"], direction="en_to_zh", src_lang="en", to_lang="zh-CN")
+            payload, confirmed = sess.retrieve_for_batch({"0": "Welcome to Lumon Industries."})
+            self.assertEqual(confirmed, [("Lumon", "卢蒙")])
+            self.assertEqual(payload["confirmed_terms"], {"Lumon": "卢蒙"})
+
+            # 12b. Cross-language-titled separate files (EN title + ZH title) auto-pair by (season, episode)
+            en_f = self.root / "Severance.S01E01.1080p.en.srt"
+            zh_f = self.root / "人生切割术.S01E01.chs.srt"
+            en_f.write_text(
+                _srt_block(1, 2, 5, "Welcome to Lumon.")
+                + _srt_block(2, 6, 9, "Find Mark on the severed floor."),
+                encoding="utf-8",
+            )
+            zh_f.write_text(
+                _srt_block(1, 2, 5, "欢迎来到卢蒙")
+                + _srt_block(2, 6, 9, "去分离层找马克"),
+                encoding="utf-8",
+            )
+            m_pair = store.create_memory("人生切割术 · 第一季", series_title="Severance")
+            plan = store.plan_import_files(m_pair["id"], [str(en_f), str(zh_f)])
+            self.assertEqual(len(plan["items"]), 1)
+            self.assertEqual(plan["items"][0]["mode"], "paired")
+            self.assertEqual(plan["items"][0]["action"], "import")
+            res = store.import_planned_items(m_pair["id"], plan["items"])
+            self.assertEqual(res["added_active"], 2)
+
+            # 12c. LLM returning numeric string evidence_ids (e.g. ["1"]) MUST be accepted!
+            ex_ids = [ex["id"] for ex in store.get_memory_detail(m_pair["id"])["examples"]]
+
+            def string_id_ai(client, *, messages, **kwargs):
+                return json.dumps({
+                    "terms": [
+                        {"source": "Lumon", "target": "卢蒙", "evidence_ids": [str(ex_ids[0])]},
+                        {"source": "Mark", "target": "马克", "evidence_ids": [str(ex_ids[1])]},
+                    ],
+                }, ensure_ascii=False)
+
+            with patch.object(ai, "_post_chat_completion", side_effect=string_id_ai):
+                an = store.analyze_memory_with_llm(m_pair["id"], self._base_llm_cfg())
+            self.assertEqual(an["saved_terms"], 2)
+
+            # 12d. Dual-track ASS with slightly shifted timestamps still preserves speaker Name
+            ass_dual = self.root / "DualTrack.S01E01.ass"
+            ass_dual.write_text(
+                "[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n"
+                "[V4+ Styles]\nFormat: Name, Fontname, Fontsize\nStyle: Default,Arial,48\n"
+                "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+                "Dialogue: 0,0:00:05.00,0:00:08.00,Default,Helly,0,0,0,,I want to leave.\n"
+                "Dialogue: 0,0:00:05.10,0:00:08.15,Default,Default,0,0,0,,我想离开这里\n",
+                encoding="utf-8",
+            )
+            p_ass = store.plan_import_files(m_pair["id"], [str(ass_dual)])
+            store.import_planned_items(m_pair["id"], p_ass["items"])
+            detail = store.get_memory_detail(m_pair["id"])
+            helly_rows = [e for e in detail["examples"] if "leave" in e["foreign_text"]]
+            self.assertEqual(len(helly_rows), 1)
+            self.assertEqual(helly_rows[0]["speaker"], "Helly")
+
+    # 13. Regression tests for exact series matching, review glossary isolation, and DB error fallback
+    def test_13_dark_vs_dark_matter_review_isolation_and_db_retrieval_error_fallback(self):
+        with TranslationMemoryStore(self.db_path) as store:
+            # 13a. "Dark" MUST match "Dark.S02E01.srt" and MUST NOT match "Dark.Matter.S01E01.srt"
+            m_dark = store.create_memory("Dark · 第一季", series_title="Dark")
+            self.assertTrue(store.check_series_compatibility(m_dark["id"], media_name="Dark.S02E01.srt")["compatible"])
+            dm_check = store.check_series_compatibility(m_dark["id"], media_name="Dark.Matter.S01E01.srt")
+            self.assertFalse(dm_check["compatible"])
+            self.assertEqual(dm_check["reason"], "title_mismatch")
+
+            # 13b. Empty library with manually confirmed term works in full translate_subtitles
+            store.upsert_term(m_dark["id"], source_term="Jonas", target_term="约拿", status="confirmed")
+            dark_id = m_dark["id"]
+
+        # 13c. use_in_review=False must strip BOTH translation_memory_readonly AND memory-only confirmed terms from review!
+        seen_batch = []
+
+        def fake_post(client, *, messages, **kwargs):
+            data = json.loads(messages[1]["content"])
+            seen_batch.append(data)
+            if "review_lines" in data:
+                return json.dumps({k: None for k in data["review_lines"]}, ensure_ascii=False)
+            if "target" in data:
+                return json.dumps({"translation": "约拿去找玛莎"}, ensure_ascii=False)
+            return json.dumps({k: "约拿去找玛莎" for k in data["target_lines"]}, ensure_ascii=False)
+
+        cfg_no_rev = self._base_llm_cfg(dark_id, agent_mode=False, review_mode=True, glossary="Martha=玛莎")
+        cfg_no_rev["memory"]["use_in_review"] = False
+        with patch.object(ai, "_post_chat_completion", side_effect=fake_post):
+            out = ai.translate_subtitles([{"en": "Jonas looks for Martha."}], config=cfg_no_rev)
+        self.assertEqual(out[0]["zh"], "约拿去找玛莎")
+        self.assertEqual(len(seen_batch), 2)
+        # Translation pass gets BOTH manual Martha and memory Jonas
+        self.assertEqual(seen_batch[0]["锁定译名"], {"Martha": "玛莎", "Jonas": "约拿"})
+        # Review pass gets ONLY manual Martha, NOT memory Jonas, and NO translation_memory_readonly!
+        self.assertEqual(seen_batch[1]["锁定译名"], {"Martha": "玛莎"})
+        self.assertNotIn("translation_memory_readonly", seen_batch[1])
+
+        # Same isolation for translate_single_cue_with_context
+        seen_batch.clear()
+        with patch.object(ai, "_post_chat_completion", side_effect=fake_post):
+            single_out = ai.translate_single_cue_with_context([{"en": "Jonas looks for Martha."}], 0, config=cfg_no_rev)
+        self.assertEqual(single_out, "约拿去找玛莎")
+        self.assertEqual(seen_batch[0]["锁定译名"], {"Martha": "玛莎", "Jonas": "约拿"})
+        self.assertEqual(seen_batch[1]["锁定译名"], {"Martha": "玛莎"})
+        self.assertNotIn("translation_memory_readonly", seen_batch[1])
+
+        # 13d. Mid-translation SQLite retrieval error must NOT abort translation; degrades with memory_warning!
+        s1 = self.root / "Dark.S01E01.srt"
+        s1.write_text(_srt_block(1, 1, 3, "找到约拿\nFind Jonas."), encoding="utf-8")
+        with TranslationMemoryStore(self.db_path) as store:
+            store.import_planned_items(dark_id, store.plan_import_files(dark_id, [str(s1)])["items"])
+
+        seen_batch.clear()
+        cfg_err = self._base_llm_cfg(dark_id, agent_mode=False, review_mode=False)
+        stats = {}
+        with (
+            patch.object(MemorySession, "_ensure_fallback_postings", side_effect=sqlite3.DatabaseError("disk malformed")),
+            patch.object(ai, "_post_chat_completion", side_effect=fake_post),
+        ):
+            # Force FTS5 OperationalError so it hits the broken fallback -> must catch DatabaseError cleanly!
+            with patch.object(TranslationMemoryStore, "_probe_fts5", return_value=False):
+                out_err = ai.translate_subtitles([{"en": "Find Jonas now."}], config=cfg_err, stats=stats)
+        self.assertEqual(out_err[0]["zh"], "约拿去找玛莎")
+        self.assertEqual(stats["translated"], 1)
+        self.assertEqual(stats["missing"], 0)
+        self.assertIn("翻译记忆检索异常", stats.get("memory_warning", ""))
+
+    # 14. Regression tests for alias override, trimmed hit accuracy, tight budget, hyphenated titles & estimate guard
+    def test_14_alias_override_budget_hits_hyphen_title_and_estimate_guard(self):
+        with TranslationMemoryStore(self.db_path) as store:
+            # 14a. Hyphenated show title 'Spider-Man · 第一季' must NOT be truncated to 'Spider'
+            m_sp = store.create_memory("Spider-Man · 第一季")
+            self.assertEqual(m_sp["series_title"], "Spider-Man")
+            self.assertTrue(store.check_series_compatibility(m_sp["id"], media_name="Spider-Man.S02E01.srt")["compatible"])
+
+            # 14b. Alias matching & manual override on alias
+            store.upsert_term(
+                m_sp["id"], source_term="Joseph", target_term="乔",
+                aliases=["Jo"], status="confirmed",
+            )
+            # Duplicate term rename error returns friendly ValueError instead of sqlite3.IntegrityError
+            store.upsert_term(m_sp["id"], source_term="Mary", target_term="玛丽", status="confirmed")
+            mary_id = next(t["id"] for t in store.get_memory_detail(m_sp["id"])["terms"] if t["source_term"] == "Mary")
+            with self.assertRaisesRegex(ValueError, "已存在相同原文术语"):
+                store.upsert_term(m_sp["id"], source_term="Joseph", target_term="约瑟夫", term_id=mary_id)
+
+            # 14c. Tight budget trimming must NOT count trimmed suggested terms / relationships as hits
+            for i in range(6):
+                store.upsert_term(
+                    m_sp["id"], source_term=f"ExtraTerm{i}", target_term=f"扩展词条译名{i}",
+                    status="suggested", context_note="很长的语境说明用于触发预算裁剪",
+                )
+            store.upsert_relationship(
+                m_sp["id"], speaker="Jo", addressee="Mary", address_term="搭档",
+                relation="拍档", politeness="平称", status="confirmed",
+            )
+            store.update_memory(m_sp["id"], {"style_summary": "风格摘要：" + "简洁利落 " * 30})
+            sp_id = m_sp["id"]
+
+            sess_tight = MemorySession(
+                store, sp_id, direction="en_to_zh", src_lang="en", to_lang="zh-CN",
+                config_overrides={"max_total_chars": 160},
+            )
+            src_blob = "Wait for Jo and " + " ".join(f"ExtraTerm{i}" for i in range(6))
+            payload_tight, conf_tight = sess_tight.retrieve_for_batch({"0": src_blob})
+            self.assertLessEqual(len(json.dumps(payload_tight, ensure_ascii=False)), 160)
+            self.assertEqual(conf_tight, [("Jo", "乔")])
+            # Only surviving items are counted in hits!
+            self.assertEqual(len(sess_tight.hit_term_keys), len(payload_tight.get("confirmed_terms", {})) + len(payload_tight.get("suggested_terms_reference", [])))
+            self.assertEqual(len(sess_tight.hit_relationship_ids), len(payload_tight.get("relationships_reference", [])))
+
+        # Alias works end-to-end in translate_subtitles AND respects manual override Jo=乔伊!
+        seen = []
+
+        def fake_post(client, *, messages, **kwargs):
+            data = json.loads(messages[1]["content"])
+            seen.append(data)
+            return json.dumps({k: "等乔" for k in data["target_lines"]}, ensure_ascii=False)
+
+        with patch.object(ai, "_post_chat_completion", side_effect=fake_post):
+            ai.translate_subtitles([{"en": "Wait for Jo."}], config=self._base_llm_cfg(sp_id, agent_mode=False))
+        self.assertEqual(seen[-1]["锁定译名"], {"Jo": "乔"})
+
+        with patch.object(ai, "_post_chat_completion", side_effect=fake_post):
+            ai.translate_subtitles([{"en": "Wait for Jo."}], config=self._base_llm_cfg(sp_id, agent_mode=False, glossary="Jo=乔伊"))
+        self.assertEqual(seen[-1]["锁定译名"], {"Jo": "乔伊"})
+        self.assertNotIn("Jo", (seen[-1].get("translation_memory_readonly") or {}).get("confirmed_terms", {}))
+
+        # 14d. estimate_memory_analysis rejects missing cloud API key upfront & does not write settings.json
+        est_no_key = self.api.estimate_memory_analysis(sp_id, {
+            "trans_provider": "llm", "llm_base": "https://api.deepseek.com/v1", "llm_key": "", "llm_model": "deepseek-chat",
+        })
+        self.assertFalse(est_no_key["ok"])
+        self.assertIn("API Key", est_no_key["error"])
+        self.assertFalse(app.SETTINGS_PATH.exists())
 
 
 if __name__ == "__main__":

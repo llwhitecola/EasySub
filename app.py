@@ -278,7 +278,7 @@ def _memory_summary(*runs: dict[str, Any]) -> str:
     examples = sum(int(r.get("memory_examples_hit") or 0) for r in runs)
     rels = sum(int(r.get("memory_relationships_hit") or 0) for r in runs)
     parts: list[str] = []
-    if name and not warning:
+    if name and (not warning or terms or examples or rels):
         hits = [f"术语 {terms} 条", f"相似例句 {examples} 条"]
         if rels:
             hits.append(f"称谓关系 {rels} 条")
@@ -1743,9 +1743,15 @@ class DesktopBridgeApi:
         return {"ok": True}
 
     def estimate_memory_analysis(self, memory_id: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
-        merged = save_settings(settings or {}) if settings else load_settings()
+        merged = load_settings()
+        if isinstance(settings, dict):
+            merged.update({k: v for k, v in settings.items() if k not in _SECRET_FIELDS or v != _SAVED_SECRET})
         trans_cfg = _build_trans_cfg(merged)
         try:
+            if trans_cfg.get("provider") == "llm":
+                from core.media_ai import _llm_settings
+
+                _llm_settings(trans_cfg)
             with _open_memory_store() as store:
                 est = store.estimate_memory_analysis(memory_id, trans_cfg)
                 return {"ok": True, **est}

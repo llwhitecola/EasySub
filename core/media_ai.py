@@ -1870,10 +1870,16 @@ def translate_single_cue_with_context(
                     )
                     if out:
                         if cfg.get("review_mode") is True:
+                            use_mem_in_review = bool(
+                                mem_session is not None and mem_session.active and mem_session.use_in_review
+                            )
                             revisions = _review_translations(
                                 client, context_rows, {row_idx: out}, {row_idx: src_txt},
-                                cfg=cfg, to_lang=to_lang, persona=persona, glossary=glossary_pairs, stats=stats,
-                                memory_session=mem_session, manual_glossary_keys=manual_keys,
+                                cfg=cfg, to_lang=to_lang, persona=persona,
+                                glossary=glossary_pairs if use_mem_in_review else manual_pairs,
+                                stats=stats,
+                                memory_session=mem_session if use_mem_in_review else None,
+                                manual_glossary_keys=manual_keys,
                             )
                             if mem_session is not None and stats is not None:
                                 stats.update(mem_session.stats_summary())
@@ -1936,9 +1942,12 @@ def _translate_batch_llm(
                     mem_payload, mem_confirmed = memory_session.retrieve_for_batch(
                         cur_sources, manual_glossary_keys=manual_glossary_keys, record_hits=True,
                     )
+                    req_terms_cf = {k.casefold() for k in req_terms}
                     for ms, md in mem_confirmed:
-                        if ms.casefold() not in (manual_glossary_keys or set()) and ms not in req_terms:
+                        mk = ms.casefold()
+                        if mk not in (manual_glossary_keys or set()) and mk not in req_terms_cf:
                             req_terms[ms] = md
+                            req_terms_cf.add(mk)
                 prompt = sys_prompt + (_MEMORY_READONLY_PROMPT if mem_payload else "") + (_format_retry_hints(keys, failure_reasons) if retry else "")
                 payload: dict[str, Any] = {
                     "影片背景": story_context,
@@ -2229,6 +2238,12 @@ def translate_subtitles(
                 if mem_session is not None and mem_session.active
                 else []
             )
+            non_memory_locked = {
+                s.casefold(): (s, d)
+                for s, d in [*(inherited_glossary or []), *manual_terms]
+                if _term_in_text(s, script)
+            }
+            memory_term_keys = {s.casefold() for s, _ in mem_confirmed_script}
             # Precedence: user manual glossary > confirmed prior-season memory > current-season temporary glossary
             locked_terms = {
                 s.casefold(): (s, d)
@@ -2247,8 +2262,17 @@ def translate_subtitles(
                         progress("🧠 Agent 阶段 1/3：正在通读全片抽样语境并建立专有名词译名档案…", 14)
                     s1_mem_payload: dict[str, Any] = {}
                     if mem_session is not None and mem_session.active:
+                        n_src = len(source_texts)
+                        s1_count = min(48, n_src)
+                        if s1_count <= 1:
+                            s1_sample = source_texts
+                        else:
+                            s1_sample = [
+                                source_texts[i * (n_src - 1) // (s1_count - 1)]
+                                for i in range(s1_count)
+                            ]
                         s1_mem_payload, _ = mem_session.retrieve_for_batch(
-                            {"script": "\n".join(source_texts[:60])},
+                            {"script": "\n".join(s1_sample)},
                             manual_glossary_keys=manual_keys,
                             for_stage1=True,
                             record_hits=False,
@@ -2388,10 +2412,24 @@ def translate_subtitles(
                             raise TranslationServiceError(service_error)
                         break
                 if drafts and not service_error:
+                    use_mem_in_review = bool(
+                        mem_session is not None and mem_session.active and mem_session.use_in_review
+                    )
+                    if use_mem_in_review:
+                        review_glossary = active_glossary
+                    else:
+                        rev_map = {
+                            s.casefold(): (s, d)
+                            for s, d in active_glossary
+                            if s.casefold() not in memory_term_keys
+                        }
+                        rev_map.update(non_memory_locked)
+                        review_glossary = sorted(rev_map.values(), key=lambda x: len(x[0]), reverse=True)
                     revisions = _review_translations(
                         client, updated, drafts, source_by_row, cfg=cfg, to_lang=to_lang, persona=persona_prompt,
-                        glossary=active_glossary, stats=stats, brief=discovered_brief, progress=progress,
-                        memory_session=mem_session, manual_glossary_keys=manual_keys,
+                        glossary=review_glossary, stats=stats, brief=discovered_brief, progress=progress,
+                        memory_session=mem_session if use_mem_in_review else None,
+                        manual_glossary_keys=manual_keys,
                     )
                     for row_idx, revision in revisions.items():
                         updated[row_idx][dst_field] = revision

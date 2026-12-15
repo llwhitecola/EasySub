@@ -9,6 +9,7 @@ import { followTask, taskRunning } from "./tasks.js";
 import { currentTmdbMetadata } from "./tmdb.js";
 
 let memories = [];
+let memoriesHydrated = false;
 let activeTab = "libraries";
 let modalMemoryId = "";
 let importPlan = null; // { memory_id, items, errors, mono_zh_options, mono_foreign_options }
@@ -66,7 +67,8 @@ function renderSelectOptions(selectEl, selectedId, includeBlank = false) {
 export function setMemories(list) {
   memories = Array.isArray(list) ? list : [];
   const sel = byId("aiMemoryId");
-  const want = sel?.value || state.settings?.trans_memory_id || "";
+  const want = memoriesHydrated ? (sel?.value || "") : (sel?.value || state.settings?.trans_memory_id || "");
+  memoriesHydrated = true;
   renderSelectOptions(sel, want, true);
   if (!modalMemoryId || !findMemory(modalMemoryId)) {
     modalMemoryId = sel?.value || memories[0]?.id || "";
@@ -201,7 +203,7 @@ function renderLibraryList() {
     const isCurrent = m.id === activeId;
     const tmdbTag = m.tmdb_id ? `TMDB #${m.tmdb_id}` : (m.series_title ? `剧名：${m.series_title}` : "未绑定剧集");
     const modeMap = { bilingual: "双语", zh_only: "纯中文风格", foreign_only: "纯外语", mixed: "混合" };
-    return h("div", { class: "tm-row" },
+    const row = h("div", { class: "tm-row" },
       h("div", { class: "tm-row-top" },
         h("div", { class: "tm-row-main" },
           h("strong", {}, m.name),
@@ -213,19 +215,21 @@ function renderLibraryList() {
           !isCurrent && h("button", { class: "btn btn-sm", type: "button", onclick: () => selectMemoryForTask(m.id) }, "设为当前"),
           h("button", { class: "btn btn-sm", type: "button", onclick: () => { modalMemoryId = m.id; byId("tmModalSelect").value = m.id; setModalTab("import"); } }, "导入字幕"),
           h("button", { class: "btn btn-sm", type: "button", onclick: () => { modalMemoryId = m.id; byId("tmModalSelect").value = m.id; setModalTab("terms"); } }, "查看结果"),
-          h("button", { class: "btn btn-sm", type: "button", onclick: () => renameMemoryPrompt(m) }, "重命名"),
+          h("button", { class: "btn btn-sm", type: "button", onclick: () => openInlineRename(row, m) }, "重命名"),
           h("button", { class: "btn btn-sm", type: "button", onclick: () => bindMemoryToCurrentShow(m) }, "绑定当前剧"),
           h("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: () => deleteMemoryConfirm(m) }, "删除"),
         ),
       ),
       h("small", { class: "hint" }, formatStatsLine(m)),
     );
+    return row;
   }));
 }
 
 function selectMemoryForTask(memoryId) {
   const sel = byId("aiMemoryId");
   if (sel) sel.value = memoryId;
+  if (state.settings) state.settings.trans_memory_id = memoryId;
   modalMemoryId = memoryId;
   manualSeriesOverride = false;
   renderSelectOptions(byId("tmModalSelect"), modalMemoryId, false);
@@ -234,16 +238,53 @@ function selectMemoryForTask(memoryId) {
   renderLibraryList();
 }
 
-async function renameMemoryPrompt(mem) {
-  const next = window.prompt("输入新的记忆库名称：", mem.name);
-  if (next === null) return;
-  const trimmed = next.trim();
-  if (!trimmed || trimmed === mem.name) return;
-  const res = await call("update_translation_memory", mem.id, { name: trimmed });
-  if (!res.ok) return toast(res.error || "重命名失败", { type: "error" });
-  setMemories(res.memories);
-  renderLibraryList();
-  toast("记忆库已重命名", { type: "success" });
+function mountInlineEditor(row, { initialValue, placeholder, onSave }) {
+  const existing = $(".tm-inline-edit", row);
+  if (existing) {
+    $("input", existing)?.focus();
+    return;
+  }
+  const input = h("input", { class: "field field-sm", type: "text", value: initialValue, placeholder });
+  const close = () => box.remove();
+  const commit = async () => {
+    const val = input.value.trim();
+    if (!val) return toast("内容不能为空", { type: "error" });
+    if (val === initialValue) return close();
+    await onSave(val);
+    close();
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commit();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+    }
+  });
+  const box = h("div", { class: "tm-inline-edit" },
+    input,
+    h("button", { class: "btn btn-primary btn-sm", type: "button", onclick: commit }, "保存"),
+    h("button", { class: "btn btn-ghost btn-sm", type: "button", onclick: close }, "取消"),
+  );
+  row.append(box);
+  input.focus();
+  input.select();
+}
+
+function openInlineRename(row, mem) {
+  mountInlineEditor(row, {
+    initialValue: mem.name,
+    placeholder: "输入新的记忆库名称",
+    onSave: async (trimmed) => {
+      const res = await call("update_translation_memory", mem.id, { name: trimmed });
+      if (!res.ok) return toast(res.error || "重命名失败", { type: "error" });
+      setMemories(res.memories);
+      renderLibraryList();
+      toast("记忆库已重命名", { type: "success" });
+    },
+  });
 }
 
 async function bindMemoryToCurrentShow(mem) {
@@ -355,12 +396,19 @@ function renderImportPlan() {
 
   for (const item of importPlan.items || []) {
     const title = item.mode === "paired" ? `${item.foreign_name} + ${item.zh_name}` : item.name;
+    const statusPill = h(
+      "span",
+      { class: `tm-pill ${item.warning ? "warn" : "ok"}` },
+      item.duplicate ? "重复跳过" : (item.action === "import" ? "待导入" : "跳过"),
+    );
     const chk = h("input", {
       type: "checkbox",
       checked: item.action === "import",
       disabled: item.duplicate,
       onchange: (e) => {
         item.action = e.target.checked ? "import" : "skip";
+        if (item.ambiguous && item.mode === "paired") item.force_misaligned = e.target.checked;
+        statusPill.textContent = e.target.checked ? (item.force_misaligned ? "强制导入" : "待导入") : "跳过";
         updateImportSummary();
       },
     });
@@ -376,7 +424,7 @@ function renderImportPlan() {
     rows.push(h("div", { class: "tm-row" },
       h("div", { class: "tm-row-top" },
         h("label", { class: "tm-chk" }, chk, h("strong", {}, title)),
-        h("span", { class: `tm-pill ${item.warning ? "warn" : "ok"}` }, item.duplicate ? "重复跳过" : (item.action === "import" ? "待导入" : "跳过")),
+        statusPill,
       ),
       h("small", { class: "hint" }, detailParts.filter(Boolean).join(" · ")),
       item.warning && h("small", { class: "tm-ev" }, item.warning),
@@ -486,7 +534,7 @@ export async function triggerAiAnalysis(targetMemoryId = "") {
   if (!res.ok) return toast(res.error || "无法启动 AI 分析", { type: "error" });
 
   modalMemoryId = memId;
-  openMemoryModal("terms", memId);
+  await openMemoryModal("terms", memId);
   followTask({
     label: "TM",
     modal: "modalMemory",
@@ -567,7 +615,7 @@ function renderTerms(terms) {
         ),
         h("div", { class: "tm-row-acts" },
           t.status !== "confirmed" && h("button", { class: "btn btn-sm", type: "button", onclick: () => setTermStatus(t.id, "confirmed") }, "确认"),
-          h("button", { class: "btn btn-sm", type: "button", onclick: () => editTermPrompt(t) }, "编辑"),
+          h("button", { class: "btn btn-sm", type: "button", onclick: () => openInlineTermEdit(row, t) }, "编辑"),
           t.status !== "disabled"
             ? h("button", { class: "btn btn-sm", type: "button", onclick: () => setTermStatus(t.id, "disabled") }, "禁用")
             : h("button", { class: "btn btn-sm", type: "button", onclick: () => setTermStatus(t.id, "suggested") }, "恢复"),
@@ -602,13 +650,15 @@ async function setTermStatus(termId, status, targetTerm = null) {
   loadModalDetail();
 }
 
-async function editTermPrompt(t) {
-  const next = window.prompt(`修改「${t.source_term}」的推荐译名：`, t.target_term);
-  if (next === null) return;
-  const val = next.trim();
-  if (!val) return;
-  await setTermStatus(t.id, "confirmed", val);
-  toast("已保存并确认译名", { type: "success" });
+function openInlineTermEdit(row, t) {
+  mountInlineEditor(row, {
+    initialValue: t.target_term,
+    placeholder: `修改「${t.source_term}」的推荐译名`,
+    onSave: async (val) => {
+      await setTermStatus(t.id, "confirmed", val);
+      toast("已保存并确认译名", { type: "success" });
+    },
+  });
 }
 
 async function removeTerm(termId) {
@@ -801,6 +851,7 @@ export function initMemory(config = {}) {
   byId("aiMemoryId")?.addEventListener("change", () => {
     manualSeriesOverride = false;
     modalMemoryId = byId("aiMemoryId").value;
+    if (state.settings) state.settings.trans_memory_id = modalMemoryId;
     checkSeriesCompatibilityNow();
   });
   byId("tmModalSelect")?.addEventListener("change", () => {

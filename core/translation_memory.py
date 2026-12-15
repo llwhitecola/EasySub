@@ -169,6 +169,29 @@ _SPACE_FREE_SCRIPT_RE = re.compile(
 _TMDB_URL_ID_RE = re.compile(r"themoviedb\.org/(tv|movie)/(\d+)", re.IGNORECASE)
 
 
+def _coerce_evidence_id(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isdecimal() and s.isascii():
+            return int(s)
+    return None
+
+
+def _clean_series_title(raw: str) -> str:
+    text = (raw or "").strip()[:120]
+    if not text:
+        return ""
+    if re.search(r"\.(?:mkv|mp4|m4v|avi|mov|ts|webm|srt|ass|ssa|vtt|txt|json)$", text, re.I):
+        parsed = parse_media_name(text, filename=True)
+        if parsed.get("title"):
+            return str(parsed["title"]).strip()[:120]
+    return text
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -436,6 +459,36 @@ def _parse_reference_subtitle_file(path: Path) -> dict[str, Any]:
     else:
         raise ValueError(f"不支持的参考字幕格式：{path.suffix}")
 
+    skip_intervals = sorted(skip_times)
+    speaker_intervals = [(s, e, spk) for (s, e), spk in speakers.items()]
+
+    def _matches_skip(s_ms: int, e_ms: int) -> bool:
+        if (s_ms, e_ms) in skip_times:
+            return True
+        for ss, se in skip_intervals:
+            if se < s_ms - 300:
+                continue
+            if ss > e_ms + 300:
+                break
+            if (abs(ss - s_ms) <= 300 and abs(se - e_ms) <= 300) or _interval_iou(s_ms, e_ms, ss, se) >= 0.75:
+                return True
+        return False
+
+    def _lookup_speaker(s_ms: int, e_ms: int) -> str:
+        exact = speakers.get((s_ms, e_ms))
+        if exact:
+            return exact
+        best_iou = 0.0
+        best_spk = ""
+        for ss, se, spk in speaker_intervals:
+            if se < s_ms - 300 or ss > e_ms + 300:
+                continue
+            iou = _interval_iou(s_ms, e_ms, ss, se)
+            if iou >= 0.65 and iou > best_iou:
+                best_iou = iou
+                best_spk = spk
+        return best_spk
+
     cleaned_rows: list[dict[str, Any]] = []
     skipped_count = 0
     for row in rows:
@@ -444,7 +497,7 @@ def _parse_reference_subtitle_file(path: Path) -> dict[str, Any]:
             continue
         start_ms = int(row.get("start_ms", 0))
         end_ms = int(row.get("end_ms", start_ms + 1000))
-        if (start_ms, end_ms) in skip_times:
+        if _matches_skip(start_ms, end_ms):
             skipped_count += 1
             continue
         zh = clean_subtitle_tags(str(row.get("zh") or ""))
@@ -464,7 +517,7 @@ def _parse_reference_subtitle_file(path: Path) -> dict[str, Any]:
             skipped_count += 1
             continue
 
-        speaker = speakers.get((start_ms, end_ms), "")
+        speaker = _lookup_speaker(start_ms, end_ms)
         if not speaker:
             m_en = _INLINE_SPEAKER_RE.match(en)
             if m_en:
@@ -1182,9 +1235,9 @@ class TranslationMemoryStore:
         clean_name = (name or "").strip()[:120]
         if not clean_name:
             raise ValueError("请填写记忆库名称。")
-        s_title = (series_title or "").strip()[:120]
+        s_title = _clean_series_title(series_title)
         if not s_title:
-            s_title = re.split(r"[·•\-—|]", clean_name, maxsplit=1)[0].strip() or clean_name
+            s_title = re.split(r"(?:[·•—|]|\s+-\s+)", clean_name, maxsplit=1)[0].strip() or clean_name
         s_key = normalize_series_key(s_title)
         mem_id = f"tm_{uuid4().hex[:12]}"
         now = _now_iso()
@@ -1221,7 +1274,7 @@ class TranslationMemoryStore:
         name = str(updates.get("name", existing["name"])).strip()[:120]
         if not name:
             raise ValueError("记忆库名称不能为空。")
-        series_title = str(updates.get("series_title", existing["series_title"])).strip()[:120]
+        series_title = _clean_series_title(str(updates.get("series_title", existing["series_title"])))
         series_key = normalize_series_key(series_title or name)
         tmdb_id = existing["tmdb_id"]
         if "tmdb_id" in updates:
@@ -1315,7 +1368,7 @@ class TranslationMemoryStore:
         mem_key = mem.get("series_key") or normalize_series_key(mem.get("series_title") or mem.get("name") or "")
 
         if cur_key and mem_key:
-            if cur_key == mem_key or cur_key in mem_key or mem_key in cur_key:
+            if cur_key == mem_key:
                 return {"compatible": True, "reason": "title_match", "message": "", "memory": mem}
             return {
                 "compatible": False,
@@ -1466,87 +1519,112 @@ class TranslationMemoryStore:
             for_groups[group_key(f)].append(f)
 
         all_keys = list(dict.fromkeys([*zh_groups.keys(), *for_groups.keys()]))
+        unpaired_zh: list[dict[str, Any]] = []
+        unpaired_for: list[dict[str, Any]] = []
+
+        def _append_paired_item(zf: dict[str, Any], ff: dict[str, Any]) -> None:
+            align = _align_separate_subtitles(zf["rows"], ff["rows"])
+            pair_hash = hashlib.sha256(f"{ff['file_hash']}:{zf['file_hash']}".encode()).hexdigest()
+            is_dup = (ff["file_hash"], pair_hash) in existing_hashes
+            meta = ff["meta"] if ff["meta"]["episode"] is not None else zf["meta"]
+            items.append({
+                "item_id": uuid4().hex[:10],
+                "mode": "paired",
+                "action": "skip" if is_dup else ("review" if align["misaligned"] else "import"),
+                "duplicate": is_dup,
+                "episode_label": _format_episode_label(meta["season"], meta["episode"], ff["name"]),
+                "season_num": meta["season"],
+                "episode_num": meta["episode"],
+                "series_title": meta["title"],
+                "foreign_path": ff["path"],
+                "foreign_name": ff["name"],
+                "zh_path": zf["path"],
+                "zh_name": zf["name"],
+                "detected_foreign_lang": ff["detected_foreign_lang"],
+                "detected_zh_variant": zf["detected_zh_variant"] or "zh-CN",
+                "active_preview": align["active_count"],
+                "pending_preview": align["pending_count"],
+                "match_ratio": align["match_ratio"],
+                "median_delta_ms": align["median_delta_ms"],
+                "warning": align["reason"] if align["misaligned"] else ("已导入过完全相同的文件对，将自动跳过" if is_dup else ""),
+                "ambiguous": align["misaligned"],
+            })
+
+        def _append_mono_item(f: dict[str, Any], *, ambiguous: bool = False) -> None:
+            is_dup = (f["file_hash"], "") in existing_hashes
+            meta = f["meta"]
+            mono_note = (
+                "同一集存在多个单语候选文件，配对不明确，请手动配对或跳过"
+                if ambiguous
+                else (
+                    "纯中文字幕：仅学习中文措辞、节奏与标点风格，不会生成双语例句或外语专名映射"
+                    if f["role"] == "zh_only"
+                    else "纯外语字幕：仅记录原语对白样本，不会生成双语例句或中文译名映射"
+                )
+            )
+            items.append({
+                "item_id": uuid4().hex[:10],
+                "mode": f["role"],
+                "action": "skip" if (is_dup or ambiguous) else "import",
+                "duplicate": is_dup,
+                "episode_label": _format_episode_label(meta["season"], meta["episode"], f["name"]),
+                "season_num": meta["season"],
+                "episode_num": meta["episode"],
+                "series_title": meta["title"],
+                "path": f["path"],
+                "name": f["name"],
+                "detected_foreign_lang": f["detected_foreign_lang"],
+                "detected_zh_variant": f["detected_zh_variant"],
+                "active_preview": f["zh_only_count"] if f["role"] == "zh_only" else f["foreign_only_count"],
+                "pending_preview": 0,
+                "warning": "已导入过完全相同的文件，将自动跳过" if (is_dup and not ambiguous) else mono_note,
+                "ambiguous": ambiguous,
+            })
+
         for gk in all_keys:
             zs = zh_groups.get(gk, [])
             fs = for_groups.get(gk, [])
             if len(zs) == 1 and len(fs) == 1:
-                zf, ff = zs[0], fs[0]
-                align = _align_separate_subtitles(zf["rows"], ff["rows"])
-                pair_hash = hashlib.sha256(f"{ff['file_hash']}:{zf['file_hash']}".encode()).hexdigest()
-                is_dup = (ff["file_hash"], pair_hash) in existing_hashes
-                meta = ff["meta"] if ff["meta"]["episode"] is not None else zf["meta"]
-                items.append({
-                    "item_id": uuid4().hex[:10],
-                    "mode": "paired",
-                    "action": "skip" if is_dup else ("review" if align["misaligned"] else "import"),
-                    "duplicate": is_dup,
-                    "episode_label": _format_episode_label(meta["season"], meta["episode"], ff["name"]),
-                    "season_num": meta["season"],
-                    "episode_num": meta["episode"],
-                    "series_title": meta["title"],
-                    "foreign_path": ff["path"],
-                    "foreign_name": ff["name"],
-                    "zh_path": zf["path"],
-                    "zh_name": zf["name"],
-                    "detected_foreign_lang": ff["detected_foreign_lang"],
-                    "detected_zh_variant": zf["detected_zh_variant"] or "zh-CN",
-                    "active_preview": align["active_count"],
-                    "pending_preview": align["pending_count"],
-                    "match_ratio": align["match_ratio"],
-                    "median_delta_ms": align["median_delta_ms"],
-                    "warning": align["reason"] if align["misaligned"] else ("已导入过完全相同的文件对，将自动跳过" if is_dup else ""),
-                    "ambiguous": align["misaligned"],
-                })
+                _append_paired_item(zs[0], fs[0])
             elif zs and fs:
-                # Ambiguous multi-candidate episode: do not force-pair blindly
                 for f in (*fs, *zs):
-                    is_dup = (f["file_hash"], "") in existing_hashes
-                    meta = f["meta"]
-                    items.append({
-                        "item_id": uuid4().hex[:10],
-                        "mode": f["role"],
-                        "action": "skip",
-                        "duplicate": is_dup,
-                        "episode_label": _format_episode_label(meta["season"], meta["episode"], f["name"]),
-                        "season_num": meta["season"],
-                        "episode_num": meta["episode"],
-                        "series_title": meta["title"],
-                        "path": f["path"],
-                        "name": f["name"],
-                        "detected_foreign_lang": f["detected_foreign_lang"],
-                        "detected_zh_variant": f["detected_zh_variant"],
-                        "active_preview": f["zh_only_count"] if f["role"] == "zh_only" else f["foreign_only_count"],
-                        "pending_preview": 0,
-                        "warning": "同一集存在多个单语候选文件，配对不明确，请手动配对或跳过",
-                        "ambiguous": True,
-                    })
+                    _append_mono_item(f, ambiguous=True)
             else:
-                for f in (*zs, *fs):
-                    is_dup = (f["file_hash"], "") in existing_hashes
-                    meta = f["meta"]
-                    mono_note = (
-                        "纯中文字幕：仅学习中文措辞、节奏与标点风格，不会生成双语例句或外语专名映射"
-                        if f["role"] == "zh_only"
-                        else "纯外语字幕：仅记录原语对白样本，不会生成双语例句或中文译名映射"
-                    )
-                    items.append({
-                        "item_id": uuid4().hex[:10],
-                        "mode": f["role"],
-                        "action": "skip" if is_dup else "import",
-                        "duplicate": is_dup,
-                        "episode_label": _format_episode_label(meta["season"], meta["episode"], f["name"]),
-                        "season_num": meta["season"],
-                        "episode_num": meta["episode"],
-                        "series_title": meta["title"],
-                        "path": f["path"],
-                        "name": f["name"],
-                        "detected_foreign_lang": f["detected_foreign_lang"],
-                        "detected_zh_variant": f["detected_zh_variant"],
-                        "active_preview": f["zh_only_count"] if f["role"] == "zh_only" else f["foreign_only_count"],
-                        "pending_preview": 0,
-                        "warning": "已导入过完全相同的文件，将自动跳过" if is_dup else mono_note,
-                        "ambiguous": False,
-                    })
+                unpaired_zh.extend(zs)
+                unpaired_for.extend(fs)
+
+        # Second pass: match cross-language-titled separate files (e.g. 'Severance.S01E01.en.srt' + '人生切割术.S01E01.chs.srt')
+        # by unique (season, episode), strictly validated by time-axis alignment.
+        ep_zh: dict[tuple[Any, Any], list[dict[str, Any]]] = defaultdict(list)
+        ep_for: dict[tuple[Any, Any], list[dict[str, Any]]] = defaultdict(list)
+        leftover_mono: list[dict[str, Any]] = []
+        for f in unpaired_zh:
+            m = f["meta"]
+            if m["episode"] is not None:
+                ep_zh[(m["season"], m["episode"])].append(f)
+            else:
+                leftover_mono.append(f)
+        for f in unpaired_for:
+            m = f["meta"]
+            if m["episode"] is not None:
+                ep_for[(m["season"], m["episode"])].append(f)
+            else:
+                leftover_mono.append(f)
+
+        for ep_key in list(dict.fromkeys([*ep_zh.keys(), *ep_for.keys()])):
+            zs = ep_zh.get(ep_key, [])
+            fs = ep_for.get(ep_key, [])
+            if len(zs) == 1 and len(fs) == 1:
+                _append_paired_item(zs[0], fs[0])
+            elif zs and fs:
+                for f in (*fs, *zs):
+                    _append_mono_item(f, ambiguous=True)
+            else:
+                leftover_mono.extend(zs)
+                leftover_mono.extend(fs)
+
+        for f in leftover_mono:
+            _append_mono_item(f, ambiguous=False)
 
         items.sort(key=lambda it: (
             it["season_num"] is None, it["season_num"] or 0,
@@ -2090,63 +2168,66 @@ class TranslationMemoryStore:
         clean_aliases = [str(a).strip()[:80] for a in (aliases or []) if str(a).strip()][:8]
         now = _now_iso()
         conn = self._conn()
-        with conn:
-            if term_id is not None:
-                conn.execute(
-                    """
-                    UPDATE terms SET
-                        source_term = ?, target_term = ?, norm_source = ?, category = ?,
-                        aliases_json = ?, context_note = ?, status = ?, origin = ?,
-                        is_ambiguous = ?, updated_at = ?
-                    WHERE id = ? AND memory_id = ?
-                    """,
-                    (
-                        src, dst, norm, category or "term",
-                        json.dumps(clean_aliases, ensure_ascii=False),
-                        (context_note or "").strip()[:240],
-                        status, origin, 1 if is_ambiguous else 0, now, term_id, memory_id,
-                    ),
-                )
-            else:
-                existing = conn.execute(
-                    "SELECT id FROM terms WHERE memory_id = ? AND norm_source = ?",
-                    (memory_id, norm),
-                ).fetchone()
-                if existing:
+        try:
+            with conn:
+                if term_id is not None:
                     conn.execute(
                         """
                         UPDATE terms SET
-                            source_term = ?, target_term = ?, category = ?,
+                            source_term = ?, target_term = ?, norm_source = ?, category = ?,
                             aliases_json = ?, context_note = ?, status = ?, origin = ?,
                             is_ambiguous = ?, updated_at = ?
-                        WHERE id = ?
+                        WHERE id = ? AND memory_id = ?
                         """,
                         (
-                            src, dst, category or "term",
+                            src, dst, norm, category or "term",
                             json.dumps(clean_aliases, ensure_ascii=False),
                             (context_note or "").strip()[:240],
-                            status, origin, 1 if is_ambiguous else 0, now, existing["id"],
+                            status, origin, 1 if is_ambiguous else 0, now, term_id, memory_id,
                         ),
                     )
                 else:
-                    conn.execute(
-                        """
-                        INSERT INTO terms (
-                            memory_id, source_term, target_term, norm_source, category,
-                            aliases_json, context_note, foreign_lang, zh_variant,
-                            status, origin, is_ambiguous, occurrence_count,
-                            evidence_ids_json, candidates_json, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', '[]', ?)
-                        """,
-                        (
-                            memory_id, src, dst, norm, category or "term",
-                            json.dumps(clean_aliases, ensure_ascii=False),
-                            (context_note or "").strip()[:240],
-                            mem["foreign_lang"], mem["zh_variant"],
-                            status, origin, 1 if is_ambiguous else 0, now,
-                        ),
-                    )
-            conn.execute("UPDATE memories SET updated_at = ? WHERE id = ?", (now, memory_id))
+                    existing = conn.execute(
+                        "SELECT id FROM terms WHERE memory_id = ? AND norm_source = ?",
+                        (memory_id, norm),
+                    ).fetchone()
+                    if existing:
+                        conn.execute(
+                            """
+                            UPDATE terms SET
+                                source_term = ?, target_term = ?, category = ?,
+                                aliases_json = ?, context_note = ?, status = ?, origin = ?,
+                                is_ambiguous = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                src, dst, category or "term",
+                                json.dumps(clean_aliases, ensure_ascii=False),
+                                (context_note or "").strip()[:240],
+                                status, origin, 1 if is_ambiguous else 0, now, existing["id"],
+                            ),
+                        )
+                    else:
+                        conn.execute(
+                            """
+                            INSERT INTO terms (
+                                memory_id, source_term, target_term, norm_source, category,
+                                aliases_json, context_note, foreign_lang, zh_variant,
+                                status, origin, is_ambiguous, occurrence_count,
+                                evidence_ids_json, candidates_json, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, '[]', '[]', ?)
+                            """,
+                            (
+                                memory_id, src, dst, norm, category or "term",
+                                json.dumps(clean_aliases, ensure_ascii=False),
+                                (context_note or "").strip()[:240],
+                                mem["foreign_lang"], mem["zh_variant"],
+                                status, origin, 1 if is_ambiguous else 0, now,
+                            ),
+                        )
+                conn.execute("UPDATE memories SET updated_at = ? WHERE id = ?", (now, memory_id))
+        except sqlite3.IntegrityError as exc:
+            raise ValueError(f"该记忆库中已存在相同原文术语「{src}」。") from exc
         return self.get_memory(memory_id)  # type: ignore[return-value]
 
     def update_term_status(
@@ -2523,15 +2604,20 @@ class TranslationMemoryStore:
                             continue
                         raw_eids = item.get("evidence_ids") if isinstance(item.get("evidence_ids"), list) else []
                         valid_eids: list[int] = []
-                        for eid in raw_eids:
-                            if not isinstance(eid, int) or eid not in sample_by_id:
+                        src_nfkc = unicodedata.normalize("NFKC", src)
+                        dst_nfkc = unicodedata.normalize("NFKC", dst)
+                        for raw_eid in raw_eids:
+                            eid = _coerce_evidence_id(raw_eid)
+                            if eid is None or eid not in sample_by_id:
                                 rejected_evidence += 1
                                 continue
                             ex = sample_by_id[eid]
                             if ex["pair_kind"] != "bilingual":
                                 rejected_evidence += 1
                                 continue
-                            if _term_matches_text(src, ex["foreign_text"].casefold()) and dst in ex["zh_text"]:
+                            ex_for_nfkc = unicodedata.normalize("NFKC", ex["foreign_text"]).casefold()
+                            ex_zh_nfkc = unicodedata.normalize("NFKC", ex["zh_text"])
+                            if _term_matches_text(src_nfkc, ex_for_nfkc) and dst_nfkc in ex_zh_nfkc:
                                 valid_eids.append(eid)
                             else:
                                 rejected_evidence += 1
@@ -2568,13 +2654,20 @@ class TranslationMemoryStore:
                                 continue
                             dst = str(cand.get("translation") or "").strip()[:80]
                             raw_eids = cand.get("evidence_ids") if isinstance(cand.get("evidence_ids"), list) else []
-                            valid_eids = [
-                                eid for eid in raw_eids
-                                if isinstance(eid, int) and eid in sample_by_id
-                                and sample_by_id[eid]["pair_kind"] == "bilingual"
-                                and _term_matches_text(src, sample_by_id[eid]["foreign_text"].casefold())
-                                and dst and dst in sample_by_id[eid]["zh_text"]
-                            ]
+                            src_nfkc = unicodedata.normalize("NFKC", src)
+                            dst_nfkc = unicodedata.normalize("NFKC", dst)
+                            valid_eids = []
+                            for raw_eid in raw_eids:
+                                eid = _coerce_evidence_id(raw_eid)
+                                if eid is None or eid not in sample_by_id:
+                                    continue
+                                ex = sample_by_id[eid]
+                                if (
+                                    ex["pair_kind"] == "bilingual"
+                                    and _term_matches_text(src_nfkc, unicodedata.normalize("NFKC", ex["foreign_text"]).casefold())
+                                    and dst_nfkc and dst_nfkc in unicodedata.normalize("NFKC", ex["zh_text"])
+                                ):
+                                    valid_eids.append(eid)
                             if valid_eids:
                                 bucket = term_votes.setdefault(norm, {
                                     "source": src,
@@ -2598,14 +2691,18 @@ class TranslationMemoryStore:
                         if not (spk or adr) or not addr:
                             continue
                         raw_eids = rel.get("evidence_ids") if isinstance(rel.get("evidence_ids"), list) else []
-                        valid_eids = [
-                            eid for eid in raw_eids
-                            if isinstance(eid, int) and eid in sample_by_id
-                            and (
-                                addr in sample_by_id[eid]["zh_text"]
-                                or _term_matches_text(addr, sample_by_id[eid]["foreign_text"].casefold())
-                            )
-                        ]
+                        addr_nfkc = unicodedata.normalize("NFKC", addr)
+                        valid_eids = []
+                        for raw_eid in raw_eids:
+                            eid = _coerce_evidence_id(raw_eid)
+                            if eid is None or eid not in sample_by_id:
+                                continue
+                            ex = sample_by_id[eid]
+                            if (
+                                addr_nfkc in unicodedata.normalize("NFKC", ex["zh_text"])
+                                or _term_matches_text(addr_nfkc, unicodedata.normalize("NFKC", ex["foreign_text"]).casefold())
+                            ):
+                                valid_eids.append(eid)
                         if not valid_eids:
                             rejected_evidence += 1
                             continue
@@ -2623,8 +2720,8 @@ class TranslationMemoryStore:
                 if isinstance(parsed.get("style"), dict):
                     st = parsed["style"]
                     rep_ids = [
-                        eid for eid in (st.get("representative_example_ids") or [])
-                        if isinstance(eid, int) and eid in sample_by_id
+                        eid for raw_eid in (st.get("representative_example_ids") or [])
+                        if (eid := _coerce_evidence_id(raw_eid)) is not None and eid in sample_by_id
                     ]
                     cleaned_st = {
                         k: str(st.get(k) or "").strip()[:200]
@@ -2935,7 +3032,7 @@ class MemorySession:
                     self.style_summary = str(mem["style_summary"]).strip()[: int(self.limits["max_style_chars"])]
 
             conn = self.store._conn()
-            if self.use_terms and self._can_retrieve_bilingual:
+            if self.use_terms:
                 rows = conn.execute(
                     """
                     SELECT id, source_term, target_term, norm_source, category, aliases_json,
@@ -3011,14 +3108,18 @@ class MemorySession:
 
         for item in self._confirmed_terms:
             sk = item["norm"]
-            if sk in blocked or sk in seen:
+            if sk in blocked:
                 continue
             forms = [item["source"], *item["aliases"]]
-            if any(_term_matches_text(f, folded) for f in forms):
-                out.append((item["source"], item["target"]))
-                seen.add(sk)
-                if record_hits:
-                    self.hit_term_keys.add(sk)
+            for form in forms:
+                fk = form.casefold()
+                if not fk or fk in blocked or fk in seen:
+                    continue
+                if _term_matches_text(form, folded):
+                    out.append((form, item["target"]))
+                    seen.add(fk)
+                    if record_hits:
+                        self.hit_term_keys.add(fk)
         return out
 
     def _match_suggested_terms(
@@ -3035,13 +3136,17 @@ class MemorySession:
             if sk in blocked:
                 continue
             forms = [item["source"], *item["aliases"]]
-            if any(_term_matches_text(f, folded) for f in forms):
-                entry = {"source": item["source"], "suggested": item["target"]}
+            matched_form = next(
+                (f for f in forms if f and f.casefold() not in blocked and _term_matches_text(f, folded)),
+                "",
+            )
+            if matched_form:
+                entry = {"source": matched_form, "suggested": item["target"]}
                 if item["context"]:
                     entry["note"] = item["context"][:60]
                 hits.append(entry)
                 if record_hits:
-                    self.hit_term_keys.add(sk)
+                    self.hit_term_keys.add(matched_form.casefold())
                 if len(hits) >= limit:
                     break
         return hits
@@ -3066,7 +3171,9 @@ class MemorySession:
                     entry["scene"] = rel["scene_note"][:60]
                 if rel["status"] != "confirmed":
                     entry["status"] = "suggested"
-                hits.append({k: v for k, v in entry.items() if v})
+                clean_entry = {k: v for k, v in entry.items() if v}
+                clean_entry["_id"] = int(rel["id"])
+                hits.append(clean_entry)
                 if record_hits:
                     self.hit_relationship_ids.add(int(rel["id"]))
                 if len(hits) >= limit:
@@ -3107,69 +3214,75 @@ class MemorySession:
     def _query_example_candidates(self, tokens: list[str], lang_slot: str, pool_limit: int) -> list[dict[str, Any]]:
         if not tokens:
             return []
-        conn = self.store._conn()
-        # Keep top distinctive tokens (prefer longer tokens) for fast indexed lookup
-        query_tokens = sorted(dict.fromkeys(tokens), key=len, reverse=True)[:12]
-        if not query_tokens:
-            return []
-
-        if self.store.fts5_enabled:
-            col = "foreign_tokens" if lang_slot == "foreign" else "zh_tokens"
-            safe_tokens = [re.sub(r'["\\*]', "", t).strip() for t in query_tokens]
-            safe_tokens = [t for t in safe_tokens if t]
-            if not safe_tokens:
+        try:
+            conn = self.store._conn()
+            # Keep top distinctive tokens (prefer longer tokens) for fast indexed lookup
+            query_tokens = sorted(dict.fromkeys(tokens), key=len, reverse=True)[:12]
+            if not query_tokens:
                 return []
-            tok_expr = " OR ".join(f'"{t}"' for t in safe_tokens)
-            safe_mid = re.sub(r'[^A-Za-z0-9_]', "", self.memory_id)
-            fts_expr = f'memory_id:"{safe_mid}" AND {col}:({tok_expr})'
-            try:
-                rows = conn.execute(
-                    """
-                    SELECT e.id, e.episode_label, e.start_ms, e.speaker,
-                           e.foreign_text, e.zh_text, e.norm_foreign, e.norm_zh,
-                           e.low_info, e.prev_foreign, e.next_foreign, e.prev_zh, e.next_zh
-                    FROM (
-                        SELECT example_id, bm25(examples_fts) AS rank
-                        FROM examples_fts
-                        WHERE examples_fts MATCH ?
-                        ORDER BY rank
-                        LIMIT ?
-                    ) f
-                    JOIN examples e ON e.id = f.example_id
-                    WHERE e.memory_id = ?
-                      AND e.review_status = 'active'
-                      AND e.pair_kind = 'bilingual'
-                    ORDER BY f.rank
-                    """,
-                    (fts_expr, pool_limit, self.memory_id),
-                ).fetchall()
-                return [dict(r) for r in rows]
-            except sqlite3.OperationalError:
-                pass
 
-        # Fallback inverted index lookup (no full-table scan!)
-        self._ensure_fallback_postings(conn)
-        placeholders = ",".join("?" for _ in query_tokens)
-        rows = conn.execute(
-            f"""
-            SELECT e.id, e.episode_label, e.start_ms, e.speaker,
-                   e.foreign_text, e.zh_text, e.norm_foreign, e.norm_zh,
-                   e.low_info, e.prev_foreign, e.next_foreign, e.prev_zh, e.next_zh,
-                   COUNT(*) AS token_hits
-            FROM example_postings p
-            JOIN examples e ON e.id = p.example_id
-            WHERE p.memory_id = ?
-              AND p.lang_slot = ?
-              AND p.token IN ({placeholders})
-              AND e.review_status = 'active'
-              AND e.pair_kind = 'bilingual'
-            GROUP BY e.id
-            ORDER BY token_hits DESC
-            LIMIT ?
-            """,
-            [self.memory_id, lang_slot, *query_tokens, pool_limit],
-        ).fetchall()
-        return [dict(r) for r in rows]
+            if self.store.fts5_enabled:
+                col = "foreign_tokens" if lang_slot == "foreign" else "zh_tokens"
+                safe_tokens = [re.sub(r'["\\*]', "", t).strip() for t in query_tokens]
+                safe_tokens = [t for t in safe_tokens if t]
+                if not safe_tokens:
+                    return []
+                tok_expr = " OR ".join(f'"{t}"' for t in safe_tokens)
+                safe_mid = re.sub(r'[^A-Za-z0-9_]', "", self.memory_id)
+                fts_expr = f'memory_id:"{safe_mid}" AND {col}:({tok_expr})'
+                try:
+                    rows = conn.execute(
+                        """
+                        SELECT e.id, e.episode_label, e.start_ms, e.speaker,
+                               e.foreign_text, e.zh_text, e.norm_foreign, e.norm_zh,
+                               e.low_info, e.prev_foreign, e.next_foreign, e.prev_zh, e.next_zh
+                        FROM (
+                            SELECT example_id, bm25(examples_fts) AS rank
+                            FROM examples_fts
+                            WHERE examples_fts MATCH ?
+                            ORDER BY rank
+                            LIMIT ?
+                        ) f
+                        JOIN examples e ON e.id = f.example_id
+                        WHERE e.memory_id = ?
+                          AND e.review_status = 'active'
+                          AND e.pair_kind = 'bilingual'
+                        ORDER BY f.rank
+                        """,
+                        (fts_expr, pool_limit, self.memory_id),
+                    ).fetchall()
+                    return [dict(r) for r in rows]
+                except sqlite3.OperationalError:
+                    pass
+
+            # Fallback inverted index lookup (no full-table scan!)
+            self._ensure_fallback_postings(conn)
+            placeholders = ",".join("?" for _ in query_tokens)
+            rows = conn.execute(
+                f"""
+                SELECT e.id, e.episode_label, e.start_ms, e.speaker,
+                       e.foreign_text, e.zh_text, e.norm_foreign, e.norm_zh,
+                       e.low_info, e.prev_foreign, e.next_foreign, e.prev_zh, e.next_zh,
+                       COUNT(*) AS token_hits
+                FROM example_postings p
+                JOIN examples e ON e.id = p.example_id
+                WHERE p.memory_id = ?
+                  AND p.lang_slot = ?
+                  AND p.token IN ({placeholders})
+                  AND e.review_status = 'active'
+                  AND e.pair_kind = 'bilingual'
+                GROUP BY e.id
+                ORDER BY token_hits DESC
+                LIMIT ?
+                """,
+                [self.memory_id, lang_slot, *query_tokens, pool_limit],
+            ).fetchall()
+            return [dict(r) for r in rows]
+        except (sqlite3.Error, OSError) as exc:
+            self._can_retrieve_bilingual = False
+            if not self.warning:
+                self.warning = f"翻译记忆检索异常，已自动降级为常规翻译（{type(exc).__name__}）。"
+            return []
 
     def _score_candidate(
         self,
@@ -3263,18 +3376,44 @@ class MemorySession:
         if for_review and not self.use_in_review:
             return {}, []
 
+        try:
+            return self._retrieve_for_batch_inner(
+                target_sources,
+                context_by_key=context_by_key,
+                manual_glossary_keys=manual_glossary_keys,
+                for_stage1=for_stage1,
+                record_hits=record_hits,
+            )
+        except (sqlite3.Error, OSError) as exc:
+            self.active = False
+            if not self.warning:
+                self.warning = f"翻译记忆检索异常，已自动降级为常规翻译（{type(exc).__name__}）。"
+            return {}, []
+
+    def _retrieve_for_batch_inner(
+        self,
+        target_sources: dict[str, str],
+        *,
+        context_by_key: dict[str, str] | None = None,
+        manual_glossary_keys: set[str] | None = None,
+        for_stage1: bool = False,
+        record_hits: bool = True,
+    ) -> tuple[dict[str, Any], list[tuple[str, str]]]:
         joined_text = "\n".join(target_sources.values())
         joined_ctx = "\n".join((context_by_key or {}).values())
         manual_keys = manual_glossary_keys or set()
 
-        confirmed_pairs = self.matched_confirmed_glossary(joined_text, manual_keys=manual_keys, record_hits=record_hits)
+        # Match candidates without recording hits yet; record ONLY items surviving budget trimming!
+        confirmed_pairs = self.matched_confirmed_glossary(joined_text, manual_keys=manual_keys, record_hits=False)
+        max_terms = int(self.limits["max_terms_per_batch"])
+        confirmed_pairs = confirmed_pairs[:max_terms]
         excluded = manual_keys | {s.casefold() for s, _ in confirmed_pairs}
-        suggested = self._match_suggested_terms(joined_text, excluded_keys=excluded, record_hits=record_hits)
-        rels = self._match_relationships(joined_text, joined_ctx, record_hits=record_hits)
+        suggested = self._match_suggested_terms(joined_text, excluded_keys=excluded, record_hits=False)
+        rels = self._match_relationships(joined_text, joined_ctx, record_hits=False)
 
         payload: dict[str, Any] = {"memory_name": self.memory_name}
         if confirmed_pairs:
-            payload["confirmed_terms"] = {s: d for s, d in confirmed_pairs[: int(self.limits["max_terms_per_batch"])]}
+            payload["confirmed_terms"] = {s: d for s, d in confirmed_pairs}
         if suggested:
             payload["suggested_terms_reference"] = suggested
         if rels:
@@ -3347,7 +3486,17 @@ class MemorySession:
         max_chars = int(self.limits["max_total_chars"])
 
         def clean_copy(data: dict[str, Any]) -> dict[str, Any]:
-            out = {k: v for k, v in data.items() if k != "similar_examples_by_key"}
+            out = {
+                k: v for k, v in data.items()
+                if k not in ("similar_examples_by_key", "relationships_reference")
+            }
+            if "relationships_reference" in data:
+                cleaned_rels = [
+                    {fk: fv for fk, fv in item.items() if not fk.startswith("_")}
+                    for item in data["relationships_reference"]
+                ]
+                if cleaned_rels:
+                    out["relationships_reference"] = cleaned_rels
             if "similar_examples_by_key" in data:
                 cleaned_sim: dict[str, list[dict[str, Any]]] = {}
                 for k, lst in data["similar_examples_by_key"].items():
@@ -3389,21 +3538,39 @@ class MemorySession:
                 if not payload["relationships_reference"]:
                     del payload["relationships_reference"]
                 continue
-            if "style_summary" in payload and len(payload["style_summary"]) > 80:
-                payload["style_summary"] = payload["style_summary"][: max(60, len(payload["style_summary"]) // 2)]
+            if "style_summary" in payload:
+                if len(payload["style_summary"]) > 60:
+                    payload["style_summary"] = payload["style_summary"][: max(40, len(payload["style_summary"]) // 2)]
+                else:
+                    del payload["style_summary"]
+                continue
+            if "confirmed_terms" in payload and len(payload["confirmed_terms"]) > 1:
+                last_key = next(reversed(payload["confirmed_terms"]))
+                del payload["confirmed_terms"][last_key]
                 continue
             break
 
-        # Record real surviving example hits
-        if record_hits and "similar_examples_by_key" in payload:
-            for lst in payload["similar_examples_by_key"].values():
+        # Record ONLY real surviving hits after budget trimming
+        surviving_confirmed = [
+            (s, d) for s, d in confirmed_pairs
+            if s in (payload.get("confirmed_terms") or {})
+        ]
+        if record_hits:
+            for s, _ in surviving_confirmed:
+                self.hit_term_keys.add(s.casefold())
+            for item in payload.get("suggested_terms_reference") or []:
+                self.hit_term_keys.add(item["source"].casefold())
+            for item in payload.get("relationships_reference") or []:
+                if "_id" in item:
+                    self.hit_relationship_ids.add(int(item["_id"]))
+            for lst in (payload.get("similar_examples_by_key") or {}).values():
                 for item in lst:
                     self.hit_example_ids.add(int(item["_id"]))
 
         final_payload = clean_copy(payload)
         if set(final_payload.keys()) <= {"memory_name"}:
-            return {}, confirmed_pairs
-        return final_payload, confirmed_pairs
+            return {}, surviving_confirmed
+        return final_payload, surviving_confirmed
 
     def stats_summary(self) -> dict[str, Any]:
         self._total_term_keys.update(self.hit_term_keys)
