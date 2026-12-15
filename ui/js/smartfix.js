@@ -7,6 +7,7 @@ import { bindSeg } from "./controls.js";
 import { call } from "./bridge.js";
 import { applyTaskResult, followTask, jobMark, taskRunning } from "./tasks.js";
 import { filmMetadataForTranslation } from "./tmdb.js";
+import { activeMemoryOverride } from "./memory.js";
 
 let orphanMode = "merge";
 let orphanSeg;
@@ -143,6 +144,8 @@ async function run(btn) {
     };
     if (options.orphan_mode === "ai_split" || options.fill_missing_ai) {
       options.film_metadata = await filmMetadataForTranslation();
+      options.media_name = state.videoName || state.subtitleFileName || "";
+      options.manual_memory_override = activeMemoryOverride();
     }
     if (!isCurrent(mark)) {
       return toast("当前影片或字幕已切换，请重新开始精修");

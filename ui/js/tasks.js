@@ -11,6 +11,7 @@ const VERBS = {
   AI: ["正在倾听", "正在断句", "正在对口型", "正在斟酌译法", "正在打磨语气", "正在对齐时间", "正在琢磨双关"],
   FIX: ["正在扫描", "正在拼合断句", "正在理顺时间", "正在清理音效", "正在补齐译文"],
   SUP: ["正在描边", "正在显影", "正在调色板取色", "正在压制", "正在对帧"],
+  TM: ["正在读取前季", "正在对齐双语", "正在建立索引", "正在整理译名", "正在提炼语风"],
 };
 let current = null; // { kind, modal, box, onDone }
 
@@ -165,7 +166,10 @@ export function initTasks() {
   mountRing($(".ring", pill));
   $(".ring", pill).classList.add("mini");
   pill.addEventListener("click", () => current && openModal(current.modal));
-  for (const id of ["aiDial", "supDial", "fixDial", "stageDial"]) mountRing(byId(id));
+  for (const id of ["aiDial", "supDial", "fixDial", "stageDial", "tmDial"]) {
+    const el = byId(id);
+    if (el) mountRing(el);
+  }
   byId("stageDial").classList.add("spin");
   byId("btnResult").addEventListener("click", decide);
   byId("btnResultDrop").addEventListener("click", () => {

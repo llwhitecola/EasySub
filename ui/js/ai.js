@@ -7,6 +7,14 @@ import { call, callQuiet } from "./bridge.js";
 import { bindSeg } from "./controls.js";
 import { applyTaskResult, followTask, jobMark, taskRunning } from "./tasks.js";
 import { filmMetadataForTranslation, initTmdb, setTmdbSeason } from "./tmdb.js";
+import {
+  activeMediaName,
+  activeMemoryOverride,
+  checkSeriesCompatibilityNow,
+  initMemory,
+  setMemories,
+  syncMemoryControls,
+} from "./memory.js";
 
 const SAVED_SECRET = "••••••••";
 let workflow = "asr_and_translate";
@@ -29,6 +37,13 @@ const FIELDS = {
   trans_preset: ["aiTransPreset", "us_drama"],
   trans_agent_mode: ["aiAgentMode", true],
   trans_review_mode: ["aiReviewMode", false],
+  trans_memory_enabled: ["aiMemoryEnabled", false],
+  trans_memory_id: ["aiMemoryId", ""],
+  trans_memory_use_terms: ["aiMemoryUseTerms", true],
+  trans_memory_use_style: ["aiMemoryUseStyle", true],
+  trans_memory_use_examples: ["aiMemoryUseExamples", true],
+  trans_memory_use_relationships: ["aiMemoryUseRelationships", true],
+  trans_memory_use_in_review: ["aiMemoryUseInReview", true],
   trans_custom_prompt: ["aiCustomPrompt", ""],
   trans_context: ["aiContext", ""],
   trans_glossary: ["aiGlossary", ""],
@@ -40,11 +55,13 @@ const FIELDS = {
 };
 
 /* ---------- settings ---------- */
-export function populateSettings(s) {
+export function populateSettings(s, memoriesList = null) {
   state.settings = s || {};
   state.settingsLoaded = true;
+  if (Array.isArray(memoriesList)) setMemories(memoriesList);
   for (const [key, [id, dflt]] of Object.entries(FIELDS)) {
     const node = byId(id);
+    if (!node) continue;
     const v = s?.[key];
     if (node.type === "checkbox") node.checked = typeof v === "boolean" ? v : dflt;
     else if (node.tagName === "SELECT") node.value = Array.from(node.options).some((o) => o.value === v) ? v : dflt;
@@ -53,6 +70,7 @@ export function populateSettings(s) {
   byId("wrapPrompt").hidden = byId("aiTransPreset").value !== "custom" && !byId("aiCustomPrompt").value.trim();
   syncPromptLink();
   syncVisibility();
+  checkSeriesCompatibilityNow();
   if (byId("aiLlmKey").value) saved("已载入本机保存的 API Key 与配置");
 }
 
@@ -97,6 +115,7 @@ function syncVisibility() {
   byId("wrapLlm").hidden = !llm;
   byId("secTmdb").hidden = season && !llm;
   setTmdbSeason(season ? seasonBatch : null, season && llm);
+  syncMemoryControls();
   const base = byId("aiLlmBase").value.trim();
   for (const b of $$("#provChips [data-base]")) b.setAttribute("aria-pressed", String(llm && b.dataset.base === base));
 
@@ -118,6 +137,7 @@ function setWorkflow(value) {
   workflow = value;
   for (const c of $$("#aiWorkflows .wf")) c.setAttribute("aria-checked", String(c.dataset.value === value));
   syncVisibility();
+  checkSeriesCompatibilityNow();
 }
 
 let aiCloseTimer = 0;
@@ -209,6 +229,11 @@ function paintSeasonFiles(result = null) {
       message += " · 已审校 " + row.reviewed + " 句，修订 " + row.revised + " 句";
       if (row.review_skipped) message += "，" + row.review_skipped + " 句未完成审校，保留初译";
     }
+    if (row?.memory_name && !row?.memory_warning) {
+      message += ` · 记忆命中 术语 ${row.memory_terms_hit || 0} / 例句 ${row.memory_examples_hit || 0}`;
+    } else if (row?.memory_warning) {
+      message += ` · ${row.memory_warning}`;
+    }
     return h("li", {}, h("strong", {}, file.name),
       message && h("small", { title: row?.output }, message + (row?.output ? " · " + row.output : "")));
   }));
@@ -226,6 +251,7 @@ async function pickSeason(btn) {
     byId("aiProgress").hidden = true;
     paintSeasonFiles();
     syncVisibility();
+    checkSeriesCompatibilityNow();
   });
 }
 
@@ -255,6 +281,7 @@ async function runSeason() {
       direction: byId("aiTransDir").dataset.value || "en_to_zh",
       overwrite: byId("aiOverwrite").checked,
       film_metadata: filmMetadata,
+      manual_memory_override: activeMemoryOverride(),
     });
   } catch (error) {
     result = { error: String(error?.message || error) };
@@ -300,6 +327,8 @@ async function run(btn) {
       direction: byId("aiTransDir").dataset.value || "en_to_zh",
       overwrite: byId("aiOverwrite").checked,
       film_metadata: filmMetadata,
+      media_name: activeMediaName(),
+      manual_memory_override: activeMemoryOverride(),
     });
     if (!res.ok) return toast(res.error || "没能启动 AI 任务", { type: "error" });
     clearTimeout(aiCloseTimer);
@@ -349,6 +378,14 @@ function setRunning(on, season = false) {
 
 export function initAi() {
   initTmdb();
+  initMemory({
+    getSettings: () => collectSettings(),
+    onSettingsChange: () => {
+      syncVisibility();
+      persistSoon();
+    },
+    getSeasonBatch: () => (workflow === "translate_season" ? seasonBatch : null),
+  });
   byId("btnOpenAi").addEventListener("click", () => openAi());
   byId("aiWorkflows").addEventListener("click", (e) => {
     const c = e.target.closest(".wf");

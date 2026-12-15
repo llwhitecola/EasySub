@@ -216,6 +216,13 @@ def load_settings(*, for_update: bool = False) -> dict[str, Any]:
         "trans_preset": "us_drama",
         "trans_agent_mode": True,
         "trans_review_mode": False,
+        "trans_memory_enabled": False,
+        "trans_memory_id": "",
+        "trans_memory_use_terms": True,
+        "trans_memory_use_style": True,
+        "trans_memory_use_examples": True,
+        "trans_memory_use_relationships": True,
+        "trans_memory_use_in_review": True,
         "trans_context": "",
         "trans_custom_prompt": "",
         "trans_glossary": "",
@@ -254,6 +261,33 @@ def load_settings(*, for_update: bool = False) -> dict[str, Any]:
     return defaults
 
 
+def _memory_db_path() -> Path:
+    return USER_DATA_DIR / "translation_memory" / "memory.sqlite3"
+
+
+def _open_memory_store():
+    from core.translation_memory import TranslationMemoryStore
+
+    return TranslationMemoryStore(_memory_db_path())
+
+
+def _memory_summary(*runs: dict[str, Any]) -> str:
+    name = next((r.get("memory_name") for r in runs if r.get("memory_name")), "")
+    warning = next((r.get("memory_warning") for r in runs if r.get("memory_warning")), "")
+    terms = sum(int(r.get("memory_terms_hit") or 0) for r in runs)
+    examples = sum(int(r.get("memory_examples_hit") or 0) for r in runs)
+    rels = sum(int(r.get("memory_relationships_hit") or 0) for r in runs)
+    parts: list[str] = []
+    if name and not warning:
+        hits = [f"术语 {terms} 条", f"相似例句 {examples} 条"]
+        if rels:
+            hits.append(f"称谓关系 {rels} 条")
+        parts.append(f"记忆库「{name}」已启用（命中{'、'.join(hits)}）")
+    if warning:
+        parts.append(str(warning))
+    return "；".join(parts)
+
+
 def _review_summary(*runs: dict[str, Any]) -> str:
     reviewed = sum(run.get("reviewed", 0) for run in runs)
     revised = sum(run.get("revised", 0) for run in runs)
@@ -266,20 +300,27 @@ def _review_summary(*runs: dict[str, Any]) -> str:
     return message
 
 
-def _build_trans_cfg(settings: dict[str, Any], film_metadata: object = None) -> dict[str, Any]:
+def _build_trans_cfg(
+    settings: dict[str, Any],
+    film_metadata: object = None,
+    *,
+    media_name: str = "",
+    manual_memory_override: bool = False,
+) -> dict[str, Any]:
     provider = settings.get("trans_provider", "free")
     story_context = settings.get("trans_context") or ""
     if provider == "llm" and film_metadata:
         from core.tmdb import translation_context
 
         story_context = "\n\n".join(filter(None, (story_context, translation_context(film_metadata))))
-    return {
+    review_mode = provider == "llm" and settings.get("trans_review_mode") is True
+    cfg: dict[str, Any] = {
         "provider": provider,
         "foreign_lang": settings.get("trans_foreign_lang", "auto"),
         "zh_variant": settings.get("trans_zh_variant", "zh-CN"),
         "preset": settings.get("trans_preset", "us_drama"),
         "agent_mode": bool(settings.get("trans_agent_mode", True)),
-        "review_mode": provider == "llm" and settings.get("trans_review_mode") is True,
+        "review_mode": review_mode,
         "story_context": story_context,
         "custom_prompt": settings.get("trans_custom_prompt", ""),
         "glossary": settings.get("trans_glossary", ""),
@@ -287,6 +328,27 @@ def _build_trans_cfg(settings: dict[str, Any], film_metadata: object = None) -> 
         "llm_key": settings.get("llm_key", ""),
         "llm_model": settings.get("llm_model", ""),
     }
+    memory_id = str(settings.get("trans_memory_id") or "").strip()
+    if provider == "llm" and settings.get("trans_memory_enabled") is True and memory_id:
+        from core.translation_memory import extract_tmdb_identity
+
+        tmdb_id, _kind, series_title = extract_tmdb_identity(film_metadata)
+        active_media = (media_name or "").strip() or (STATE.video_path.name if STATE.video_path else "")
+        cfg["memory"] = {
+            "enabled": True,
+            "memory_id": memory_id,
+            "db_path": str(_memory_db_path()),
+            "use_terms": bool(settings.get("trans_memory_use_terms", True)),
+            "use_style": bool(settings.get("trans_memory_use_style", True)),
+            "use_examples": bool(settings.get("trans_memory_use_examples", True)),
+            "use_relationships": bool(settings.get("trans_memory_use_relationships", True)),
+            "use_in_review": review_mode and bool(settings.get("trans_memory_use_in_review", True)),
+            "tmdb_id": tmdb_id,
+            "series_title": series_title,
+            "media_name": active_media,
+            "manual_override": bool(manual_memory_override),
+        }
+    return cfg
 
 
 _EXPORT_PAIR_LABELS: dict[str, tuple[str, str]] = {
@@ -596,6 +658,14 @@ class DesktopBridgeApi:
             except Exception:
                 pass
 
+        memories_meta: list[dict[str, Any]] = []
+        if _memory_db_path().exists():
+            try:
+                with _open_memory_store() as store:
+                    memories_meta = store.list_memories()
+            except Exception:
+                memories_meta = []
+
         return {
             "presets": DEFAULT_PRESETS + load_custom_presets(),
             "settings": _public_settings(load_settings()),
@@ -603,6 +673,7 @@ class DesktopBridgeApi:
             "app_dir": str(APP_DIR),
             "version": VERSION_PATH.read_text(encoding="utf-8").strip() if VERSION_PATH.exists() else "",
             "autosave_meta": autosave_meta,
+            "memories": memories_meta,
         }
 
     def save_custom_preset(
@@ -711,7 +782,12 @@ class DesktopBridgeApi:
         return diagnose_bilingual_issues(subtitles)
 
     def smart_fix_single_orphan_or_translate(
-        self, subtitles: list[dict[str, Any]], row_idx: int, film_metadata: object = None
+        self,
+        subtitles: list[dict[str, Any]],
+        row_idx: int,
+        film_metadata: object = None,
+        media_name: str = "",
+        manual_memory_override: bool = False,
     ) -> dict[str, Any]:
         """
         If row_idx is a 1-to-2 split-sentence orphan overlapping its neighbor (like row #19 + #20),
@@ -724,7 +800,9 @@ class DesktopBridgeApi:
             return {"ok": False, "error": "行号超出范围"}
 
         settings = load_settings()
-        trans_cfg = _build_trans_cfg(settings, film_metadata)
+        trans_cfg = _build_trans_cfg(
+            settings, film_metadata, media_name=media_name, manual_memory_override=manual_memory_override,
+        )
 
         nb, _ = _find_best_orphan_neighbor(subtitles, row_idx)
         if nb >= 0:
@@ -774,6 +852,8 @@ class DesktopBridgeApi:
             message = f"{engine_tag} 单句补全完成"
             if summary := _review_summary(stats):
                 message += f"，{summary}"
+            if mem_summary := _memory_summary(stats):
+                message += f"，{mem_summary}"
             return {"ok": True, "mode": "single_trans", "subtitles": updated, "message": message}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
@@ -803,7 +883,12 @@ class DesktopBridgeApi:
                 summary_parts: list[str] = []
 
                 settings = load_settings()
-                trans_cfg = _build_trans_cfg(settings, options.get("film_metadata"))
+                trans_cfg = _build_trans_cfg(
+                    settings,
+                    options.get("film_metadata"),
+                    media_name=str(options.get("media_name") or ""),
+                    manual_memory_override=bool(options.get("manual_memory_override", False)),
+                )
 
                 # 0. Optionally clean fansub staff credit / watermark rows
                 if options.get("clean_credits", False):
@@ -915,6 +1000,8 @@ class DesktopBridgeApi:
                         summary_parts.append(f"AI 补全漏译 {filled} 句")
                     if summary := _review_summary(to_chinese, to_foreign):
                         summary_parts.append(summary)
+                    if mem_summary := _memory_summary(to_chinese, to_foreign):
+                        summary_parts.append(mem_summary)
                     if missing:
                         summary_parts.append(f"仍有 {missing} 句未收到完整译文")
                     service_error = to_chinese.get("service_error") or to_foreign.get("service_error")
@@ -1306,9 +1393,14 @@ class DesktopBridgeApi:
 
         def worker() -> None:
             try:
+                season_media_name = batch.get("lookup_name") or (batch["files"][0]["name"] if batch["files"] else "")
+                manual_mem_override = bool(options.get("manual_memory_override", False))
                 result = translate_season(
                     batch["files"], directory, direction=direction, overwrite=bool(options.get("overwrite")),
-                    metadata=metadata, config_for=lambda info: _build_trans_cfg(settings, info),
+                    metadata=metadata,
+                    config_for=lambda info: _build_trans_cfg(
+                        settings, info, media_name=season_media_name, manual_memory_override=manual_mem_override,
+                    ),
                     progress=lambda msg, pct: STATE.set_task(True, msg, pct), stop=stop,
                 )
                 counts = {name: sum(row["status"] == name for row in result["files"])
@@ -1323,6 +1415,8 @@ class DesktopBridgeApi:
                     message += f"，未处理 {remaining} 集"
                 if summary := _review_summary(*result["files"]):
                     message += f"。{summary}"
+                if result.get("memory_summary") and (mem_summary := _memory_summary(result["memory_summary"])):
+                    message += f"。{mem_summary}"
                 if result["files"] and (service_error := result["files"][-1].get("service_error")):
                     message += f"。{service_error}"
                 STATE.set_task(False, message, 100, result=result)
@@ -1390,7 +1484,12 @@ class DesktopBridgeApi:
                 if workflow_type in ("asr_and_translate", "translate_only"):
                     direction = options.get("direction", "en_to_zh")
                     overwrite = bool(options.get("overwrite", False))
-                    trans_cfg = _build_trans_cfg(settings, options.get("film_metadata"))
+                    trans_cfg = _build_trans_cfg(
+                        settings,
+                        options.get("film_metadata"),
+                        media_name=str(options.get("media_name") or ""),
+                        manual_memory_override=bool(options.get("manual_memory_override", False)),
+                    )
                     if workflow_type == "asr_and_translate" and subs:
                         non_motion = [r for r in subs if not r.get("motion")]
                         has_for_asr = any((r.get("en") or "").strip() for r in non_motion)
@@ -1430,6 +1529,8 @@ class DesktopBridgeApi:
                     message += f"，已翻译 {translation_stats['translated']} 句"
                 if summary := _review_summary(translation_stats):
                     message += f"，{summary}"
+                if mem_summary := _memory_summary(translation_stats):
+                    message += f"，{mem_summary}"
                 if translation_stats.get("missing"):
                     message += f"，仍有 {translation_stats['missing']} 句未收到完整译文"
                 if translation_stats.get("service_error"):
@@ -1474,6 +1575,297 @@ class DesktopBridgeApi:
             if not translated:
                 return {"ok": False, "error": "未收到完整译文，请重试"}
             return {"ok": True, "translated": translated}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    # ---------- Translation Memory (Prior-Season Learning) ----------
+
+    def list_translation_memories(self) -> dict[str, Any]:
+        try:
+            with _open_memory_store() as store:
+                return {"ok": True, "memories": store.list_memories(), "warning": store.warning}
+        except Exception as exc:
+            _report_failure(exc)
+            return {"ok": False, "error": f"读取翻译记忆库列表失败：{exc}", "memories": []}
+
+    def get_translation_memory_detail(
+        self,
+        memory_id: str,
+        query: str = "",
+        term_status: str = "all",
+        example_filter: str = "all",
+        limit: int = 80,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        try:
+            with _open_memory_store() as store:
+                detail = store.get_memory_detail(
+                    memory_id,
+                    query=query,
+                    term_status=term_status,
+                    example_filter=example_filter,
+                    limit=limit,
+                    offset=offset,
+                )
+                return {"ok": True, **detail}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def create_translation_memory(self, payload: dict[str, Any]) -> dict[str, Any]:
+        data = payload or {}
+        try:
+            with _open_memory_store() as store:
+                mem = store.create_memory(
+                    name=str(data.get("name") or ""),
+                    series_title=str(data.get("series_title") or ""),
+                    tmdb_id=data.get("tmdb_id") if isinstance(data.get("tmdb_id"), int) else None,
+                    tmdb_kind=str(data.get("tmdb_kind") or "tv"),
+                    season_hint=data.get("season_hint") if isinstance(data.get("season_hint"), int) else None,
+                    foreign_lang=str(data.get("foreign_lang") or ""),
+                    zh_variant=str(data.get("zh_variant") or "zh-CN"),
+                )
+                return {"ok": True, "memory": mem, "memories": store.list_memories()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def update_translation_memory(self, memory_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            with _open_memory_store() as store:
+                mem = store.update_memory(memory_id, payload or {})
+                return {"ok": True, "memory": mem, "memories": store.list_memories()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def delete_translation_memory(self, memory_id: str) -> dict[str, Any]:
+        try:
+            with _open_memory_store() as store:
+                deleted = store.delete_memory(memory_id)
+                memories = store.list_memories()
+            cur = load_settings()
+            if cur.get("trans_memory_id") == memory_id:
+                save_settings({"trans_memory_id": "", "trans_memory_enabled": False})
+            return {"ok": True, "deleted": deleted, "memories": memories}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def check_memory_series_match(self, memory_id: str, context: dict[str, Any] | None = None) -> dict[str, Any]:
+        ctx = context or {}
+        try:
+            from core.translation_memory import extract_tmdb_identity
+
+            tmdb_id, _kind, series_title = extract_tmdb_identity(ctx.get("film_metadata"))
+            if not tmdb_id and isinstance(ctx.get("tmdb_id"), int):
+                tmdb_id = ctx["tmdb_id"]
+            if not series_title:
+                series_title = str(ctx.get("series_title") or "")
+            media_name = str(ctx.get("media_name") or "") or (STATE.video_path.name if STATE.video_path else "")
+            with _open_memory_store() as store:
+                res = store.check_series_compatibility(
+                    memory_id,
+                    tmdb_id=tmdb_id,
+                    series_title=series_title,
+                    media_name=media_name,
+                    manual_override=bool(ctx.get("manual_override", False)),
+                )
+                return {"ok": True, **res}
+        except Exception as exc:
+            return {"ok": False, "compatible": False, "message": str(exc)}
+
+    def pick_memory_import_files(self, memory_id: str) -> dict[str, Any]:
+        if not STATE.window:
+            return {"ok": False}
+        selected = STATE.window.create_file_dialog(
+            DIALOG_OPEN,
+            allow_multiple=True,
+            file_types=("参考字幕文件 (*.srt;*.ass;*.ssa;*.vtt)",),
+        )
+        if not selected:
+            return {"ok": False, "cancelled": True}
+        return self.preview_memory_import_paths(memory_id, list(selected))
+
+    def preview_memory_import_paths(
+        self,
+        memory_id: str,
+        paths: list[str],
+        manual_pairs: list[dict[str, str]] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            with _open_memory_store() as store:
+                plan = store.plan_import_files(memory_id, list(paths or []), manual_pairs=manual_pairs)
+                return {"ok": True, **plan}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def stop_memory_task(self) -> dict[str, Any]:
+        return self.stop_season_translation()
+
+    def start_memory_import(self, memory_id: str, plan_items: list[dict[str, Any]]) -> dict[str, Any]:
+        if not memory_id:
+            return {"ok": False, "error": "请先选择或新建一个翻译记忆库。"}
+        if not isinstance(plan_items, list) or not plan_items:
+            return {"ok": False, "error": "没有待导入的字幕文件。"}
+        stop = threading.Event()
+        if not STATE.try_start_task("正在本地导入参考字幕…", 3, season_stop=stop):
+            return {"ok": False, "error": "已有后台任务正在运行中，请稍候…"}
+
+        def worker() -> None:
+            try:
+                with _open_memory_store() as store:
+                    res = store.import_planned_items(
+                        memory_id,
+                        plan_items,
+                        progress=lambda msg, pct: STATE.set_task(True, msg, pct),
+                        stop=stop,
+                    )
+                    memories = store.list_memories()
+                parts = [f"导入 {res['imported_files']} 项"]
+                if res["added_active"]:
+                    parts.append(f"新增有效对白 {res['added_active']} 条")
+                if res["added_pending"]:
+                    parts.append(f"待核对 {res['added_pending']} 条")
+                if res["skipped_files"]:
+                    parts.append(f"跳过 {res['skipped_files']} 项")
+                if res["failed_files"]:
+                    parts.append(f"失败 {res['failed_files']} 项")
+                prefix = "参考字幕导入已停止：" if res["stopped"] else "参考字幕本地导入完成："
+                msg = prefix + "，".join(parts)
+                STATE.set_task(
+                    False,
+                    msg,
+                    100,
+                    result={"kind": "memory_import", "memories": memories, **res},
+                )
+            except Exception as exc:
+                _report_failure(exc)
+                STATE.set_task(False, "", 0, error=f"导入参考字幕失败：{exc}")
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True}
+
+    def estimate_memory_analysis(self, memory_id: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+        merged = save_settings(settings or {}) if settings else load_settings()
+        trans_cfg = _build_trans_cfg(merged)
+        try:
+            with _open_memory_store() as store:
+                est = store.estimate_memory_analysis(memory_id, trans_cfg)
+                return {"ok": True, **est}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def start_memory_analysis(self, memory_id: str, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+        merged = save_settings(settings or {}) if settings else load_settings()
+        trans_cfg = _build_trans_cfg(merged)
+        if trans_cfg.get("provider") != "llm":
+            return {"ok": False, "error": "免配置免费引擎不支持 AI 分析学习，请先切换为 AI 影视精翻 Agent。"}
+        stop = threading.Event()
+        if not STATE.try_start_task("正在启动前季字幕 AI 分析学习…", 3, season_stop=stop):
+            return {"ok": False, "error": "已有后台任务正在运行中，请稍候…"}
+
+        def worker() -> None:
+            try:
+                with _open_memory_store() as store:
+                    res = store.analyze_memory_with_llm(
+                        memory_id,
+                        trans_cfg,
+                        progress=lambda msg, pct: STATE.set_task(True, msg, pct),
+                        stop=stop,
+                    )
+                    memories = store.list_memories()
+                parts = [f"完成 {res['completed_batches']}/{res['total_batches']} 批"]
+                if res["saved_terms"]:
+                    parts.append(f"建议术语 {res['saved_terms']} 条")
+                if res["saved_conflicts"]:
+                    parts.append(f"发现冲突译名 {res['saved_conflicts']} 条")
+                if res["saved_relationships"]:
+                    parts.append(f"人物关系 {res['saved_relationships']} 条")
+                if res["failed_batches"]:
+                    parts.append(f"失败 {res['failed_batches']} 批（已保留已完成结果）")
+                prefix = "AI 分析学习已停止：" if res["stopped"] else "AI 分析学习完成："
+                msg = prefix + "，".join(parts)
+                STATE.set_task(
+                    False,
+                    msg,
+                    100,
+                    result={"kind": "memory_analysis", "memories": memories, **res},
+                )
+            except Exception as exc:
+                _report_failure(exc)
+                STATE.set_task(False, "", 0, error=str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True}
+
+    def upsert_memory_term(self, memory_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        data = payload or {}
+        try:
+            with _open_memory_store() as store:
+                mem = store.upsert_term(
+                    memory_id,
+                    source_term=str(data.get("source_term") or ""),
+                    target_term=str(data.get("target_term") or ""),
+                    category=str(data.get("category") or "term"),
+                    aliases=data.get("aliases") if isinstance(data.get("aliases"), list) else None,
+                    context_note=str(data.get("context_note") or ""),
+                    status=str(data.get("status") or "confirmed"),
+                    origin="manual",
+                    is_ambiguous=bool(data.get("is_ambiguous", False)),
+                    term_id=int(data["term_id"]) if data.get("term_id") is not None else None,
+                )
+                return {"ok": True, "memory": mem, "memories": store.list_memories()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def update_memory_term_status(
+        self, memory_id: str, term_id: int, status: str, target_term: str | None = None
+    ) -> dict[str, Any]:
+        try:
+            with _open_memory_store() as store:
+                mem = store.update_term_status(memory_id, int(term_id), status, target_term=target_term)
+                return {"ok": True, "memory": mem, "memories": store.list_memories()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def delete_memory_term(self, memory_id: str, term_id: int) -> dict[str, Any]:
+        try:
+            with _open_memory_store() as store:
+                mem = store.delete_term(memory_id, int(term_id))
+                return {"ok": True, "memory": mem, "memories": store.list_memories()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def upsert_memory_relationship(self, memory_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        data = payload or {}
+        try:
+            with _open_memory_store() as store:
+                mem = store.upsert_relationship(
+                    memory_id,
+                    speaker=str(data.get("speaker") or ""),
+                    addressee=str(data.get("addressee") or ""),
+                    address_term=str(data.get("address_term") or ""),
+                    relation=str(data.get("relation") or ""),
+                    politeness=str(data.get("politeness") or ""),
+                    scene_note=str(data.get("scene_note") or ""),
+                    status=str(data.get("status") or "confirmed"),
+                    origin="manual",
+                    rel_id=int(data["rel_id"]) if data.get("rel_id") is not None else None,
+                )
+                return {"ok": True, "memory": mem, "memories": store.list_memories()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def delete_memory_relationship(self, memory_id: str, rel_id: int) -> dict[str, Any]:
+        try:
+            with _open_memory_store() as store:
+                mem = store.delete_relationship(memory_id, int(rel_id))
+                return {"ok": True, "memory": mem, "memories": store.list_memories()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def update_memory_example_status(self, memory_id: str, example_id: int, review_status: str) -> dict[str, Any]:
+        try:
+            with _open_memory_store() as store:
+                mem = store.update_example_status(memory_id, int(example_id), review_status)
+                return {"ok": True, "memory": mem, "memories": store.list_memories()}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
 

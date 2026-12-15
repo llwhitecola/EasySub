@@ -7,6 +7,7 @@ import { call } from "./bridge.js";
 import { seekTo } from "./player.js";
 import { isMotion, trimMotionTime } from "./motion-path.js";
 import { filmMetadataForTranslation } from "./tmdb.js";
+import { activeMemoryOverride } from "./memory.js";
 
 /** Offer to undo the step that was just made, and only that one. */
 const undoAction = () => {
@@ -272,7 +273,14 @@ export async function translateCue(idx) {
   const filmMetadata = await filmMetadataForTranslation();
   if (state.mediaId !== media || state.subtitles[idx] !== cue) return;
   if (!unchanged(idx)) return toast("这句字幕已修改，请重新补全");
-  const res = await call("smart_fix_single_orphan_or_translate", before, idx, filmMetadata);
+  const res = await call(
+    "smart_fix_single_orphan_or_translate",
+    before,
+    idx,
+    filmMetadata,
+    state.videoName || state.subtitleFileName || "",
+    activeMemoryOverride(),
+  );
   if (state.mediaId !== media) return;
   if (!res.ok || !Array.isArray(res.subtitles)) {
     if (res.error) toast(res.error, { type: "error" });

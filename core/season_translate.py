@@ -132,13 +132,15 @@ def translate_season(
     progress: Callable[[str, int], None],
     stop: Event,
 ) -> dict[str, Any]:
-    from core.media_ai import TranslationStats, translate_subtitles
+    from core.media_ai import TranslationStats, _resolve_translation_langs, translate_subtitles
+    from core.translation_memory import open_memory_session_from_config
 
     episodes = metadata.get("episodes") or {}
     shared = {key: value for key, value in metadata.items() if key != "episodes"}
+    base_cfg = config_for(shared)
     season_target = ""
     if direction == "zh_to_en":
-        target_setting = str(config_for(shared).get("foreign_lang") or "auto").strip()
+        target_setting = str(base_cfg.get("foreign_lang") or "auto").strip()
         if target_setting in ("", "auto"):
             progress("正在识别整季的目标语种…", 3)
             season_target = _detect_season_target(files, stop)
@@ -146,65 +148,90 @@ def translate_season(
     source_label = "外语" if source_field == "en" else "中文"
     accumulated_glossary: dict[str, tuple[str, str]] = {}
     results = []
-    for index, item in enumerate(files):
-        if stop.is_set():
-            break
-        path = Path(item["path"])
-        dest = output_dir / f"{path.stem}.双语.srt"
-        row = {"path": item["path"], "name": item["name"]}
-        results.append(row)
 
-        def report(message: str, percent: int) -> None:
-            overall = 4 + int(95 * (index + max(0, min(percent, 100)) / 100) / len(files))
-            progress(f"{index + 1}/{len(files)} · {path.name} · {message}", overall)
+    # Open the selected translation memory once for the entire season to avoid per-episode reloads.
+    shared_mem_session = None
+    owned_mem_store = None
+    if base_cfg.get("provider") == "llm" and isinstance(base_cfg.get("memory"), dict) and base_cfg["memory"].get("enabled"):
+        sample_cfg = {**base_cfg, **({"foreign_lang": season_target} if season_target else {})}
+        s_lang, t_lang = _resolve_translation_langs(direction, sample_cfg)
+        if direction == "en_to_zh" and s_lang in ("", "auto"):
+            detected_fl = _detect_season_target(files, stop)
+            if detected_fl:
+                s_lang = detected_fl
+        shared_mem_session, owned_mem_store = open_memory_session_from_config(
+            sample_cfg, direction=direction, src_lang=s_lang, to_lang=t_lang,
+        )
 
-        report("读取字幕", 0)
-        if dest.is_file():
-            row.update(status="skipped", output=str(dest))
-            continue
-        try:
-            subtitles = load_subtitle_file(path)
-            if not subtitles:
-                raise ValueError("没有读取到带时间轴的字幕。")
-            if not any((cue.get(source_field) or "").strip() for cue in subtitles):
-                raise ValueError(f"没有识别到{source_label}原文，请检查翻译方向和字幕语种。")
-        except (OSError, ValueError) as exc:
-            row.update(status="failed", error=str(exc))
-            continue
+    try:
+        for index, item in enumerate(files):
+            if stop.is_set():
+                break
+            path = Path(item["path"])
+            dest = output_dir / f"{path.stem}.双语.srt"
+            row = {"path": item["path"], "name": item["name"]}
+            results.append(row)
 
-        episode = None if item["multiple"] else item["episode"]
-        context = {**shared, "episode": episode, **episodes.get(str(episode), {})}
-        stats: TranslationStats = {}
-        ep_glossary: list[tuple[str, str]] = []
-        try:
-            config = config_for(context)
-            if season_target:
-                config = {**config, "foreign_lang": season_target}
-            # Preserve punctuation inside model-generated terms. Only user input uses comma syntax.
-            translated = translate_subtitles(
-                subtitles, direction=direction, overwrite_existing=overwrite,
-                config=config, progress=report, stats=stats,
-                inherited_glossary=list(accumulated_glossary.values()),
-                discovered_glossary_out=ep_glossary,
-            )
-            for src_term, dst_term in ep_glossary:
-                accumulated_glossary.setdefault(src_term.casefold(), (src_term, dst_term))
-        except Exception as exc:
-            # The remaining files use the same provider and configuration.
-            row.update(status="failed", error=str(exc))
-            break
+            def report(message: str, percent: int) -> None:
+                overall = 4 + int(95 * (index + max(0, min(percent, 100)) / 100) / len(files))
+                progress(f"{index + 1}/{len(files)} · {path.name} · {message}", overall)
 
-        missing = stats["missing"]
-        if missing:
-            dest = dest.with_stem(f"{dest.stem}.待补译")
-        try:
-            saved = _write_new_subtitle(dest, export_srt(translated), keep_both=bool(missing))
-            row.update(status="partial" if missing else "done", output=str(saved), **stats)
-        except FileExistsError:
-            row.update(status="skipped", output=str(dest))
-        except (OSError, ValueError) as exc:
-            row.update(status="failed", error=str(exc))
-        if stats.get("service_error"):
-            break
+            report("读取字幕", 0)
+            if dest.is_file():
+                row.update(status="skipped", output=str(dest))
+                continue
+            try:
+                subtitles = load_subtitle_file(path)
+                if not subtitles:
+                    raise ValueError("没有读取到带时间轴的字幕。")
+                if not any((cue.get(source_field) or "").strip() for cue in subtitles):
+                    raise ValueError(f"没有识别到{source_label}原文，请检查翻译方向和字幕语种。")
+            except (OSError, ValueError) as exc:
+                row.update(status="failed", error=str(exc))
+                continue
 
-    return {"files": results, "total": len(files), "stopped": stop.is_set()}
+            episode = None if item["multiple"] else item["episode"]
+            context = {**shared, "episode": episode, **episodes.get(str(episode), {})}
+            stats: TranslationStats = {}
+            ep_glossary: list[tuple[str, str]] = []
+            try:
+                config = config_for(context)
+                if season_target:
+                    config = {**config, "foreign_lang": season_target}
+                if shared_mem_session is not None:
+                    shared_mem_session.begin_run()
+                    config = {**config, "memory_session": shared_mem_session}
+                # Preserve punctuation inside model-generated terms. Only user input uses comma syntax.
+                translated = translate_subtitles(
+                    subtitles, direction=direction, overwrite_existing=overwrite,
+                    config=config, progress=report, stats=stats,
+                    inherited_glossary=list(accumulated_glossary.values()),
+                    discovered_glossary_out=ep_glossary,
+                )
+                for src_term, dst_term in ep_glossary:
+                    accumulated_glossary.setdefault(src_term.casefold(), (src_term, dst_term))
+            except Exception as exc:
+                # The remaining files use the same provider and configuration.
+                row.update(status="failed", error=str(exc))
+                break
+
+            missing = stats["missing"]
+            if missing:
+                dest = dest.with_stem(f"{dest.stem}.待补译")
+            try:
+                saved = _write_new_subtitle(dest, export_srt(translated), keep_both=bool(missing))
+                row.update(status="partial" if missing else "done", output=str(saved), **stats)
+            except FileExistsError:
+                row.update(status="skipped", output=str(dest))
+            except (OSError, ValueError) as exc:
+                row.update(status="failed", error=str(exc))
+            if stats.get("service_error"):
+                break
+    finally:
+        if owned_mem_store is not None:
+            owned_mem_store.close()
+
+    out: dict[str, Any] = {"files": results, "total": len(files), "stopped": stop.is_set()}
+    if shared_mem_session is not None:
+        out["memory_summary"] = shared_mem_session.total_stats_summary()
+    return out

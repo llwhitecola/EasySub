@@ -520,6 +520,47 @@
                 <label class="switch"><input type="checkbox" id="aiReviewMode" aria-describedby="aiReviewHint" /><span>AI 二次审校</span></label>
                 <span class="hint" id="aiReviewHint">用当前模型复查新译文的错漏、称谓和语气。会增加模型调用和耗时，可能产生额外费用。</span>
               </div>
+              <details class="tm-section" id="tmSection">
+                <summary class="tm-summary">
+                  <span class="tm-summary-title"><svg class="i"><use href="#i-book"/></svg>前季字幕学习 / 翻译记忆库</span>
+                  <span class="tm-badge" id="tmBadge">未启用</span>
+                </summary>
+                <div class="tm-body stack">
+                  <div class="tm-head-row">
+                    <label class="switch"><input type="checkbox" id="aiMemoryEnabled" /><span>使用前季翻译记忆</span></label>
+                    <span class="hint" id="tmActiveTag"></span>
+                  </div>
+                  <div class="tm-select-row">
+                    <label class="lbl tm-select-lbl"><span>当前记忆库</span><select class="field" id="aiMemoryId" aria-label="选择翻译记忆库"><option value="">未选择记忆库</option></select></label>
+                    <div class="tm-btn-pair">
+                      <button class="btn btn-sm" type="button" id="btnTmNew">新建</button>
+                      <button class="btn btn-sm" type="button" id="btnTmManage">管理</button>
+                    </div>
+                  </div>
+                  <div class="tm-actions">
+                    <button class="btn btn-sm" type="button" id="btnTmImport">导入参考字幕</button>
+                    <button class="btn btn-sm" type="button" id="btnTmAnalyze">AI 分析学习</button>
+                    <button class="btn btn-sm" type="button" id="btnTmInspect">查看学习结果</button>
+                  </div>
+                  <p class="hint tm-stats" id="tmStats">尚未选择记忆库</p>
+                  <div class="tm-opts">
+                    <label class="tm-chk"><input type="checkbox" id="aiMemoryUseTerms" checked /><span>人名与术语</span></label>
+                    <label class="tm-chk"><input type="checkbox" id="aiMemoryUseStyle" checked /><span>字幕风格</span></label>
+                    <label class="tm-chk"><input type="checkbox" id="aiMemoryUseExamples" checked /><span>历史相似对白</span></label>
+                    <label class="tm-chk"><input type="checkbox" id="aiMemoryUseRelationships" checked /><span>人物关系与称谓</span></label>
+                    <label class="tm-chk" id="wrapTmReviewOpt"><input type="checkbox" id="aiMemoryUseInReview" checked /><span>二次审校时参考记忆</span></label>
+                  </div>
+                  <div class="tm-notice" id="tmSeriesNotice" hidden>
+                    <span id="tmSeriesNoticeText"></span>
+                    <div class="tm-notice-acts">
+                      <button class="btn btn-sm" type="button" id="btnTmBindCurrent">绑定当前剧集</button>
+                      <button class="btn btn-sm" type="button" id="btnTmAllowOnce">本次仍使用此库</button>
+                      <button class="btn btn-ghost btn-sm" type="button" id="btnTmDisableNow">暂停使用</button>
+                    </div>
+                  </div>
+                  <p class="hint">本地导入、索引与检索均在本机完成；仅点击“AI 分析学习”或开启记忆翻译时，会将相关片段发送给所选模型。</p>
+                </div>
+              </details>
               <div class="lbl" id="wrapPrompt" hidden><span>提示词（选内置人设时作为补充要求，选“自定义”时完全接管）</span><pre class="prompt-base" id="promptBase"></pre><textarea class="field" id="aiCustomPrompt" rows="3" spellcheck="false" placeholder="例如：保持冷峻克制的硬汉台词风格，军事呼号保留简写"></textarea></div>
             </div>
 
@@ -807,6 +848,145 @@
       <label class="pal-in"><svg class="i"><use href="#i-search"/></svg><input id="palInput" type="text" spellcheck="false" autocomplete="off" placeholder="搜索功能或台词，#12 跳到第 12 句，1:30 跳到时间" data-autofocus aria-controls="palList" /></label>
       <div class="pal-list" id="palList" role="listbox"></div>
       <footer class="pal-foot"><span><kbd>↑</kbd><kbd>↓</kbd>选择</span><span><kbd>Enter</kbd>执行</span><span><kbd>Esc</kbd>关闭</span></footer>
+    </div>
+  </div>
+
+  <!-- Translation Memory Manager -->
+  <div class="modal" id="modalMemory" role="dialog" aria-modal="true" aria-labelledby="ttlMemory" hidden>
+    <div class="sheet sheet-wide sheet-memory">
+      <header class="sheet-head">
+        <div>
+          <h2 id="ttlMemory">前季字幕学习 · 翻译记忆库</h2>
+          <p class="head-note" id="tmModalSub">关闭此窗口不会影响当前编辑器中的字幕与工程</p>
+        </div>
+        <button class="icon-btn modal-x" type="button" data-close aria-label="关闭"><svg class="i"><use href="#i-close"/></svg></button>
+      </header>
+      <div class="tm-modal-bar">
+        <div class="seg" id="tmTabs" role="tablist" aria-label="记忆库管理标签">
+          <button type="button" role="tab" aria-selected="true" data-value="libraries">记忆库列表</button>
+          <button type="button" role="tab" aria-selected="false" data-value="import">导入参考字幕</button>
+          <button type="button" role="tab" aria-selected="false" data-value="terms">术语与称谓</button>
+          <button type="button" role="tab" aria-selected="false" data-value="style">风格与例句</button>
+        </div>
+        <select class="field field-sm tm-modal-select" id="tmModalSelect" aria-label="当前管理的记忆库"></select>
+      </div>
+      <div class="sheet-body" id="tmModalBody">
+        <!-- Tab 1: Libraries -->
+        <div class="stack" data-tmpane="libraries">
+          <div class="tm-card stack">
+            <h4>新建翻译记忆库</h4>
+            <div class="grid-3">
+              <label class="lbl"><span>记忆库名称</span><input class="field field-sm" id="tmNewName" type="text" placeholder="例如：剧名 · 第一季" /></label>
+              <label class="lbl"><span>所属剧名（防跨剧串库）</span><input class="field field-sm" id="tmNewSeries" type="text" placeholder="留空默认取名称前缀" /></label>
+              <label class="lbl"><span>中文用字</span><select class="field field-sm" id="tmNewZhVariant"><option value="zh-CN">简体中文</option><option value="zh-TW">繁體中文</option></select></label>
+            </div>
+            <div class="row-acts between">
+              <label class="tm-chk" id="wrapTmNewBindTmdb" hidden><input type="checkbox" id="tmNewBindTmdb" checked /><span id="tmNewBindTmdbText">关联当前 TMDB 剧集</span></label>
+              <button class="btn btn-primary btn-sm" type="button" id="btnTmCreateSubmit">创建记忆库</button>
+            </div>
+          </div>
+          <div class="stack" id="tmLibraryList"></div>
+        </div>
+
+        <!-- Tab 2: Import -->
+        <div class="stack" data-tmpane="import" hidden>
+          <div class="tm-card stack">
+            <div class="box-head">
+              <h4>多选参考字幕并预览配对</h4>
+              <button class="btn btn-primary btn-sm" type="button" id="btnTmPickImport">选择字幕文件…</button>
+            </div>
+            <p class="hint">支持多选 SRT、ASS、SSA、VTT（含双语字幕、分离的中文+外语字幕，或纯中文风格样本）。本地解析、合轴与建索引完全离线，绝不修改或删除原始字幕文件。</p>
+            <div class="tm-manual-pair" id="tmManualPairBar" hidden>
+              <span>手动配对单语文件：</span>
+              <select class="field field-sm" id="tmPairForSel" aria-label="选择外语字幕"></select>
+              <select class="field field-sm" id="tmPairZhSel" aria-label="选择中文字幕"></select>
+              <button class="btn btn-sm" type="button" id="btnTmAddManualPair">配对预览</button>
+            </div>
+            <div class="tm-list" id="tmImportPreview"></div>
+            <div class="row-acts between" id="tmImportFooter" hidden>
+              <span class="hint" id="tmImportSummary"></span>
+              <button class="btn btn-primary btn-sm" type="button" id="btnTmRunImport">开始本地导入</button>
+            </div>
+          </div>
+          <div class="tm-card stack">
+            <h4>已导入来源文件</h4>
+            <div class="tm-list" id="tmSourceFileList"></div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Terms & Relationships -->
+        <div class="stack" data-tmpane="terms" hidden>
+          <div class="tm-card stack">
+            <div class="box-head">
+              <h4>术语与专有名词</h4>
+              <div class="tm-filter-row">
+                <input class="field field-sm" id="tmTermSearch" type="search" placeholder="搜索原文或译名…" />
+                <select class="field field-sm" id="tmTermStatusFilter" aria-label="筛选术语状态">
+                  <option value="all">全部状态</option>
+                  <option value="confirmed">已确认（可锁定）</option>
+                  <option value="suggested">待核对建议</option>
+                  <option value="conflict">冲突候选</option>
+                  <option value="disabled">已禁用</option>
+                </select>
+              </div>
+            </div>
+            <div class="tm-add-row">
+              <input class="field field-sm" id="tmAddSrc" type="text" placeholder="原文（如 Jo / リン）" />
+              <input class="field field-sm" id="tmAddDst" type="text" placeholder="译名（如 乔 / 凛）" />
+              <select class="field field-sm" id="tmAddCat" aria-label="类别"><option value="person">人名</option><option value="place">地名</option><option value="org">组织</option><option value="term">专词</option><option value="title">称谓</option></select>
+              <input class="field field-sm" id="tmAddCtx" type="text" placeholder="适用语境（选填）" />
+              <button class="btn btn-sm" type="button" id="btnTmAddTerm">添加并确认</button>
+            </div>
+            <div class="tm-list" id="tmTermList"></div>
+          </div>
+
+          <div class="tm-card stack">
+            <h4>人物关系与称谓</h4>
+            <div class="tm-add-row">
+              <input class="field field-sm" id="tmRelFrom" type="text" placeholder="说话人（如 艾米）" />
+              <input class="field field-sm" id="tmRelTo" type="text" placeholder="对象（如 乔）" />
+              <input class="field field-sm" id="tmRelAddr" type="text" placeholder="称呼（如 老师）" />
+              <input class="field field-sm" id="tmRelRole" type="text" placeholder="关系/敬语（如 师生·敬语）" />
+              <button class="btn btn-sm" type="button" id="btnTmAddRel">添加称谓</button>
+            </div>
+            <div class="tm-list" id="tmRelList"></div>
+          </div>
+        </div>
+
+        <!-- Tab 4: Style & Examples -->
+        <div class="stack" data-tmpane="style" hidden>
+          <div class="tm-card stack">
+            <div class="box-head">
+              <h4>语言风格摘要（可人工修订）</h4>
+              <button class="btn btn-sm" type="button" id="btnTmSaveStyle">保存风格摘要</button>
+            </div>
+            <textarea class="field" id="tmStyleSummary" rows="3" spellcheck="false" placeholder="记录口语程度、标点习惯、俚语、敬语与角色口头禅…"></textarea>
+            <p class="hint" id="tmStyleMeta"></p>
+          </div>
+          <div class="tm-card stack">
+            <div class="box-head">
+              <h4>已学习例句与来源追溯</h4>
+              <div class="tm-filter-row">
+                <input class="field field-sm" id="tmExampleSearch" type="search" placeholder="检索例句或集号…" />
+                <select class="field field-sm" id="tmExampleFilter" aria-label="筛选例句">
+                  <option value="all">全部例句</option>
+                  <option value="active">有效双语</option>
+                  <option value="pending">待核对（低置信）</option>
+                  <option value="mono">单语样本</option>
+                </select>
+              </div>
+            </div>
+            <div class="tm-list" id="tmExampleList"></div>
+          </div>
+        </div>
+
+        <div class="progress" id="tmProgress" hidden><div id="tmDial"></div><p></p><button class="btn btn-sm season-stop" type="button" id="btnTmStop">停止</button></div>
+      </div>
+      <footer class="sheet-foot">
+        <span class="foot-hint" id="tmModalFootHint">所有修改立即保存到本机数据库</span>
+        <button class="btn btn-sm" type="button" id="btnTmModalAnalyze">AI 分析学习</button>
+        <button class="btn btn-primary btn-sm" type="button" data-close>完成</button>
+      </footer>
     </div>
   </div>
 

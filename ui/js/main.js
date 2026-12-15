@@ -195,7 +195,7 @@ async function boot() {
     renderPresets();
   }
   if (data.settings) {
-    populateSettings(data.settings);
+    populateSettings(data.settings, data.memories || []);
     applyPrefs(data.settings.ui || {});
   }
   if (data.settings_warning) toast(data.settings_warning, { type: "error", ms: 12000 });

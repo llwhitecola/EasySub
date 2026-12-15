@@ -1,7 +1,7 @@
 /* TMDB lookup for the active video or a subtitle-only project. */
 import { byId, h } from "./util.js";
 import { callQuiet } from "./bridge.js";
-import { on, state } from "./store.js";
+import { emit, on, state } from "./store.js";
 
 let source = "";
 let sourceRevision = 0;
@@ -37,6 +37,7 @@ function paintCandidates(items) {
 
 function paintMetadata(item) {
   metadata = item;
+  emit("tmdb-changed", item);
   byId("tmdbMatch").hidden = !item;
   if (!item) return;
   byId("tmdbTitle").textContent = label(item);
@@ -150,6 +151,10 @@ export function setTmdbSeason(batch, enabled) {
   season.value = batch?.season ?? 1;
   season.readOnly = Number.isInteger(batch?.season);
   setSource(batch ? batch.lookup_name : editorSource);
+}
+
+export function currentTmdbMetadata() {
+  return metadata;
 }
 
 export async function filmMetadataForTranslation() {
