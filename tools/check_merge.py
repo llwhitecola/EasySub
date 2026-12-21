@@ -605,7 +605,7 @@ def check_zh_sdh_alignment_punct_and_anim_blur() -> None:
     assert p_subs[0]["zh"] == "他总得出门吧", p_subs[0]
     assert p_subs[1]["zh"] == "那上学呢", p_subs[1]
     assert p_subs[2]["zh"] == "火车", p_subs[2]
-    assert p_subs[3]["zh"] == "哎哟…", p_subs[3]
+    assert p_subs[3]["zh"] == "哎哟……", p_subs[3]
 
     # 4) export_ass must NOT emit redundant leading \blur when anim tag already sets initial \blur
     lyric_cue = {

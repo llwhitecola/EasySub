@@ -3333,8 +3333,12 @@ def _normalize_zh_single_turn_punct(zh_raw: str) -> str:
         return ""
     zh = _fix_common_zh_subtitle_typos(zh)
     if has_cjk(zh):
-        # Convert ASCII '...' to Chinese ellipsis '……'
+        # Convert ASCII '...' and single '…' to standard Chinese double ellipsis '……'
         zh = re.sub(r"\.{3,}", "……", zh)
+        zh = re.sub(r"…+", "……", zh)
+        # Convert paired ASCII straight double quotes inside CJK text to Chinese curly quotes
+        if '"' in zh and zh.count('"') % 2 == 0:
+            zh = re.sub(r'"([^"]+)"', r"“\1”", zh)
     # Strip stray trailing slash or single dash artifacts (e.g. '他总得出门吧 /', '那上学呢 /？', '火车！-！', '哎哟…-')
     zh = re.sub(r"\s*/\s*([？！?!。，,]*)$", r"\1", zh)
     zh = re.sub(r"([！？?!])\s*[-－]\s*[！？?!]+$", r"\1", zh)
@@ -5521,22 +5525,29 @@ def _ass_fade(
     return f"\\fade({a1},{a2},{a3},0,{hold_start - start},{hold_end - start},{end - start})"
 
 
-def _estimate_text_px_width(txt: str, fsize: float, sx: float) -> float:
+_WIDE_LATIN_FONT_RE = re.compile(
+    r"avant\s*garde|futura|century\s*gothic|montserrat|poppins|nunito|verdana|tahoma",
+    re.IGNORECASE,
+)
+
+
+def _estimate_text_px_width(txt: str, fsize: float, sx: float, font_name: str = "") -> float:
     """Character-class aware pixel width estimate on a 1920x1080 ASS canvas."""
     sx_factor = max(0.5, sx / 100.0)
+    latin_font_mult = 1.12 if (font_name and _WIDE_LATIN_FONT_RE.search(font_name)) else 1.0
     w = 0.0
     for ch in txt:
         cp = ord(ch)
         if cp > 0x2E7F:
             w += fsize * sx_factor
         elif ch in "ijlI1|.,:;!'` ":
-            w += fsize * 0.28 * sx_factor
+            w += fsize * 0.28 * sx_factor * latin_font_mult
         elif ch in "mwMW@%&":
-            w += fsize * 0.72 * sx_factor
+            w += fsize * 0.72 * sx_factor * latin_font_mult
         elif "A" <= ch <= "Z":
-            w += fsize * 0.58 * sx_factor
+            w += fsize * 0.58 * sx_factor * latin_font_mult
         else:
-            w += fsize * 0.48 * sx_factor
+            w += fsize * 0.48 * sx_factor * latin_font_mult
     return w
 
 
@@ -5554,22 +5565,23 @@ def smart_wrap_subtitle_line(
     margin_lr: int,
     *,
     literal: bool = False,
+    font_name: str = "",
 ) -> tuple[str, int]:
     # Measure and wrap the visible text first. Breaking an escape pair can hide
     # the rest of a line in libass. Existing ASS callers retain explicit breaks.
-    lines, count = _wrapped_lines(txt, fsize, sx, margin_lr, literal)
+    lines, count = _wrapped_lines(txt, fsize, sx, margin_lr, literal, font_name=font_name)
     return r"\N".join(_escape_ass_text(line) if literal else line for line in lines), count
 
 
 def _wrapped_lines(
-    txt: str, fsize: float, sx: float, margin_lr: int, literal: bool,
+    txt: str, fsize: float, sx: float, margin_lr: int, literal: bool, *, font_name: str = "",
 ) -> tuple[list[str], int]:
     """
     Spatial Syntactic Balanced Wrapper for ASS / SUP export:
       - Keeps normal lines on 1 crisp single line.
-      - When a line exceeds comfortable reading width (~1600px for Latin, ~1820px for CJK),
+      - When a line exceeds comfortable reading width (~1500px for Latin, ~1820px for CJK),
         inserts explicit `\\N` at the optimal syntactic midpoint so libass / VSFilterMod
-        never stretches 90+ chars edge-to-edge or breaks inside 'with / Eric' or 'the / books',
+        never stretches 80+ chars edge-to-edge or collides with the upper bilingual line,
         and returns the exact visual line count so `top_mv` never has a phantom line gap!
     """
     clean = (txt or "").strip()
@@ -5582,14 +5594,14 @@ def _wrapped_lines(
         if not segs:
             return [], 1
         total_ln = sum(
-            max(1, int(math.ceil(_estimate_text_px_width(seg, fsize, sx) / hard_avail_w)))
+            max(1, int(math.ceil(_estimate_text_px_width(seg, fsize, sx, font_name) / hard_avail_w)))
             for seg in segs
         )
         return segs, total_ln
 
     is_cjk = has_cjk(clean) or has_jp_kana(clean) or has_hangul(clean)
-    comfort_w = min(hard_avail_w, 1820.0 if is_cjk else 1600.0)
-    est_w = _estimate_text_px_width(clean, fsize, sx)
+    comfort_w = min(hard_avail_w, 1820.0 if is_cjk else 1500.0)
+    est_w = _estimate_text_px_width(clean, fsize, sx, font_name)
 
     # Multi-speaker lines: wrap cleanly at a speaker turn boundary rather than
     # jamming 3+ speakers onto one line or splitting mid-utterance.
@@ -5602,16 +5614,16 @@ def _wrapped_lines(
         for k in range(1, len(turns)):
             top = "- " + " - ".join(turns[:k])
             bot = "- " + " - ".join(turns[k:])
-            wt = _estimate_text_px_width(top, fsize, sx)
-            wb = _estimate_text_px_width(bot, fsize, sx)
+            wt = _estimate_text_px_width(top, fsize, sx, font_name)
+            wb = _estimate_text_px_width(bot, fsize, sx, font_name)
             penalty = abs(wt - wb) + (max(0.0, wt - hard_avail_w) + max(0.0, wb - hard_avail_w)) * 4.0
             if best_split is None or penalty < best_split[0]:
                 best_split = (penalty, top, bot)
         if best_split is not None:
             _, top, bot = best_split
             total_ln = (
-                max(1, int(math.ceil(_estimate_text_px_width(top, fsize, sx) / hard_avail_w)))
-                + max(1, int(math.ceil(_estimate_text_px_width(bot, fsize, sx) / hard_avail_w)))
+                max(1, int(math.ceil(_estimate_text_px_width(top, fsize, sx, font_name) / hard_avail_w)))
+                + max(1, int(math.ceil(_estimate_text_px_width(bot, fsize, sx, font_name) / hard_avail_w)))
             )
             return [top, bot], max(2, total_ln)
 
@@ -5624,7 +5636,7 @@ def _wrapped_lines(
 
     lines: list[str] = []
     for half in (l1, l2):
-        if _estimate_text_px_width(half, fsize, sx) > hard_avail_w * 0.96:
+        if _estimate_text_px_width(half, fsize, sx, font_name) > hard_avail_w * 0.96:
             sub1, sub2, _, _ = _find_tiered_split_point(half, target_ratio=0.5)
             if sub1 and sub2:
                 lines.extend([sub1, sub2])
@@ -5632,7 +5644,7 @@ def _wrapped_lines(
         lines.append(half)
 
     total_ln = sum(
-        max(1, int(math.ceil(_estimate_text_px_width(seg, fsize, sx) / hard_avail_w)))
+        max(1, int(math.ceil(_estimate_text_px_width(seg, fsize, sx, font_name) / hard_avail_w)))
         for seg in lines
     )
     return lines, max(len(lines), total_ln)
@@ -5869,8 +5881,12 @@ def export_ass(
         zh_margin_lr = int(zh_cfg.get("margin_l", 10)) + int(zh_cfg.get("margin_r", 11))
         en_margin_lr = int(en_cfg.get("margin_l", 15)) + int(en_cfg.get("margin_r", 15))
 
-        zh_wrapped, zh_lines = smart_wrap_subtitle_line(zh, zh_size_val, zh_scale_x, zh_margin_lr, literal=True)
-        en_wrapped, en_lines = smart_wrap_subtitle_line(en, en_size_val, en_scale_x, en_margin_lr, literal=True)
+        zh_wrapped, zh_lines = smart_wrap_subtitle_line(
+            zh, zh_size_val, zh_scale_x, zh_margin_lr, literal=True, font_name=str(zh_cfg.get("font") or "")
+        )
+        en_wrapped, en_lines = smart_wrap_subtitle_line(
+            en, en_size_val, en_scale_x, en_margin_lr, literal=True, font_name=str(en_cfg.get("font") or "")
+        )
 
         if lang_mode == "zh_only":
             if not zh_wrapped:
