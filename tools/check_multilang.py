@@ -1,4 +1,4 @@
-"""Offline regression suite for multi-language (JP / KO / EU / ZH-TW) parsing, ASR & translation.
+"""Offline regression suite for multi-language (JP / KO / EU / ZH-TW) parsing & translation.
 
     python tools/check_multilang.py
 """
@@ -353,17 +353,8 @@ def check_translation_missing_results() -> None:
     assert max(retry_sizes) <= 5 and 1 in retry_sizes
 
 
-def check_whisper_and_translation_agent() -> None:
-    # 1) Whisper track assignment must never drop Japanese Kanji lines into `zh`
-    assert not media_ai._is_whisper_zh_segment("ja", "ja", "先生、本当に大丈夫ですか？")
-    assert not media_ai._is_whisper_zh_segment("auto", "ja", "東京駅")
-    assert not media_ai._is_whisper_zh_segment("auto", "japanese", "約束だ")
-    assert not media_ai._is_whisper_zh_segment("auto", "ko", "선배님 안녕하세요")
-    assert media_ai._is_whisper_zh_segment("zh", "zh", "老师，真的没关系吗？")
-    assert media_ai._is_whisper_zh_segment("auto", "chinese", "我们走吧")
-    assert media_ai._is_whisper_zh_segment("yue", "yue", "唔好意思")
-
-    # 2) Multi-language proper-noun anchor mining (JP Katakana/honorifics, KO honorifics, EU/Cyrillic)
+def check_translation_agent() -> None:
+    # 1) Multi-language proper-noun anchor mining (JP Katakana/honorifics, KO honorifics, EU/Cyrillic)
     sample_bi = [
         {"zh": "芙莉莲大人在找费伦", "en": "フリーレン様がフェルンを探している"},
         {"zh": "道贤前辈昨天来过了", "en": "어제 도현 선배가 왔었어요"},
@@ -609,34 +600,6 @@ def check_provider_interruptions() -> None:
             assert not status["ok"] and "未返回可用内容" in status["error"]
 
 
-def check_asr_keeps_cues_after_translation_failure() -> None:
-    rows = [{"en": "Hello there.", "zh": "", "start_ms": 0, "end_ms": 1000}]
-    with tempfile.TemporaryDirectory() as td:
-        video = Path(td) / "test.mp4"
-        video.touch()
-        for base, attempts, reason in (
-            ("http://localhost/v1", 3, "无法连接翻译服务"),
-            ("https://example.test/v1", 0, "API Key"),
-        ):
-            state = app.AppState()
-            state.video_path = video
-            with (
-                patch.object(app, "STATE", state),
-                patch.object(app, "save_settings", return_value={"trans_provider": "llm", "llm_base": base}),
-                patch.object(app.threading, "Thread") as thread,
-                patch.object(media_ai, "transcribe_video", return_value=rows),
-                patch.object(media_ai, "_post_chat_completion", side_effect=httpx.ConnectError("offline")) as post,
-                patch.object(media_ai.time, "sleep"),
-            ):
-                thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
-                assert app.DesktopBridgeApi().start_ai_workflow("asr_and_translate", [], {})["ok"]
-            status = state.get_task()
-            assert not status["running"] and not status["error"]
-            assert status["result"]["subtitles"] == rows
-            assert "听写完成" in status["message"] and "翻译失败" in status["message"] and reason in status["message"]
-            assert post.call_count == attempts
-
-
 def check_ui_dom_bindings() -> None:
     import re
 
@@ -648,7 +611,7 @@ def check_ui_dom_bindings() -> None:
         js_ids.update(re.findall(r'byId\("([^"]+)"\)', txt))
     missing = js_ids - ids
     assert not missing, f"Missing DOM IDs referenced by JS: {missing}"
-    for required_id in ("aiAsrLang", "aiTransLang", "aiZhVariant", "aiTransPreset"):
+    for required_id in ("aiTransLang", "aiZhVariant", "aiTransPreset"):
         assert required_id in ids, f"Missing UI control #{required_id}"
 
 
@@ -658,9 +621,8 @@ if __name__ == "__main__":
     check_sdh_and_long_split_multilang()
     check_japanese_srt_and_smart_cleanup()
     check_translation_missing_results()
-    check_whisper_and_translation_agent()
+    check_translation_agent()
     check_translation_service_and_validation()
     check_provider_interruptions()
-    check_asr_keeps_cues_after_translation_failure()
     check_ui_dom_bindings()
-    print("All multi-language encoding, parsing, SDH, split, ASR & Agent translation checks passed.")
+    print("All multi-language encoding, parsing, SDH, split & Agent translation checks passed.")

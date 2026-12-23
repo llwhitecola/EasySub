@@ -39,7 +39,7 @@ def main() -> int:
     sha = hashlib.sha256(exe.read_bytes()).hexdigest()
     body += (
         f"\n\n### 下载\n\n下载下方 `{exe.name}`，免安装，双击即开（Windows 10 / 11 64 位）。\n\n"
-        "声波提取、AI 听写、特殊格式视频预览和蓝光 SUP 压制需要系统已安装 FFmpeg 并加入 PATH。\n\n"
+        "声波提取、特殊格式视频预览和蓝光 SUP 压制需要系统已安装 FFmpeg 并加入 PATH。\n\n"
         f"SHA-256：`{sha}`\n"
     )
 

@@ -179,7 +179,7 @@ function bindMedia() {
     pendingSeekMs = null;
     emit("play", false);
     emit("media-unplayable");
-    toast("这个视频的编码无法在预览窗播放，已切到时间轴模式：打轴、AI 听写和导出都不受影响", { ms: 7000 });
+    toast("这个视频的编码无法在预览窗播放，已切到时间轴模式：打轴、AI 翻译和导出都不受影响", { ms: 7000 });
   });
 }
 

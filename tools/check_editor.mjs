@@ -84,6 +84,7 @@ api.load_video_by_path = () => new Promise(resolve => {
   finishLoad = () => resolve({ ok: true, video_name: "film", matching_subtitle_path: "film.srt" });
 });
 api.get_video_waveform = async () => ({ ok: true, peaks: [1] });
+api.get_embedded_subtitles = async () => ({ ok: true, tracks: [] });
 api.load_subtitle_by_path = async () => ({ ok: true, subtitles: [{ ...original, en: "matched" }] });
 for (const edit of [true, false]) {
   const loading = loadVideo("film.mp4");
@@ -95,6 +96,25 @@ for (const edit of [true, false]) {
   await loading;
   assert.equal(state.subtitles[0].en, edit ? "edited during video conversion" : "matched");
 }
+
+// Auto-extract and auto-load embedded track when no external subtitle exists
+replaceCues([], "clear");
+api.load_video_by_path = async () => ({ ok: true, video_name: "show.mkv", matching_subtitle_path: null });
+api.get_embedded_subtitles = async () => ({
+  ok: true,
+  tracks: [{ sub_index: 0, extracted: true, label: "轨 #1 · 中文 (ASS)" }],
+  default_sub_index: 0,
+});
+api.load_embedded_subtitle = async () => ({
+  ok: true,
+  subtitles: [{ id: 1, start_ms: 0, end_ms: 1500, zh: "内嵌中文字幕", en: "" }],
+  count: 1,
+  track_label: "轨 #1 · 中文 (ASS)",
+});
+await loadVideo("show.mkv");
+await new Promise(r => setTimeout(r, 0));
+assert.equal(state.embeddedTracks.length, 1);
+assert.equal(state.subtitles[0].zh, "内嵌中文字幕");
 
 const { drawCue } = await import("../ui/js/subs-render.js");
 const painted = [];

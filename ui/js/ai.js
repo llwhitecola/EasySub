@@ -1,4 +1,4 @@
-/* AI dialog: Whisper dictation, free translation, and the film-translation agent. */
+/* AI dialog: free translation, season batch, and the film-translation agent. */
 
 import { $, $$, byId, debounce, h } from "./util.js";
 import { isCurrent, state } from "./store.js";
@@ -17,7 +17,7 @@ import {
 } from "./memory.js";
 
 const SAVED_SECRET = "••••••••";
-let workflow = "asr_and_translate";
+let workflow = "translate_only";
 let presetPrompts = null;
 let seasonBatch = { files: [] };
 let seasonOutput = "";
@@ -25,12 +25,6 @@ let startingSeason = false;
 
 /* settings key → [control id, default] */
 const FIELDS = {
-  asr_engine: ["aiAsrEngine", "local"],
-  asr_model_size: ["aiAsrModelSize", "base"],
-  asr_source_lang: ["aiAsrLang", "auto"],
-  asr_api_base: ["aiAsrApiBase", "https://api.openai.com/v1"],
-  asr_api_key: ["aiAsrApiKey", ""],
-  asr_api_model: ["aiAsrApiModel", "whisper-1"],
   trans_provider: ["aiTransProvider", "free"],
   trans_foreign_lang: ["aiTransLang", "auto"],
   trans_zh_variant: ["aiZhVariant", "zh-CN"],
@@ -104,13 +98,7 @@ const persistSoon = debounce(() => persistNow(), 450);
 /* ---------- what is visible ---------- */
 function syncVisibility() {
   const season = workflow === "translate_season";
-  const asr = workflow === "asr_and_translate" || workflow === "asr_only";
-  const trans = workflow !== "asr_only";
-  byId("secAsr").hidden = !asr;
   byId("secSeason").hidden = !season;
-  byId("secTrans").hidden = !trans;
-  byId("wrapLocalModel").hidden = byId("aiAsrEngine").value !== "local";
-  byId("wrapAsrApi").hidden = byId("aiAsrEngine").value !== "api";
   const llm = byId("aiTransProvider").value === "llm";
   byId("wrapLlm").hidden = !llm;
   byId("secTmdb").hidden = season && !llm;
@@ -121,21 +109,20 @@ function syncVisibility() {
 
   const hint = byId("aiHint");
   if (season) hint.textContent = seasonBatch.files.length ? "" : "先多选本季的字幕文件。";
-  else if (asr && !state.mediaLoaded) hint.textContent = "需要先打开一个视频或音频文件。";
-  else if (!asr && !state.subtitles.length) hint.textContent = "需要先有一份中文或外语字幕。";
-  else if (asr && state.subtitles.length && !state.isDemo) hint.textContent = `会替换当前的 ${state.subtitles.length} 句字幕，完成后可以撤销。`;
+  else if (!state.subtitles.length) hint.textContent = "需要先有一份中文或外语字幕。";
   else hint.textContent = "";
   if (!byId("aiForm").inert) {
     const btn = byId("btnAiRun");
     btn.disabled = season && !seasonBatch.files.length;
-    $("span", btn).textContent = season ? "开始整季翻译" : "开始生成";
+    $("span", btn).textContent = season ? "开始整季翻译" : "开始翻译";
   }
 }
 
 function setWorkflow(value) {
-  if (workflow !== value) byId("aiProgress").hidden = true;
-  workflow = value;
-  for (const c of $$("#aiWorkflows .wf")) c.setAttribute("aria-checked", String(c.dataset.value === value));
+  const next = value === "translate_season" ? "translate_season" : "translate_only";
+  if (workflow !== next) byId("aiProgress").hidden = true;
+  workflow = next;
+  for (const c of $$("#aiWorkflows .wf")) c.setAttribute("aria-checked", String(c.dataset.value === next));
   syncVisibility();
   checkSeriesCompatibilityNow();
 }
@@ -316,13 +303,12 @@ async function run(btn) {
     const mark = jobMark();
     const demo = state.isDemo;
     const settings = collectSettings();
-    const activeWorkflow = workflow;
-    const filmMetadata = activeWorkflow !== "asr_only" && settings.trans_provider === "llm"
+    const filmMetadata = settings.trans_provider === "llm"
       ? await filmMetadataForTranslation() : null;
     if (!isCurrent(mark)) {
       return toast("当前影片或字幕已切换，请重新开始翻译");
     }
-    const res = await call("start_ai_workflow", activeWorkflow, mark.cues, {
+    const res = await call("start_ai_workflow", "translate_only", mark.cues, {
       settings,
       direction: byId("aiTransDir").dataset.value || "en_to_zh",
       overwrite: byId("aiOverwrite").checked,
@@ -332,7 +318,6 @@ async function run(btn) {
     });
     if (!res.ok) return toast(res.error || "没能启动 AI 任务", { type: "error" });
     clearTimeout(aiCloseTimer);
-    const translateOnly = activeWorkflow === "translate_only";
     followTask({
       label: "AI",
       modal: "modalAi",
@@ -343,16 +328,16 @@ async function run(btn) {
         const subs = st.result?.subtitles;
         if (!subs) return;
         if (!subs.length) {
-          toast("没有识别到语音内容，字幕没有改动");
+          toast("当前没有可翻译的字幕");
           return;
         }
         const applied = applyTaskResult({
           subs,
-          label: "AI 生成",
-          demo: translateOnly && demo,
+          label: "AI 翻译",
+          demo,
           mark,
-          message: st.message || `AI 处理完成，共 ${subs.length} 句`,
-          select: translateOnly ? state.selectedIdx : 0,
+          message: st.message || `AI 翻译完成，共 ${subs.length} 句`,
+          select: state.selectedIdx,
         });
         clearTimeout(aiCloseTimer);
         aiCloseTimer = setTimeout(() => {
@@ -467,7 +452,7 @@ export function initAi() {
       if (inp.type === "text") return hideKey(b);
       if (inp.value === SAVED_SECRET) {
         const session = revealSession;
-        const res = await call("reveal_api_key", inp.id === "aiLlmKey" ? "llm_key" : "asr_api_key");
+        const res = await call("reveal_api_key", "llm_key");
         if (!res.ok || session !== revealSession || inp.value !== SAVED_SECRET || inp.type !== "password") return;
         revealed.add(inp);
         inp.value = res.value || "";

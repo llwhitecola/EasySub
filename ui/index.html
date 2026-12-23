@@ -98,8 +98,8 @@
 
       <nav class="bar-nav" aria-label="主要功能">
         <button type="button" id="btnOpenVideo" data-tip="MP4、MKV、MOV、AVI、MP3、WAV 等，也可以直接拖进窗口" data-keys="Ctrl O"><svg class="i"><use href="#i-film"/></svg><span>打开视频</span></button>
-        <button type="button" id="btnOpenImport" data-tip="打开字幕、合并两份单语字幕，或粘贴台词" data-keys="Ctrl I"><svg class="i"><use href="#i-import"/></svg><span>导入 / 合轴</span></button>
-        <button type="button" id="btnOpenAi" data-tip="自动听写视频语音，并翻译成双语"><svg class="i"><use href="#i-spark"/></svg><span>AI 听写翻译</span></button>
+        <button type="button" id="btnOpenImport" data-tip="打开字幕、查看视频内嵌轨道、合并双语或粘贴台词" data-keys="Ctrl I"><svg class="i"><use href="#i-import"/></svg><span>导入 / 合轴</span></button>
+        <button type="button" id="btnOpenAi" data-tip="批量翻译当前字幕或整季字幕，支持 AI 影视精翻"><svg class="i"><use href="#i-spark"/></svg><span>AI 翻译</span></button>
         <button type="button" id="btnOpenSup" data-tip="把 ASS 压制成蓝光 PGS 图形字幕，支持批量"><svg class="i"><use href="#i-disc"/></svg><span>ASS 转 SUP</span></button>
       </nav>
 
@@ -264,7 +264,7 @@
                 <h3>台词还是空白的</h3>
                 <p>从下面任选一种方式开始，之后随时可以再合并或修改。</p>
                 <div class="empty-acts">
-                  <button type="button" id="emptyAi"><svg class="i"><use href="#i-spark"/></svg><b>AI 听写</b><small>识别视频语音，生成双语</small></button>
+                  <button type="button" id="emptyAi"><svg class="i"><use href="#i-spark"/></svg><b>整季翻译</b><small>多选本季字幕，逐集生成双语</small></button>
                   <button type="button" id="emptyImport"><svg class="i"><use href="#i-file"/></svg><b>打开字幕</b><small>SRT、ASS、VTT、工程</small></button>
                   <button type="button" id="emptyPaste"><svg class="i"><use href="#i-paste"/></svg><b>粘贴台词</b><small>文本变成字幕行，再打轴</small></button>
                   <button type="button" id="emptyNew"><svg class="i"><use href="#i-plus"/></svg><b>手动新建</b><small>从当前播放位置开始</small></button>
@@ -399,6 +399,7 @@
       <div class="sheet-split">
         <div class="side-tabs" id="importTabs" role="tablist">
           <button type="button" role="tab" aria-selected="true" data-value="open"><svg class="i"><use href="#i-file"/></svg>打开字幕</button>
+          <button type="button" role="tab" aria-selected="false" data-value="tracks"><svg class="i"><use href="#i-film"/></svg>视频内嵌轨道 <b class="num track-badge" id="tracksTabCount" hidden>0</b></button>
           <button type="button" role="tab" aria-selected="false" data-value="merge"><svg class="i"><use href="#i-layers"/></svg>合并第二份</button>
           <button type="button" role="tab" aria-selected="false" data-value="pair"><svg class="i"><use href="#i-pair"/></svg>表内配对</button>
           <button type="button" role="tab" aria-selected="false" data-value="paste"><svg class="i"><use href="#i-paste"/></svg>粘贴台词</button>
@@ -409,6 +410,12 @@
             <p class="lead">支持 SRT、ASS、SSA、VTT、TXT（自动识别 UTF-8、GBK、Big5、日语 Shift-JIS、韩语 EUC-KR 等编码），以及 EasySub 工程（JSON）。中外双语字幕（英/日/韩/法/德/西/俄等）会自动拆成两栏，双轨独立事件也会自动合并。</p>
             <button class="btn btn-primary btn-lg" type="button" id="btnPickReplace"><svg class="i"><use href="#i-file"/></svg>选择字幕文件</button>
             <p class="hint">会替换当前列表，可以撤销。也可以把文件直接拖进窗口。</p>
+          </div>
+          <div data-pane="tracks" hidden>
+            <h3>视频内嵌字幕轨道</h3>
+            <p class="lead" id="tracksLead">打开视频后会自动提取全部文本字幕轨道，无需外部拆轨即可直接载入或合入双语。</p>
+            <div class="track-list" id="tracksList" role="list"></div>
+            <p class="hint">支持 MKV、MP4、MOV 等容器内的 SRT / ASS / SSA / WebVTT 轨道；蓝光 PGS 等图形字幕暂不支持文本提取。</p>
           </div>
           <div data-pane="merge" hidden>
             <h3>把第二份单语字幕合进来</h3>
@@ -448,14 +455,12 @@
   <!-- AI -->
   <div class="modal" id="modalAi" role="dialog" aria-modal="true" aria-labelledby="ttlAi" hidden>
     <div class="sheet sheet-wide">
-      <header class="sheet-head"><h2 id="ttlAi">AI 听写与翻译</h2><button class="icon-btn modal-x" type="button" data-close aria-label="关闭"><svg class="i"><use href="#i-close"/></svg></button></header>
+      <header class="sheet-head"><h2 id="ttlAi">AI 双语翻译</h2><button class="icon-btn modal-x" type="button" data-close aria-label="关闭"><svg class="i"><use href="#i-close"/></svg></button></header>
       <div class="sheet-body">
         <div id="aiForm" class="stack">
           <div class="wfs" id="aiWorkflows" role="radiogroup" aria-label="任务">
-            <div class="wf" role="radio" tabindex="0" aria-checked="true" data-value="asr_and_translate"><svg class="i"><use href="#i-spark"/></svg><b>听写并翻译</b><small>识别人声、打好时间轴，直接生成双语</small></div>
-            <div class="wf" role="radio" tabindex="0" aria-checked="false" data-value="translate_only"><svg class="i"><use href="#i-translate"/></svg><b>只翻译</b><small>已有一种语言，批量补全另一种</small></div>
-            <div class="wf" role="radio" tabindex="0" aria-checked="false" data-value="translate_season"><svg class="i"><use href="#i-translate"/></svg><b>整季翻译</b><small>按集号逐集生成双语字幕</small></div>
-            <div class="wf" role="radio" tabindex="0" aria-checked="false" data-value="asr_only"><svg class="i"><use href="#i-mic"/></svg><b>只听写</b><small>生成带时间轴的原声字幕，暂不翻译</small></div>
+            <div class="wf" role="radio" tabindex="0" aria-checked="true" data-value="translate_only"><svg class="i"><use href="#i-translate"/></svg><b>翻译当前字幕</b><small>已有一种语言，批量补全另一种</small></div>
+            <div class="wf" role="radio" tabindex="0" aria-checked="false" data-value="translate_season"><svg class="i"><use href="#i-spark"/></svg><b>整季翻译</b><small>按集号逐集生成双语字幕</small></div>
           </div>
 
           <section class="box" id="secSeason" hidden>
@@ -467,20 +472,6 @@
             </div>
             <p class="hint">支持 SRT、ASS、SSA 和 VTT。逐集另存为双语 SRT，已有成品会跳过。</p>
             <ol class="season-files" id="seasonFiles" aria-label="字幕翻译顺序" hidden></ol>
-          </section>
-
-          <section class="box" id="secAsr">
-            <h4>语音识别</h4>
-            <div class="grid-3">
-              <label class="lbl"><span>识别方式</span><select class="field" id="aiAsrEngine"><option value="local">本地离线（免费）</option><option value="api">云端 OpenAI 兼容接口</option></select></label>
-              <label class="lbl" id="wrapLocalModel"><span>模型精度</span><select class="field" id="aiAsrModelSize"><option value="tiny">Tiny：极速预览，约 75 MB</option><option value="base" selected>Base：日常推荐</option><option value="small">Small：更准，适合口音复杂</option><option value="medium">Medium：影视级，耗时较长</option></select></label>
-              <label class="lbl"><span>原声语言</span><select class="field" id="aiAsrLang"><option value="auto" selected>自动检测语种（推荐）</option><option value="en">英语 (English)</option><option value="ja">日语 (日本語)</option><option value="ko">韩语 (한국어)</option><option value="zh">中文 (普通话)</option><option value="yue">粤语 (粵語)</option><option value="fr">法语 (Français)</option><option value="de">德语 (Deutsch)</option><option value="es">西班牙语 (Español)</option><option value="ru">俄语 (Русский)</option><option value="pt">葡萄牙语 (Português)</option><option value="it">意大利语 (Italiano)</option><option value="th">泰语 (ไทย)</option><option value="vi">越南语 (Tiếng Việt)</option><option value="ar">阿拉伯语 (العربية)</option><option value="id">印尼语 (Indonesia)</option><option value="hi">印地语 (हिन्दी)</option><option value="tr">土耳其语 (Türkçe)</option></select></label>
-            </div>
-            <div class="grid-3" id="wrapAsrApi" hidden>
-              <label class="lbl"><span>接口地址</span><input class="field" id="aiAsrApiBase" type="text" spellcheck="false" placeholder="https://api.openai.com/v1" /></label>
-              <label class="lbl"><span>API Key</span><span class="secret"><input class="field" id="aiAsrApiKey" type="password" spellcheck="false" autocomplete="off" placeholder="sk-…" /><button class="icon-btn" type="button" data-reveal="aiAsrApiKey" aria-pressed="false" aria-label="显示密钥"><svg class="i"><use href="#i-eye"/></svg></button></span></label>
-              <label class="lbl"><span>模型名称</span><input class="field" id="aiAsrApiModel" type="text" spellcheck="false" placeholder="whisper-1" /></label>
-            </div>
           </section>
 
           <section class="box" id="secTrans">

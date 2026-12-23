@@ -96,7 +96,7 @@ class TranslationMemoryTests(unittest.TestCase):
         cfg.update(extra)
         return cfg
 
-    # 1. Default-off, legacy settings, free engine & asr_only isolation
+    # 1. Default-off, legacy settings & free engine isolation
     def test_01_default_off_legacy_settings_and_free_engine(self):
         # Write legacy settings without any trans_memory_* keys
         app.SETTINGS_PATH.write_text(

@@ -1,6 +1,5 @@
 """
 FFmpeg audio waveform extraction, container compatibility remuxing,
-AI Whisper speech-to-text (local faster-whisper + OpenAI-compatible API),
 and AI bilingual translation (zero-config Edge/Google/MyMemory + LLM API).
 """
 
@@ -10,8 +9,6 @@ import json
 import os
 import re
 import subprocess
-import tempfile
-import threading
 import time
 import urllib.parse
 from collections import Counter
@@ -74,10 +71,6 @@ def _reset_review_stats(stats: TranslationStats | None) -> None:
 
 # Subprocess creation flags on Windows to hide flashing console windows
 WIN_NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-
-# Cache loaded faster-whisper model instances across runs
-_WHISPER_CACHE: dict[str, Any] = {}
-_WHISPER_LOCK = threading.Lock()
 
 
 def probe_media_duration(video_path: str | Path) -> float:
@@ -256,267 +249,198 @@ def extract_waveform_peaks(
         return {"peaks_per_sec": peaks_per_sec, "duration_ms": 0, "peaks": []}
 
 
-def extract_16k_wav(video_path: str | Path, wav_path: Path) -> None:
+_TEXT_SUB_CODECS = {
+    "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text",
+    "ttml", "sami", "microdvd", "realtext", "jacosub", "mpl2",
+    "pjs", "subviewer", "subviewer1", "vplayer", "hdmv_text_subtitle",
+}
+
+_TRACK_LANG_NAMES = {
+    "chi": "中文", "zho": "中文", "zh": "中文", "chs": "简体中文", "cht": "繁体中文",
+    "cmn": "中文", "yue": "粤语",
+    "eng": "英语", "en": "英语",
+    "jpn": "日语", "ja": "日语",
+    "kor": "韩语", "ko": "韩语",
+    "fre": "法语", "fra": "法语", "fr": "法语",
+    "ger": "德语", "deu": "德语", "de": "德语",
+    "spa": "西班牙语", "es": "西班牙语",
+    "rus": "俄语", "ru": "俄语",
+    "por": "葡萄牙语", "pt": "葡萄牙语",
+    "ita": "意大利语", "it": "意大利语",
+    "tha": "泰语", "th": "泰语",
+    "vie": "越南语", "vi": "越南语",
+    "ara": "阿拉伯语", "ar": "阿拉伯语",
+    "ind": "印尼语", "id": "印尼语",
+    "hin": "印地语", "hi": "印地语",
+    "tur": "土耳其语", "tr": "土耳其语",
+}
+
+
+def _track_display_label(sub_index: int, language: str, title: str, codec: str) -> str:
+    parts = [f"轨 #{sub_index + 1}"]
+    lang_label = _TRACK_LANG_NAMES.get(language.lower(), "")
+    if lang_label:
+        parts.append(lang_label)
+    elif language and language.lower() != "und":
+        parts.append(language.upper())
+    if title and title.lower() not in (language.lower(), lang_label.lower()):
+        parts.append(title)
+    fmt = "ASS" if codec in ("ass", "ssa") else ("SRT" if codec in _TEXT_SUB_CODECS else codec.upper())
+    return f"{' · '.join(parts)} ({fmt})" if fmt else " · ".join(parts)
+
+
+def probe_subtitle_tracks(video_path: str | Path) -> list[dict[str, Any]]:
+    """Inspect all embedded subtitle streams in a video container via ffprobe."""
     cmd = [
-        "ffmpeg", "-nostdin",
-        "-y",
+        "ffprobe",
         "-v",
         "error",
-        "-i",
+        "-select_streams",
+        "s",
+        "-show_entries",
+        "stream=index,codec_name:stream_tags=language,title:stream_disposition=default,forced",
+        "-of",
+        "json",
         str(video_path),
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "16000",
-        "-c:a",
-        "pcm_s16le",
-        str(wav_path),
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, creationflags=WIN_NO_WINDOW, timeout=1800)
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError("FFmpeg 提取音频超时，请检查媒体文件或缩短片段。") from exc
-    if res.returncode != 0 or not wav_path.exists():
-        err = res.stderr.decode("utf-8", errors="ignore")
-        raise RuntimeError(f"FFmpeg 提取音频失败: {err[:300]}")
+        res = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            creationflags=WIN_NO_WINDOW,
+        )
+    except Exception:
+        return []
+    if res.returncode != 0 or not res.stdout.strip():
+        return []
+    try:
+        payload = json.loads(res.stdout)
+    except ValueError:
+        return []
+
+    tracks: list[dict[str, Any]] = []
+    for sub_idx, stream in enumerate(payload.get("streams") or []):
+        codec = str(stream.get("codec_name") or "").strip().lower()
+        tags = stream.get("tags") or {}
+        # Tags keys can vary in case across containers (e.g. LANGUAGE / language)
+        norm_tags = {str(k).lower(): str(v).strip() for k, v in tags.items() if v is not None}
+        language = norm_tags.get("language", "")
+        title = norm_tags.get("title", "")
+        disp = stream.get("disposition") or {}
+        is_default = bool(disp.get("default"))
+        is_forced = bool(disp.get("forced"))
+        extractable = codec in _TEXT_SUB_CODECS
+        ext = ".ass" if codec in ("ass", "ssa") else ".srt"
+        tracks.append({
+            "stream_index": int(stream.get("index", sub_idx)),
+            "sub_index": sub_idx,
+            "codec": codec or "unknown",
+            "format": "ASS" if ext == ".ass" else ("SRT" if extractable else (codec.upper() or "BITMAP")),
+            "ext": ext if extractable else "",
+            "language": language,
+            "lang_name": _TRACK_LANG_NAMES.get(language.lower(), language.upper() if language and language.lower() != "und" else ""),
+            "title": title,
+            "default": is_default,
+            "forced": is_forced,
+            "extractable": extractable,
+            "extracted": False,
+            "file_path": "",
+            "file_name": "",
+            "label": _track_display_label(sub_idx, language, title, codec),
+            "reason": "" if extractable else "图形字幕（PGS/VobSub），暂不支持直接提取为文本",
+        })
+    return tracks
 
 
-def _load_local_whisper_model(model_size: str, progress: ProgressCallback | None = None):
-    with _WHISPER_LOCK:
-        if model_size in _WHISPER_CACHE:
-            return _WHISPER_CACHE[model_size]
-
-        # Only one local ASR job runs at once. Free the old model before allocating a new one.
-        _WHISPER_CACHE.clear()
-        import sys
-        import types
-
-        # PyAV (68MB of video codecs) is unnecessary since we feed 16kHz float32 PCM directly from FFmpeg WAV
-        if "av" not in sys.modules:
-            try:
-                import av  # noqa: F401
-            except ImportError:
-                sys.modules["av"] = types.ModuleType("av")
-
-        from faster_whisper import WhisperModel
-
-        prev_hf_endpoint = os.environ.get("HF_ENDPOINT")
-
-        def try_load(endpoint: str | None, device: str, compute_type: str):
-            if endpoint:
-                os.environ["HF_ENDPOINT"] = endpoint
-            elif prev_hf_endpoint is None:
-                os.environ.pop("HF_ENDPOINT", None)
-            else:
-                os.environ["HF_ENDPOINT"] = prev_hf_endpoint
-            return WhisperModel(
-                model_size,
-                device=device,
-                compute_type=compute_type,
-                cpu_threads=max(2, (os.cpu_count() or 4) - 1),
-            )
-
-        if progress:
-            progress(f"正在加载本地语音模型 ({model_size})，首次使用会自动下载模型文件…", 15)
-
-        # Try CPU int8 directly first for rock-solid compatibility without requiring external cuDNN DLLs,
-        # unless CUDA works cleanly on first shot.
-        endpoints = [prev_hf_endpoint or "", "https://hf-mirror.com"]
-        last_err = None
-        try:
-            for ep in endpoints:
-                for dev, ctype in (("cuda", "float16"), ("cpu", "int8")):
-                    try:
-                        model = try_load(ep if ep else None, dev, ctype)
-                        # Verify inference engine works (catches missing cublas/cudnn DLLs early)
-                        if dev == "cuda":
-                            test_audio = np.zeros(16000, dtype=np.float32)
-                            segs, _ = model.transcribe(test_audio, language="en")
-                            list(segs)
-                        _WHISPER_CACHE[model_size] = model
-                        return model
-                    except Exception as exc:
-                        last_err = exc
-                        continue
-        finally:
-            if prev_hf_endpoint is None:
-                os.environ.pop("HF_ENDPOINT", None)
-            else:
-                os.environ["HF_ENDPOINT"] = prev_hf_endpoint
-
-        raise RuntimeError(f"无法加载本地 Whisper 模型 ({model_size}): {last_err}")
-
-
-_WHISPER_ZH_LANG_CODES = {"zh", "chinese", "yue", "cantonese", "zho", "chi"}
-
-
-def _is_whisper_zh_segment(source_lang: str, detected_lang: str, text: str) -> bool:
-    """Accurately assign Whisper segments to `zh` vs `en` without misclassifying Japanese Kanji as Chinese."""
-    src = (source_lang or "auto").strip().lower()
-    if src in ("zh", "zh-cn", "zh-tw", "yue"):
-        return True
-    if src != "auto":
-        return False
-    det = (detected_lang or "").strip().lower()
-    if det:
-        if det in _WHISPER_ZH_LANG_CODES or det.startswith("zh"):
-            return not (has_jp_kana(text) or has_hangul(text))
-        return False
-    return is_chinese_clean(text)
-
-
-def transcribe_video(
+def extract_all_subtitle_tracks(
     video_path: str | Path,
-    config: dict[str, Any],
-    progress: ProgressCallback | None = None,
+    out_dir: Path,
 ) -> list[dict[str, Any]]:
     """
-    Transcribe video/audio into subtitle cues.
-    config:
-      - engine: 'local' | 'api'
-      - model_size: 'tiny' | 'base' | 'small' | 'medium' (for local)
-      - source_lang: 'auto' | 'en' | 'ja' | 'ko' | 'zh' | 'yue' | 'fr' | 'de' | 'es' | 'ru' | ...
-      - api_base: e.g. 'https://api.openai.com/v1'
-      - api_key: str
-      - api_model: e.g. 'whisper-1'
+    Probe and extract all text-based embedded subtitle tracks from video_path in a single FFmpeg pass.
+    Falls back to per-track extraction if one stream fails.
     """
-    engine = config.get("engine", "local")
-    source_lang = (config.get("source_lang") or "auto").strip()
-    whisper_lang_map = {"zh-cn": "zh", "zh-tw": "zh"}
-    norm_src = whisper_lang_map.get(source_lang.lower(), source_lang.lower())
-    lang_arg = None if norm_src == "auto" else norm_src
+    src = Path(video_path)
+    tracks = probe_subtitle_tracks(src)
+    if not tracks:
+        return []
 
-    with tempfile.TemporaryDirectory(prefix="easysub_asr_") as tmp_dir:
-        wav_path = Path(tmp_dir) / "audio_16k.wav"
-        if progress:
-            progress("正在从视频中提取高清人声音轨…", 8)
-        extract_16k_wav(video_path, wav_path)
+    extractable = [t for t in tracks if t["extractable"]]
+    if not extractable:
+        return tracks
 
-        total_dur = max(1.0, probe_media_duration(wav_path))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]", "_", src.stem)[:60] or "video"
 
-        if engine == "api":
-            api_base = (config.get("api_base") or "https://api.openai.com/v1").rstrip("/")
-            api_key = (config.get("api_key") or "").strip()
-            api_model = (config.get("api_model") or "whisper-1").strip()
-            if not api_key:
-                raise ValueError("使用云端语音识别接口时，请填写 API Key（或切换为免费的本地离线识别）。")
+    targets: list[tuple[dict[str, Any], Path]] = []
+    for t in extractable:
+        raw_tag = t["language"] or t["title"] or ""
+        safe_tag = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]", "_", raw_tag)[:24].strip("_")
+        suffix = f".{safe_tag}" if safe_tag else ""
+        out_file = out_dir / f"{safe_stem}.track{t['sub_index'] + 1:02d}{suffix}{t['ext']}"
+        targets.append((t, out_file))
 
-            if progress:
-                progress("正在上传音频至云端 AI 语音识别服务…", 28)
+    def _run_extract(batch: list[tuple[dict[str, Any], Path]], timeout_sec: int) -> bool:
+        cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(src)]
+        for track, out_file in batch:
+            codec_arg = "ass" if track["ext"] == ".ass" else "srt"
+            cmd += ["-map", f"0:s:{track['sub_index']}", "-c:s", codec_arg, str(out_file)]
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=timeout_sec,
+                creationflags=WIN_NO_WINDOW,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
 
-            url = f"{api_base}/audio/transcriptions"
-            data: dict[str, Any] = {
-                "model": api_model,
-                "response_format": "verbose_json",
-            }
-            # OpenAI Whisper API supports ISO-639-1 two-letter codes; omit non-ISO-639-1 like 'yue' for auto-detect
-            if lang_arg and len(lang_arg) == 2:
-                data["language"] = lang_arg
+    # Single pass reads the container once (much faster on large MKV/REMUX files)
+    ok = _run_extract(targets, timeout_sec=180)
+    missing = [(t, f) for t, f in targets if not (f.exists() and f.stat().st_size > 0)]
+    if not ok or missing:
+        for pair in missing:
+            _run_extract([pair], timeout_sec=60)
 
-            with wav_path.open("rb") as f, httpx.Client(timeout=300.0) as client:
-                resp = client.post(
-                    url,
-                    headers={"Authorization": f"Bearer {api_key}"},
-                    data=data,
-                    files={"file": ("audio.wav", f, "audio/wav")},
-                )
-                resp.raise_for_status()
-                payload = resp.json()
+    for track, out_file in targets:
+        if out_file.exists() and out_file.stat().st_size > 0:
+            track["extracted"] = True
+            track["file_path"] = str(out_file)
+            track["file_name"] = out_file.name
+        else:
+            track["extracted"] = False
+            track["reason"] = "提取失败或轨道内容为空"
 
-            api_detected_lang = str(payload.get("language") or "")
-            segments = payload.get("segments") or []
-            cues: list[dict[str, Any]] = []
-            if not segments and payload.get("text"):
-                txt = payload["text"].strip()
-                is_zh = _is_whisper_zh_segment(norm_src, api_detected_lang, txt)
-                cues.append(
-                    {
-                        "id": 1,
-                        "start_ms": 0,
-                        "end_ms": int(total_dur * 1000),
-                        "zh": txt if is_zh else "",
-                        "en": "" if is_zh else txt,
-                    }
-                )
-                return cues
+    return tracks
 
-            for seg in segments:
-                txt = (seg.get("text") or "").strip()
-                if not txt:
-                    continue
-                s_ms = int(round(float(seg.get("start", 0.0)) * 1000))
-                e_ms = int(round(float(seg.get("end", 0.0)) * 1000))
-                is_zh = _is_whisper_zh_segment(norm_src, api_detected_lang, txt)
-                cues.append(
-                    {
-                        "id": len(cues) + 1,
-                        "start_ms": s_ms,
-                        "end_ms": max(e_ms, s_ms + 400),
-                        "zh": txt if is_zh else "",
-                        "en": "" if is_zh else txt,
-                    }
-                )
-            return cues
 
-        # Local faster-whisper engine (feed 16kHz mono float32 PCM directly, zero PyAV overhead)
-        import wave
+def pick_default_embedded_track(tracks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Choose the most likely desired subtitle track for automatic loading."""
+    ready = [t for t in tracks if t.get("extracted")]
+    if not ready:
+        return None
 
-        model_size = config.get("model_size", "base")
-        model = _load_local_whisper_model(model_size, progress=progress)
-
-        if progress:
-            progress("正在进行 AI 多语种语音识别与自动断句打轴…", 25)
-
-        with wave.open(str(wav_path), "rb") as wf:
-            audio_np = np.empty(wf.getnframes(), dtype=np.float32)
-            offset = 0
-            while offset < audio_np.size:
-                block = np.frombuffer(wf.readframes(16000 * 30), dtype="<i2")
-                if not block.size:
-                    raise RuntimeError("音频文件提前结束，请重新提取。")
-                audio_np[offset:offset + block.size] = block
-                offset += block.size
-            audio_np /= 32768.0
-
-        # Ensure compatibility across faster-whisper versions if 'yue' isn't supported on older tiny/base models
-        effective_lang = lang_arg
-        if effective_lang == "yue":
-            supported = getattr(model, "supported_languages", None)
-            if isinstance(supported, (list, tuple, set)) and "yue" not in supported:
-                effective_lang = None
-
-        segments_gen, info = model.transcribe(
-            audio_np,
-            language=effective_lang,
-            beam_size=4,
-            vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 420},
+    def _score(t: dict[str, Any]) -> tuple[int, int, int, int]:
+        lang = (t.get("language") or "").lower()
+        title = (t.get("title") or "").lower()
+        is_bilingual = any(k in title for k in ("双语", "雙語", "中英", "bilingual", "chs&eng", "cht&eng"))
+        is_zh = lang in ("chi", "zho", "zh", "chs", "cht", "cmn", "yue") or any(
+            k in title for k in ("中文", "简", "繁", "chs", "cht", "chinese")
+        )
+        not_forced = 0 if t.get("forced") else 1
+        return (
+            not_forced,
+            1 if is_bilingual else 0,
+            1 if t.get("default") else 0,
+            1 if is_zh else 0,
         )
 
-        detected_lang = str(getattr(info, "language", "") or "")
-        cues = []
-        for seg in segments_gen:
-            txt = (seg.text or "").strip()
-            if not txt:
-                continue
-            s_ms = int(round(seg.start * 1000))
-            e_ms = int(round(seg.end * 1000))
-            is_zh = _is_whisper_zh_segment(norm_src, detected_lang, txt)
-            cues.append(
-                {
-                    "id": len(cues) + 1,
-                    "start_ms": s_ms,
-                    "end_ms": max(e_ms, s_ms + 400),
-                    "zh": txt if is_zh else "",
-                    "en": "" if is_zh else txt,
-                }
-            )
-            if progress:
-                pct = min(88, 25 + int((seg.end / total_dur) * 63))
-                progress(f"已识别 {len(cues)} 句台词 ({seg.end:.1f}s / {total_dur:.1f}s)…", pct)
-
-        return cues
+    return max(ready, key=_score)
 
 
 # ---------------------------------------------------------------------------

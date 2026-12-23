@@ -92,7 +92,7 @@ function bindToolbars() {
 
   byId("emptyImport").addEventListener("click", () => openImport("open"));
   byId("emptyPaste").addEventListener("click", () => openImport("paste"));
-  byId("emptyAi").addEventListener("click", () => openAi("asr_and_translate"));
+  byId("emptyAi").addEventListener("click", () => openAi("translate_season"));
   byId("emptyNew").addEventListener("click", () => addCueAt(state.currentTimeMs));
 }
 

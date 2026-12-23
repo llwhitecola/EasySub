@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 # In PyInstaller --noconsole mode, sys.stdout and sys.stderr are None,
-# which can break tqdm / faster-whisper / logging writes unless redirected.
+# which can break logging writes unless redirected.
 if sys.stdout is None:
     sys.stdout = open(os.devnull, "w", encoding="utf-8")
 if sys.stderr is None:
@@ -120,6 +120,7 @@ class AppState:
         self.draft_rotated: bool = False
         self.load_seq: int = 0  # newest load request
         self.media: dict[str, Path] = {}  # id in the /media URL → file
+        self.embedded_tracks: list[dict[str, Any]] = []
         self.motion_cancel: threading.Event | None = None
         self.season_stop: threading.Event | None = None
         self.lock = threading.Lock()
@@ -184,12 +185,20 @@ STATE = AppState()
 
 _SETTINGS_LOCK = threading.RLock()
 _SETTINGS_WARNING = ""
-_SECRET_FIELDS = {"asr_api_key", "llm_key", "tmdb_credential"}
+_SECRET_FIELDS = {"llm_key", "tmdb_credential"}
+_LEGACY_DROPPED_SETTINGS = {
+    "asr_engine", "asr_model_size", "asr_source_lang",
+    "asr_api_base", "asr_api_key", "asr_api_model",
+}
 _SAVED_SECRET = "••••••••"
 
 
 def _public_settings(settings: dict[str, Any]) -> dict[str, Any]:
-    return {key: _SAVED_SECRET if key in _SECRET_FIELDS and value else value for key, value in settings.items()}
+    return {
+        key: _SAVED_SECRET if key in _SECRET_FIELDS and value else value
+        for key, value in settings.items()
+        if key not in _LEGACY_DROPPED_SETTINGS
+    }
 
 
 def _report_failure(exc: BaseException) -> None:
@@ -216,12 +225,6 @@ def _report_failure(exc: BaseException) -> None:
 def load_settings(*, for_update: bool = False) -> dict[str, Any]:
     global _SETTINGS_WARNING
     defaults = {
-        "asr_engine": "local",
-        "asr_model_size": "base",
-        "asr_source_lang": "auto",
-        "asr_api_base": "https://api.openai.com/v1",
-        "asr_api_key": "",
-        "asr_api_model": "whisper-1",
         "trans_provider": "free",
         "trans_foreign_lang": "auto",
         "trans_zh_variant": "zh-CN",
@@ -1038,7 +1041,7 @@ class DesktopBridgeApi:
 
     def reveal_api_key(self, field: str) -> dict[str, Any]:
         # Used only by the existing eye buttons, never during bootstrap or autosave.
-        if field not in ("llm_key", "asr_api_key"):
+        if field != "llm_key":
             return {"ok": False}
         return {"ok": True, "value": load_settings().get(field, "")}
 
@@ -1172,6 +1175,7 @@ class DesktopBridgeApi:
             STATE.video_path = path
             STATE.playable_path = playable
             STATE.waveform = None
+            STATE.embedded_tracks = []
             STATE.media[str(seq)] = playable
             for old in [k for k in STATE.media if int(k) < seq - 2]:
                 del STATE.media[old]
@@ -1213,6 +1217,100 @@ class DesktopBridgeApi:
             STATE.waveform = wf
         wf["ok"] = True
         return wf
+
+    def get_embedded_subtitles(self) -> dict[str, Any]:
+        import shutil
+        from core.media_ai import extract_all_subtitle_tracks, pick_default_embedded_track
+
+        with STATE.lock:
+            seq = STATE.load_seq
+            target = STATE.video_path
+        if not target or not target.exists():
+            return {"ok": False, "tracks": []}
+
+        tracks_root = TEMP_MEDIA_DIR / "sub_tracks"
+        out_dir = tracks_root / f"load_{seq}"
+        if out_dir.exists():
+            shutil.rmtree(out_dir, ignore_errors=True)
+        tracks = extract_all_subtitle_tracks(target, out_dir)
+        with STATE.lock:
+            if seq != STATE.load_seq:
+                shutil.rmtree(out_dir, ignore_errors=True)
+                return {"ok": False, "superseded": True, "tracks": []}
+            STATE.embedded_tracks = tracks
+
+        # Prune stale extracted track folders from earlier video loads
+        if tracks_root.exists():
+            for child in tracks_root.iterdir():
+                if child.is_dir() and child.name.startswith("load_"):
+                    try:
+                        old_seq = int(child.name.split("_", 1)[1])
+                    except ValueError:
+                        continue
+                    if old_seq < seq - 2:
+                        shutil.rmtree(child, ignore_errors=True)
+
+        default_track = pick_default_embedded_track(tracks)
+        public_tracks = [
+            {
+                "sub_index": t["sub_index"],
+                "stream_index": t["stream_index"],
+                "codec": t["codec"],
+                "format": t["format"],
+                "language": t["language"],
+                "lang_name": t["lang_name"],
+                "title": t["title"],
+                "default": t["default"],
+                "forced": t["forced"],
+                "extractable": t["extractable"],
+                "extracted": t["extracted"],
+                "label": t["label"],
+                "reason": t["reason"],
+            }
+            for t in tracks
+        ]
+        return {
+            "ok": True,
+            "video_name": target.name,
+            "tracks": public_tracks,
+            "extracted_count": sum(1 for t in tracks if t.get("extracted")),
+            "default_sub_index": default_track["sub_index"] if default_track else None,
+        }
+
+    def load_embedded_subtitle(
+        self,
+        sub_index: int,
+        action: str = "replace",
+        align_mode: str = "time",
+        current_subtitles: list[dict[str, Any]] | None = None,
+        time_base: str = "union",
+        tolerance_ms: int = 800,
+    ) -> dict[str, Any]:
+        with STATE.lock:
+            track = next(
+                (t for t in STATE.embedded_tracks if t.get("sub_index") == int(sub_index)),
+                None,
+            )
+        if not track or not track.get("extracted") or not track.get("file_path"):
+            return {"ok": False, "error": "该内嵌字幕轨道不可用或尚未提取，请重新打开视频。"}
+        prev_sub_path = STATE.subtitle_path
+        res = self.load_subtitle_by_path(
+            track["file_path"],
+            action=action,
+            lang_hint="auto",
+            align_mode=align_mode,
+            current_subtitles=current_subtitles,
+            time_base=time_base,
+            tolerance_ms=tolerance_ms,
+        )
+        # Keep export directory tied to the video rather than TEMP_MEDIA_DIR.
+        STATE.subtitle_path = prev_sub_path if action == "merge" else None
+        if res.get("ok"):
+            res["file_name"] = ""
+            res["file_path"] = ""
+            res["track_label"] = track["label"]
+            res["sub_index"] = track["sub_index"]
+        return res
 
     def pick_subtitle_file(
         self,
@@ -1453,97 +1551,46 @@ class DesktopBridgeApi:
     ) -> dict[str, Any]:
         """
         workflow_type:
-          - 'asr_and_translate': Extract speech from loaded video + translate to bilingual
-          - 'asr_only': Extract speech from loaded video only
           - 'translate_only': Translate existing subtitles (en->zh or zh->en)
         """
-        # Always persist user settings FIRST so API Keys/Agent prompts are never lost even if video isn't loaded!
+        # Always persist user settings FIRST so API Keys/Agent prompts are never lost.
         settings = save_settings(options.get("settings") or {})
+
+        if workflow_type != "translate_only":
+            return {"ok": False, "error": "当前仅支持字幕翻译任务。"}
 
         if STATE.is_task_running():
             return {"ok": False, "error": "已有 AI 任务正在运行中，请稍候…"}
 
-        video_path = STATE.video_path
-        if workflow_type in ("asr_and_translate", "asr_only"):
-            if not video_path or not video_path.exists():
-                return {"ok": False, "error": "配置已自动保存！如需语音听写请先打开一个音视频文件，或切换上方为「只翻译」。"}
-        if not STATE.try_start_task("正在启动 AI 双语助手…", 3):
+        if not STATE.try_start_task("正在启动 AI 翻译助手…", 3):
             return {"ok": False, "error": "已有 AI 任务正在运行中，请稍候…"}
 
         def worker() -> None:
             try:
-                from core.media_ai import (
-                    TranslationConfigurationError, TranslationServiceError, TranslationStats,
-                    transcribe_video, translate_subtitles,
-                )
+                from core.media_ai import TranslationStats, translate_subtitles
 
-                STATE.set_task(True, "正在启动 AI 双语助手…", 5)
+                STATE.set_task(True, "正在启动 AI 翻译助手…", 5)
                 subs = list(current_subtitles)
                 translation_stats: TranslationStats = {}
 
-                if workflow_type in ("asr_and_translate", "asr_only"):
-                    asr_cfg = {
-                        "engine": settings.get("asr_engine", "local"),
-                        "model_size": settings.get("asr_model_size", "base"),
-                        "source_lang": settings.get("asr_source_lang", "auto"),
-                        "api_base": settings.get("asr_api_base", ""),
-                        "api_key": settings.get("asr_api_key", ""),
-                        "api_model": settings.get("asr_api_model", "whisper-1"),
-                    }
-                    subs = transcribe_video(
-                        video_path,  # type: ignore[arg-type]
-                        asr_cfg,
-                        progress=lambda msg, pct: STATE.set_task(True, msg, pct),
-                    )
-                    motion_rows = [row for row in current_subtitles if row.get("motion")]
-                    if motion_rows:
-                        subs.extend(motion_rows)
-                        subs.sort(key=lambda row: row["start_ms"])
+                direction = options.get("direction", "en_to_zh")
+                overwrite = bool(options.get("overwrite", False))
+                trans_cfg = _build_trans_cfg(
+                    settings,
+                    options.get("film_metadata"),
+                    media_name=str(options.get("media_name") or ""),
+                    manual_memory_override=bool(options.get("manual_memory_override", False)),
+                )
+                subs = translate_subtitles(
+                    subs,
+                    direction=direction,
+                    overwrite_existing=overwrite,
+                    config=trans_cfg,
+                    progress=lambda msg, pct: STATE.set_task(True, msg, pct),
+                    stats=translation_stats,
+                )
 
-                if workflow_type in ("asr_and_translate", "translate_only"):
-                    direction = options.get("direction", "en_to_zh")
-                    overwrite = bool(options.get("overwrite", False))
-                    trans_cfg = _build_trans_cfg(
-                        settings,
-                        options.get("film_metadata"),
-                        media_name=str(options.get("media_name") or ""),
-                        manual_memory_override=bool(options.get("manual_memory_override", False)),
-                    )
-                    if workflow_type == "asr_and_translate" and subs:
-                        non_motion = [r for r in subs if not r.get("motion")]
-                        has_for_asr = any((r.get("en") or "").strip() for r in non_motion)
-                        has_zh_asr = any((r.get("zh") or "").strip() for r in non_motion)
-                        if has_for_asr and not has_zh_asr:
-                            direction = "en_to_zh"
-                            asr_lang = str(settings.get("asr_source_lang") or "auto").strip().lower()
-                            if (
-                                str(trans_cfg.get("foreign_lang") or "auto") in ("", "auto")
-                                and asr_lang not in ("", "auto", "zh", "zh-cn", "zh-tw", "yue")
-                            ):
-                                trans_cfg["foreign_lang"] = asr_lang
-                        elif has_zh_asr and not has_for_asr:
-                            direction = "zh_to_en"
-                    try:
-                        subs = translate_subtitles(
-                            subs,
-                            direction=direction,
-                            overwrite_existing=overwrite,
-                            config=trans_cfg,
-                            progress=lambda msg, pct: STATE.set_task(True, msg, pct),
-                            stats=translation_stats,
-                        )
-                    except (TranslationConfigurationError, TranslationServiceError) as exc:
-                        if workflow_type != "asr_and_translate" or not subs:
-                            raise
-                        STATE.set_task(
-                            False,
-                            f"听写完成，已保留 {len(subs)} 句字幕。翻译失败。{exc}",
-                            100,
-                            result={"subtitles": subs},
-                        )
-                        return
-
-                message = f"AI 处理完成，共 {len(subs)} 句字幕"
+                message = f"AI 翻译完成，共 {len(subs)} 句字幕"
                 if translation_stats:
                     message += f"，已翻译 {translation_stats['translated']} 句"
                 if summary := _review_summary(translation_stats):

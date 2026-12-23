@@ -9,7 +9,7 @@ export const DEMO_SUBTITLES = [
   { id: 1, start_ms: 600, end_ms: 3800, zh: "以前做双语字幕总要记一堆复杂代码", en: "Making bilingual subs used to mean complex tags" },
   { id: 2, start_ms: 4200, end_ms: 7800, zh: "现在点一下右侧卡片 就能切换电影级双语样式", en: "Now one click switches to cinema-grade bilingual styles" },
   { id: 3, start_ms: 8200, end_ms: 11800, zh: "播放时按 F3 设开始 按 F4 设结束并跳下一句", en: "Press F3 for start and F4 for end while playing" },
-  { id: 4, start_ms: 12200, end_ms: 16500, zh: "拖入视频点击上方 AI 按钮 全自动听写加翻译!", en: "Drop a video in and click AI for auto transcription!" },
+  { id: 4, start_ms: 12200, end_ms: 16500, zh: "导入单语字幕点上方 AI 翻译 一键生成影视级双语!", en: "Import subtitles and click AI Translate for cinema-grade bilingual subs!" },
 ];
 
 export const DEFAULT_STYLE = {
@@ -63,6 +63,8 @@ export const state = {
   currentTimeMs: 1200,
   waveform: createDemoWaveform(),
   waveformLoading: false,
+  embeddedTracks: [],
+  embeddedTracksLoading: false,
 
   // cues
   subtitles: structuredClone(DEMO_SUBTITLES),

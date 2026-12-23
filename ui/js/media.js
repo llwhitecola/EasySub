@@ -1,9 +1,9 @@
 /* Opening video / audio, drag & drop, the media chip in the header. */
 
 import { byId, fmtTime } from "./util.js";
-import { isCurrent, jobMark, clearDemo, emit, invalidate, normalizeCues, on, replaceCues, state, syncDuration } from "./store.js";
+import { isCurrent, jobMark, clearDemo, emit, invalidate, normalizeCues, on, ownCues, replaceCues, state, syncDuration } from "./store.js";
 import { toast, withBusy } from "./feedback.js";
-import { call } from "./bridge.js";
+import { call, callQuiet } from "./bridge.js";
 import { attachMedia, isPlaying, seekTo } from "./player.js";
 import { setWaveform } from "./timeline.js";
 import { stageBusy, syncBackdrop } from "./stage.js";
@@ -70,11 +70,21 @@ export async function loadVideo(path, { keepCues = false } = {}) {
   syncDuration();
   setWaveform({ peaks: [], peaks_per_sec: 25, duration_ms: 0 });
   state.waveformLoading = true;
+  state.embeddedTracks = [];
+  state.embeddedTracksLoading = true;
   syncBackdrop();
   emit("media-changed");
+  emit("tracks-changed");
   emit("time", { seek: true });
   paintChip();
   loadWaveform(media); // in the background: nothing else waits for it
+  const afterLoad = jobMark();
+  loadEmbeddedSubtitles(media, {
+    keepCues,
+    hasExternalSub: Boolean(res.matching_subtitle_path),
+    unchanged,
+    afterLoad,
+  });
 
   if (!keepCues) {
     if (res.matching_subtitle_path && !unchanged) {
@@ -95,6 +105,51 @@ export async function loadVideo(path, { keepCues = false } = {}) {
     toast(`已载入 ${res.video_name}`, { type: "success" });
   }
   return true;
+}
+
+async function loadEmbeddedSubtitles(media, { keepCues, hasExternalSub, unchanged, afterLoad }) {
+  const res = await callQuiet("get_embedded_subtitles");
+  if (media !== state.mediaId) return;
+  state.embeddedTracksLoading = false;
+  if (!res.ok || !Array.isArray(res.tracks)) {
+    state.embeddedTracks = [];
+    emit("tracks-changed");
+    return;
+  }
+  state.embeddedTracks = res.tracks;
+  emit("tracks-changed");
+
+  const extracted = res.tracks.filter((t) => t.extracted);
+  if (!extracted.length) {
+    if (res.tracks.length && !keepCues && !hasExternalSub) {
+      toast(`检测到 ${res.tracks.length} 条图形内嵌字幕，暂不支持直接文本提取`);
+    }
+    return;
+  }
+
+  const canAutoLoad = !keepCues && !hasExternalSub && unchanged && isCurrent(afterLoad) && ownCues().length === 0;
+  if (canAutoLoad && res.default_sub_index != null) {
+    const sub = await callQuiet("load_embedded_subtitle", res.default_sub_index, "replace", "time", []);
+    if (media !== state.mediaId || !acceptReply(afterLoad)) return;
+    if (sub.ok && sub.subtitles?.length) {
+      replaceImportedCues(sub, "载入内嵌字幕");
+      if (extracted.length === 1) {
+        toast(`已自动提取并载入内嵌字幕：${sub.track_label}（${sub.count} 句）`, { type: "success", action: undoAction() });
+      } else {
+        toast(`已提取全部 ${extracted.length} 条内嵌字幕，已载入 ${sub.track_label}（${sub.count} 句）`, {
+          type: "success",
+          action: { label: "切换 / 合并轨道", run: () => emit("open-import", "tracks") },
+          ms: 7000,
+        });
+      }
+      return;
+    }
+  }
+
+  toast(`已自动提取视频内嵌的 ${extracted.length} 条字幕轨道`, {
+    action: { label: "查看轨道", run: () => emit("open-import", "tracks") },
+    ms: 6000,
+  });
 }
 
 async function loadWaveform(media) {
@@ -143,7 +198,7 @@ export function applyLoadedSubtitles(res) {
   }
   replaceImportedCues(res, "导入字幕");
   if (!isPlaying()) seekTo(state.subtitles[0].start_ms + 20);
-  toast(`已导入 ${res.file_name}（${res.count} 句）${res.style ? "，并恢复了工程样式" : ""}`, { type: "success", action: undoAction() });
+  toast(`已导入 ${res.track_label || res.file_name}（${res.count} 句）${res.style ? "，并恢复了工程样式" : ""}`, { type: "success", action: undoAction() });
   return true;
 }
 
@@ -172,9 +227,9 @@ function bindDrop() {
     const item = Array.from(e.dataTransfer.items || []).find((it) => it.kind === "file");
     const type = item?.type || "";
     const [title, note] = /^video\//.test(type)
-      ? ["松手，打开这部影片", "会自动提取声波，同名字幕也会一起载入"]
+      ? ["松手，打开这部影片", "会自动提取声波与内嵌字幕，同名字幕也会一起载入"]
       : /^audio\//.test(type)
-        ? ["松手，打开这段声音", "会自动提取声波，可以直接听写"]
+        ? ["松手，打开这段声音", "会自动提取声波，方便对照声音打轴"]
         : /text|json|subrip/.test(type)
           ? ["松手，导入这份字幕", "会替换当前列表，可以撤销"]
           : ["松手载入", "视频、音频或字幕文件"];

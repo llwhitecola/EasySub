@@ -1,4 +1,5 @@
 """Offline regression cases for import, export, editing and translation."""
+import json
 import subprocess
 import sys
 import tempfile
@@ -165,34 +166,6 @@ class MediaTests(unittest.TestCase):
                     if proc.poll() is None:
                         proc.kill()
 
-    def test_pcm_chunk_boundary(self):
-        samples = np.arange(16000 * 30 + 3, dtype="<i2")
-
-        def extract(source, path):
-            with wave.open(str(path), "wb") as stream:
-                stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
-                stream.writeframes(samples.tobytes())
-
-        model = Mock()
-        model.transcribe.return_value = ([], Mock(language="en"))
-        with (
-            patch.object(ai, "extract_16k_wav", side_effect=extract),
-            patch.object(ai, "probe_media_duration", return_value=30.0),
-            patch.object(ai, "_load_local_whisper_model", return_value=model),
-        ):
-            ai.transcribe_video("input.mp4", config={"engine": "local"})
-        pcm = model.transcribe.call_args.args[0]
-        self.assertEqual(pcm.dtype, np.float32)
-        np.testing.assert_array_equal(pcm, samples.astype(np.float32) / 32768.0)
-
-    def test_audio_timeout(self):
-        with patch.object(ai.subprocess, "run", side_effect=subprocess.TimeoutExpired("ffmpeg", 1)) as run:
-            with self.assertRaisesRegex(RuntimeError, "音频超时"):
-                ai.extract_16k_wav("input.mp4", "output.wav")
-            self.assertIn("-nostdin", run.call_args.args[0])
-            self.assertGreater(run.call_args.kwargs["timeout"], 0)
-
-
 class DesktopTests(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()
@@ -234,7 +207,7 @@ class DesktopTests(unittest.TestCase):
         self.assertIn("备份", boot["settings_warning"])
         backup, = self.root.glob("settings.corrupt-*.json")
         self.assertEqual(backup.read_text(), "{invalid")
-        keys = {field: f"sample-value-{field}" for field in ("llm_key", "asr_api_key", "tmdb_credential")}
+        keys = {field: f"sample-value-{field}" for field in ("llm_key", "tmdb_credential")}
         saved = self.api.update_user_settings(keys)
         self.assertNotIn("sample-value-", repr(saved))
         values = self.api.get_initial_bootstrap()["settings"]
@@ -243,7 +216,15 @@ class DesktopTests(unittest.TestCase):
         for field, value in keys.items():
             self.assertEqual(app.load_settings()[field], value)
         self.assertEqual(self.api.reveal_api_key("llm_key")["value"], keys["llm_key"])
+        self.assertFalse(self.api.reveal_api_key("asr_api_key")["ok"])
         self.assertFalse(self.api.reveal_api_key("other")["ok"])
+        # Legacy settings.json with an old asr_api_key must never leak it to the frontend
+        raw = json.loads(app.SETTINGS_PATH.read_text(encoding="utf-8"))
+        raw["asr_api_key"] = "legacy-secret-asr-key"
+        app.SETTINGS_PATH.write_text(json.dumps(raw), encoding="utf-8")
+        boot_after = self.api.get_initial_bootstrap()["settings"]
+        self.assertNotIn("asr_api_key", boot_after)
+        self.assertNotIn("legacy-secret-asr-key", repr(boot_after))
         self.api.update_user_settings({"llm_key": ""})
         self.assertEqual(app.load_settings()["llm_key"], "")
 
@@ -319,6 +300,58 @@ class DesktopTests(unittest.TestCase):
                 fetch.assert_not_called()
                 self.api.start_smart_bilingual_autofix([row], {"online_anchors": True})
                 fetch.assert_called()
+
+    def test_embedded_subtitle_tracks(self):
+        video = self.root / "movie.mkv"
+        video.write_bytes(b"fake-mkv")
+        app.STATE.video_path = video
+        app.STATE.load_seq = 1
+
+        probe_json = json.dumps({
+            "streams": [
+                {"index": 2, "codec_name": "subrip", "tags": {"language": "eng", "title": "English"}, "disposition": {"default": 0, "forced": 0}},
+                {"index": 3, "codec_name": "ass", "tags": {"language": "chi", "title": "简体特效"}, "disposition": {"default": 1, "forced": 0}},
+                {"index": 4, "codec_name": "hdmv_pgs_subtitle", "tags": {"language": "jpn"}, "disposition": {"default": 0, "forced": 0}},
+            ]
+        })
+
+        def fake_run(cmd, **kwargs):
+            if cmd[0] == "ffprobe":
+                return Mock(returncode=0, stdout=probe_json, stderr="")
+            # Single-pass ffmpeg extraction: write valid srt & ass outputs
+            for arg in cmd:
+                if arg.endswith(".srt"):
+                    Path(arg).write_text("1\n00:00:01,000 --> 00:00:03,000\nHello world\n", encoding="utf-8")
+                elif arg.endswith(".ass"):
+                    Path(arg).write_text(
+                        "[Events]\nDialogue: 0,0:00:01.00,0:00:03.00,Default,,0,0,0,,你好世界\n",
+                        encoding="utf-8",
+                    )
+            return Mock(returncode=0, stdout=b"", stderr=b"")
+
+        with (
+            patch.object(app, "TEMP_MEDIA_DIR", self.root / "temp_media"),
+            patch.object(ai.subprocess, "run", side_effect=fake_run),
+        ):
+            res = self.api.get_embedded_subtitles()
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(res["tracks"]), 3)
+            self.assertEqual(res["extracted_count"], 2)
+            # Default Chinese ASS track should be selected as default
+            self.assertEqual(res["default_sub_index"], 1)
+            self.assertFalse(res["tracks"][2]["extractable"])
+
+            loaded = self.api.load_embedded_subtitle(1, "replace")
+            self.assertTrue(loaded["ok"])
+            self.assertEqual(loaded["subtitles"][0]["zh"], "你好世界")
+            self.assertEqual(loaded["file_path"], "")
+            self.assertIsNone(app.STATE.subtitle_path)
+
+            merged = self.api.load_embedded_subtitle(0, "merge", "time", loaded["subtitles"])
+            self.assertTrue(merged["ok"])
+            self.assertEqual(merged["subtitles"][0]["zh"], "你好世界")
+            self.assertEqual(merged["subtitles"][0]["en"], "Hello world")
+            self.assertFalse(self.api.load_embedded_subtitle(2, "replace")["ok"])
 
 
 class TranslationTests(unittest.TestCase):

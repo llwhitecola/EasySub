@@ -12,9 +12,9 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HIDDEN = ["core.lyrics_fx", "core.media_ai", "core.sup_export", "core.translation_memory", "faster_whisper", "ctranslate2", "onnxruntime", "httpx", "PIL.Image", "cv2"]
+HIDDEN = ["core.lyrics_fx", "core.media_ai", "core.sup_export", "core.translation_memory", "httpx", "PIL.Image", "cv2"]
 COLLECT_ALL = ["webview", "pythonnet", "clr_loader", "imagequant"]
-EXCLUDE = ["av", "cryptography", "hf_xet", "PIL._avif"]
+EXCLUDE = ["cryptography", "PIL._avif"]
 
 
 def main() -> int:
@@ -29,13 +29,6 @@ def main() -> int:
     if missing:
         print(f"缺少依赖：{', '.join(missing)}，请先 pip install -r requirements-build.txt", file=sys.stderr)
         return 1
-
-    # Check that this faster-whisper version can still import without bundled PyAV.
-    # Do it in an isolated process so the stub cannot affect packaging itself.
-    subprocess.run([
-        sys.executable, "-c",
-        "import sys, types; sys.modules['av'] = types.ModuleType('av'); from faster_whisper import WhisperModel",
-    ], check=True, timeout=60)
 
     work = ROOT / "build"
     work.mkdir(exist_ok=True)
@@ -66,7 +59,6 @@ def main() -> int:
         raise SystemExit("未找到 OpenCV 许可文件，请检查依赖版本")
     for license_file in licenses:
         cmd += ["--add-data", f"{license_file};licenses/OpenCV"]
-    cmd += ["--collect-data", "faster_whisper"]
     for name in COLLECT_ALL:
         cmd += ["--collect-all", name]
     for name in HIDDEN:
