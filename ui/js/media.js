@@ -10,7 +10,7 @@ import { stageBusy, syncBackdrop } from "./stage.js";
 import { applyStyle } from "./styles.js";
 import { acceptReply, undoAction } from "./cues.js";
 
-const SUB_EXT = /\.(srt|ass|ssa|vtt|txt|json)$/i;
+const SUB_EXT = /\.(srt|ass|ssa|vtt|webvtt|txt|json)$/i;
 let loadToken = 0;
 let lastAccepted = 0;
 let inflight = 0;

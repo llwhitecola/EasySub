@@ -250,7 +250,7 @@ def extract_waveform_peaks(
 
 
 _TEXT_SUB_CODECS = {
-    "subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text",
+    "subrip", "srt", "ass", "ssa", "webvtt", "vtt", "mov_text", "text",
     "ttml", "sami", "microdvd", "realtext", "jacosub", "mpl2",
     "pjs", "subviewer", "subviewer1", "vplayer", "hdmv_text_subtitle",
 }
@@ -276,6 +276,18 @@ _TRACK_LANG_NAMES = {
 }
 
 
+def _subtitle_codec_meta(codec: str) -> tuple[bool, str, str]:
+    """Return (extractable, format_badge, file_ext) for a probed subtitle codec."""
+    c = (codec or "").strip().lower()
+    if c in ("ass", "ssa"):
+        return True, "ASS", ".ass"
+    if c in ("webvtt", "vtt"):
+        return True, "VTT", ".vtt"
+    if c in _TEXT_SUB_CODECS:
+        return True, "SRT", ".srt"
+    return False, (c.upper() or "BITMAP"), ""
+
+
 def _track_display_label(sub_index: int, language: str, title: str, codec: str) -> str:
     parts = [f"轨 #{sub_index + 1}"]
     lang_label = _TRACK_LANG_NAMES.get(language.lower(), "")
@@ -285,7 +297,7 @@ def _track_display_label(sub_index: int, language: str, title: str, codec: str) 
         parts.append(language.upper())
     if title and title.lower() not in (language.lower(), lang_label.lower()):
         parts.append(title)
-    fmt = "ASS" if codec in ("ass", "ssa") else ("SRT" if codec in _TEXT_SUB_CODECS else codec.upper())
+    _, fmt, _ = _subtitle_codec_meta(codec)
     return f"{' · '.join(parts)} ({fmt})" if fmt else " · ".join(parts)
 
 
@@ -333,14 +345,13 @@ def probe_subtitle_tracks(video_path: str | Path) -> list[dict[str, Any]]:
         disp = stream.get("disposition") or {}
         is_default = bool(disp.get("default"))
         is_forced = bool(disp.get("forced"))
-        extractable = codec in _TEXT_SUB_CODECS
-        ext = ".ass" if codec in ("ass", "ssa") else ".srt"
+        extractable, fmt_badge, ext = _subtitle_codec_meta(codec)
         tracks.append({
             "stream_index": int(stream.get("index", sub_idx)),
             "sub_index": sub_idx,
             "codec": codec or "unknown",
-            "format": "ASS" if ext == ".ass" else ("SRT" if extractable else (codec.upper() or "BITMAP")),
-            "ext": ext if extractable else "",
+            "format": fmt_badge,
+            "ext": ext,
             "language": language,
             "lang_name": _TRACK_LANG_NAMES.get(language.lower(), language.upper() if language and language.lower() != "und" else ""),
             "title": title,
@@ -384,10 +395,28 @@ def extract_all_subtitle_tracks(
         out_file = out_dir / f"{safe_stem}.track{t['sub_index'] + 1:02d}{suffix}{t['ext']}"
         targets.append((t, out_file))
 
-    def _run_extract(batch: list[tuple[dict[str, Any], Path]], timeout_sec: int) -> bool:
+    def _primary_codec_arg(track: dict[str, Any]) -> str:
+        if track["ext"] == ".ass":
+            return "ass"
+        if track["ext"] == ".vtt":
+            return "copy"
+        return "srt"
+
+    def _has_valid_subtitle_content(path: Path, ext: str) -> bool:
+        if not path.exists() or path.stat().st_size == 0:
+            return False
+        if ext == ".vtt":
+            # Guard against empty WebVTT files containing only the "WEBVTT" header
+            try:
+                head = path.read_text(encoding="utf-8", errors="ignore")
+                return "-->" in head
+            except OSError:
+                return False
+        return True
+
+    def _run_extract(batch: list[tuple[dict[str, Any], Path, str]], timeout_sec: int) -> bool:
         cmd = ["ffmpeg", "-nostdin", "-y", "-v", "error", "-i", str(src)]
-        for track, out_file in batch:
-            codec_arg = "ass" if track["ext"] == ".ass" else "srt"
+        for track, out_file, codec_arg in batch:
             cmd += ["-map", f"0:s:{track['sub_index']}", "-c:s", codec_arg, str(out_file)]
         try:
             res = subprocess.run(
@@ -401,14 +430,41 @@ def extract_all_subtitle_tracks(
             return False
 
     # Single pass reads the container once (much faster on large MKV/REMUX files)
-    ok = _run_extract(targets, timeout_sec=180)
-    missing = [(t, f) for t, f in targets if not (f.exists() and f.stat().st_size > 0)]
-    if not ok or missing:
-        for pair in missing:
-            _run_extract([pair], timeout_sec=60)
+    batch_primary = [(t, f, _primary_codec_arg(t)) for t, f in targets]
+    ok = _run_extract(batch_primary, timeout_sec=180)
 
+    resolved: list[tuple[dict[str, Any], Path]] = []
     for track, out_file in targets:
-        if out_file.exists() and out_file.stat().st_size > 0:
+        if ok and _has_valid_subtitle_content(out_file, track["ext"]):
+            resolved.append((track, out_file))
+            continue
+
+        # Fallback per-track extraction (for WebVTT: copy -> webvtt -> srt)
+        fallbacks: list[tuple[Path, str, str]] = []
+        if track["ext"] == ".vtt":
+            fallbacks = [
+                (out_file, "copy", ".vtt"),
+                (out_file, "webvtt", ".vtt"),
+                (out_file.with_suffix(".srt"), "srt", ".srt"),
+            ]
+        elif track["ext"] == ".ass":
+            fallbacks = [(out_file, "ass", ".ass"), (out_file, "copy", ".ass")]
+        else:
+            fallbacks = [(out_file, "srt", ".srt")]
+
+        final_file = out_file
+        for cand_file, cand_codec, cand_ext in fallbacks:
+            if _has_valid_subtitle_content(cand_file, cand_ext):
+                final_file = cand_file
+                break
+            _run_extract([(track, cand_file, cand_codec)], timeout_sec=60)
+            if _has_valid_subtitle_content(cand_file, cand_ext):
+                final_file = cand_file
+                break
+        resolved.append((track, final_file))
+
+    for track, out_file in resolved:
+        if _has_valid_subtitle_content(out_file, out_file.suffix.lower()):
             track["extracted"] = True
             track["file_path"] = str(out_file)
             track["file_name"] = out_file.name

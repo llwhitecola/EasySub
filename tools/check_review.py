@@ -353,6 +353,69 @@ class DesktopTests(unittest.TestCase):
             self.assertEqual(merged["subtitles"][0]["en"], "Hello world")
             self.assertFalse(self.api.load_embedded_subtitle(2, "replace")["ok"])
 
+    def test_mkv_embedded_webvtt_extraction_and_cleaning(self):
+        video = self.root / "netflix.mkv"
+        video.write_bytes(b"fake-mkv")
+        app.STATE.video_path = video
+        app.STATE.load_seq = 2
+
+        probe_json = json.dumps({
+            "streams": [
+                {"index": 2, "codec_name": "webvtt", "tags": {"language": "jpn", "title": "日本語"}, "disposition": {"default": 0, "forced": 0}},
+                {"index": 3, "codec_name": "webvtt", "tags": {"language": "chi", "title": "简体中文"}, "disposition": {"default": 1, "forced": 0}},
+            ]
+        })
+        vtt_jp = (
+            "WEBVTT\n\n"
+            "NOTE streaming metadata\n\n"
+            "00:01.000 --> 00:02.500 align:middle\n"
+            "<ruby>東京<rp>(</rp><rt>とうきょう</rt><rp>)</rp></ruby>へ&nbsp;行こう&amp;楽しむ\n\n"
+            "00:02.520 --> 00:04.000\n"
+            "<ruby>東京<rp>(</rp><rt>とうきょう</rt><rp>)</rp></ruby>へ&nbsp;行こう&amp;楽しむ\n\n"
+            "00:05.000 --> 00:06.000\n"
+            "&lrm;\n"
+        )
+        vtt_zh = (
+            "WEBVTT\n\n"
+            "00:01.000 --> 00:04.000 position:50%\n"
+            "<c.white>去东京玩吧 &lt;3</c>\n"
+        )
+        seen_cmds = []
+
+        def fake_run(cmd, **kwargs):
+            seen_cmds.append(cmd)
+            if cmd[0] == "ffprobe":
+                return Mock(returncode=0, stdout=probe_json, stderr="")
+            for arg in cmd:
+                if arg.endswith(".vtt") and "track01" in arg:
+                    Path(arg).write_text(vtt_jp, encoding="utf-8")
+                elif arg.endswith(".vtt") and "track02" in arg:
+                    Path(arg).write_text(vtt_zh, encoding="utf-8")
+            return Mock(returncode=0, stdout=b"", stderr=b"")
+
+        with (
+            patch.object(app, "TEMP_MEDIA_DIR", self.root / "temp_media"),
+            patch.object(ai.subprocess, "run", side_effect=fake_run),
+        ):
+            res = self.api.get_embedded_subtitles()
+            self.assertTrue(res["ok"])
+            self.assertEqual([t["format"] for t in res["tracks"]], ["VTT", "VTT"])
+            self.assertEqual(res["extracted_count"], 2)
+            # Single-pass ffmpeg uses stream copy for WebVTT
+            ffmpeg_cmd = next(c for c in seen_cmds if c[0] == "ffmpeg")
+            self.assertIn("copy", ffmpeg_cmd)
+
+            jp_loaded = self.api.load_embedded_subtitle(0, "replace")
+            self.assertTrue(jp_loaded["ok"])
+            # Ruby furigana stripped, HTML entities unescaped, empty &lrm; cue dropped, duplicate collapsed
+            self.assertEqual(len(jp_loaded["subtitles"]), 1)
+            self.assertEqual(jp_loaded["subtitles"][0]["en"], "東京へ 行こう&楽しむ")
+            self.assertEqual(jp_loaded["subtitles"][0]["end_ms"], 4000)
+
+            zh_loaded = self.api.load_embedded_subtitle(1, "replace")
+            self.assertTrue(zh_loaded["ok"])
+            self.assertEqual(zh_loaded["subtitles"][0]["zh"], "去东京玩吧 <3")
+
 
 class TranslationTests(unittest.TestCase):
     def transport(self, fn):

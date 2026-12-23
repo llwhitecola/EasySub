@@ -105,7 +105,7 @@ if hasattr(webview, "FileDialog"):
 else:
     DIALOG_OPEN, DIALOG_SAVE, DIALOG_FOLDER = webview.OPEN_DIALOG, webview.SAVE_DIALOG, webview.FOLDER_DIALOG
 
-SUBTITLE_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".txt", ".json")
+SUBTITLE_EXTS = (".srt", ".ass", ".ssa", ".vtt", ".webvtt", ".txt", ".json")
 
 
 class AppState:
@@ -1183,7 +1183,7 @@ class DesktopBridgeApi:
 
         # Look for matching same-name subtitle file automatically if present!
         auto_sub_path = None
-        for ext in (".ass", ".srt", ".vtt"):
+        for ext in (".ass", ".srt", ".vtt", ".webvtt"):
             candidate = path.with_suffix(ext)
             if candidate.exists():
                 auto_sub_path = str(candidate)
@@ -1327,7 +1327,7 @@ class DesktopBridgeApi:
         if not STATE.window:
             return {"ok": False}
         file_types = (
-            "字幕与文本文件 (*.srt;*.ass;*.ssa;*.vtt;*.txt;*.json)",
+            "字幕与文本文件 (*.srt;*.ass;*.ssa;*.vtt;*.webvtt;*.txt;*.json)",
             "所有文件 (*.*)",
         )
         selected = STATE.window.create_file_dialog(
@@ -1457,7 +1457,7 @@ class DesktopBridgeApi:
             return {"ok": False}
         selected = STATE.window.create_file_dialog(
             DIALOG_OPEN, allow_multiple=True,
-            file_types=("字幕文件 (*.srt;*.ass;*.ssa;*.vtt)",),
+            file_types=("字幕文件 (*.srt;*.ass;*.ssa;*.vtt;*.webvtt)",),
         )
         if not selected:
             return {"ok": False, "cancelled": True}
@@ -1743,7 +1743,7 @@ class DesktopBridgeApi:
         selected = STATE.window.create_file_dialog(
             DIALOG_OPEN,
             allow_multiple=True,
-            file_types=("参考字幕文件 (*.srt;*.ass;*.ssa;*.vtt)",),
+            file_types=("参考字幕文件 (*.srt;*.ass;*.ssa;*.vtt;*.webvtt)",),
         )
         if not selected:
             return {"ok": False, "cancelled": True}

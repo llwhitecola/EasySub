@@ -6,6 +6,7 @@ style presets, and ASS v4+ / SRT export engine.
 from __future__ import annotations
 
 import bisect
+import html
 import json
 import math
 import re
@@ -39,7 +40,9 @@ ASS_VECTOR_PATH_RE = re.compile(
     r"^\s*m\s+-?\d+(?:\.\d+)?\s+-?\d+(?:\.\d+)?(?:\s+(?:[mnlbspc]|-?\d+(?:\.\d+)?))+\s*$",
     re.IGNORECASE,
 )
-HTML_TAG_RE = re.compile(r"<[^>]+>")
+HTML_TAG_RE = re.compile(r"</?[A-Za-z][^>]*>|<\d{1,2}:\d{2}(?::\d{2})?\.\d{1,3}>")
+_VTT_RUBY_ANNOT_RE = re.compile(r"<(?:rt|rp)\b[^>]*>.*?</(?:rt|rp)>", re.IGNORECASE | re.DOTALL)
+_BIDI_CONTROL_RE = re.compile(r"[\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 DEFAULT_LINE_GAP = 13
 
 
@@ -589,10 +592,15 @@ def cjk_ratio(text: str) -> float:
 
 
 def clean_subtitle_tags(text: str) -> str:
-    """Strip ASS vector drawing spans (\\p1..\\p0), ASS override blocks {...}, and HTML tags <i>...</i>."""
+    """Strip ASS vector drawing spans (\\p1..\\p0), ASS override blocks {...}, WebVTT ruby/HTML tags, and entities."""
     text = ASS_DRAWING_SPAN_RE.sub("", text)
     text = ASS_TAG_RE.sub("", text)
-    text = HTML_TAG_RE.sub("", text)
+    if "<" in text:
+        text = _VTT_RUBY_ANNOT_RE.sub("", text)
+        text = HTML_TAG_RE.sub("", text)
+    if "&" in text:
+        text = html.unescape(text)
+    text = _BIDI_CONTROL_RE.sub("", text).replace("\u00a0", " ")
     text = text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
     text = text.replace(r"\{", "{").replace(r"\}", "}").replace("\\\u2060", "\\")
     cleaned = text.strip()
@@ -742,7 +750,12 @@ def _clean_srt_text(text: str) -> str:
     text = ASS_DRAWING_SPAN_RE.sub("", text)
     text = re.sub(r"\{\\[a-zA-Z0-9][^{}]*\}", "", text)
     text = re.sub(r"\{([ibus])\}(.*?)\{/\1\}", r"\2", text, flags=re.I | re.S)
-    return HTML_TAG_RE.sub("", text).strip()
+    if "<" in text:
+        text = _VTT_RUBY_ANNOT_RE.sub("", text)
+        text = HTML_TAG_RE.sub("", text)
+    if "&" in text:
+        text = html.unescape(text)
+    return _BIDI_CONTROL_RE.sub("", text).replace("\u00a0", " ").strip()
 
 
 def split_bilingual_lines(raw_text: str, lang_hint: str = "auto", *, srt: bool = False) -> tuple[str, str]:
@@ -1038,8 +1051,10 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
         if end_ms <= start_ms:
             end_ms = start_ms + 1500
 
-        original_texts.append(text_body)
         zh, en = split_bilingual_lines(text_body, lang_hint=lang_hint, srt=True)
+        if not zh and not en:
+            continue
+        original_texts.append(text_body)
         ev_item: dict[str, Any] = {
             "id": len(items) + 1,
             "start_ms": start_ms,
@@ -1053,6 +1068,25 @@ def parse_srt_or_vtt(content: str, lang_hint: str = "auto") -> list[dict[str, An
             ev_item["lyric"] = True
             ev_item["pos"] = "top_right"
         items.append(ev_item)
+
+    # Collapse consecutive identical WebVTT cues (common in streaming / MKV S_TEXT/WEBVTT)
+    if webvtt and len(items) >= 2:
+        collapsed: list[dict[str, Any]] = []
+        collapsed_raw: list[str] = []
+        for item, raw in zip(items, original_texts):
+            if (
+                collapsed
+                and collapsed[-1]["zh"] == item["zh"]
+                and collapsed[-1]["en"] == item["en"]
+                and item["start_ms"] - collapsed[-1]["end_ms"] <= 50
+            ):
+                collapsed[-1]["end_ms"] = max(collapsed[-1]["end_ms"], item["end_ms"])
+                continue
+            item["id"] = len(collapsed) + 1
+            collapsed.append(item)
+            collapsed_raw.append(raw)
+        items = collapsed
+        original_texts = collapsed_raw
 
     # Automatically merge dual-track SRTs where CN and Foreign are separate blocks at matching/overlapping timestamps
     if lang_hint == "auto" and len(items) >= 2:
@@ -1532,7 +1566,7 @@ def load_subtitle_file(file_path: str | Path, lang_hint: str = "auto") -> list[d
             return data
     if ext in (".ass", ".ssa"):
         return parse_ass(content, lang_hint=lang_hint)
-    if ext in (".srt", ".vtt"):
+    if ext in (".srt", ".vtt", ".webvtt"):
         if lang_hint == "auto" and re.search(r"(?:^|[. _-])(?:ja|jp|jpn|japanese)$", path.stem, re.I):
             lang_hint = "ja"
         return parse_srt_or_vtt(content, lang_hint=lang_hint)
