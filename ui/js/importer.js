@@ -171,9 +171,12 @@ function renderTracks() {
     return;
   }
 
+  const allNonExtractable = tracks.every((t) => !t.extractable);
   lead.textContent = extractedCount
     ? `已从「${state.videoName}」自动提取 ${extractedCount} / ${tracks.length} 条内嵌字幕轨道，点击即可载入或合入双语。`
-    : `「${state.videoName}」包含 ${tracks.length} 条内嵌字幕轨道，但均为图形字幕，暂不支持直接文本提取。`;
+    : allNonExtractable
+      ? `「${state.videoName}」包含 ${tracks.length} 条内嵌字幕轨道，但均为图形或暂不支持的格式。`
+      : `「${state.videoName}」检测到 ${tracks.length} 条内嵌字幕轨道，但未能成功提取，详情见下方轨道状态。`;
 
   const hasCues = ownCues().length > 0;
   for (const t of tracks) {
@@ -181,7 +184,7 @@ function renderTracks() {
     if (t.lang_name) tags.push(h("span", { class: "track-tag" }, t.lang_name));
     if (t.default) tags.push(h("span", { class: "track-tag" }, "默认"));
     if (t.forced) tags.push(h("span", { class: "track-tag" }, "强制"));
-    if (!t.extracted && t.reason) tags.push(h("span", null, t.reason));
+    if (!t.extracted && t.reason) tags.push(h("span", {}, t.reason));
 
     const acts = h("div", { class: "track-acts" });
     if (t.extracted) {

@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-HIDDEN = ["core.lyrics_fx", "core.media_ai", "core.sup_export", "core.translation_memory", "httpx", "PIL.Image", "cv2"]
+HIDDEN = ["core.lyrics_fx", "core.media_ai", "core.mkv_webvtt", "core.sup_export", "core.translation_memory", "httpx", "PIL.Image", "cv2"]
 COLLECT_ALL = ["webview", "pythonnet", "clr_loader", "imagequant"]
 EXCLUDE = ["cryptography", "PIL._avif"]
 

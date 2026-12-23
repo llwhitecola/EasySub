@@ -416,6 +416,64 @@ class DesktopTests(unittest.TestCase):
             self.assertTrue(zh_loaded["ok"])
             self.assertEqual(zh_loaded["subtitles"][0]["zh"], "去东京玩吧 <3")
 
+    def test_mkv_s_text_webvtt_native_ebml_extractor(self):
+        import struct
+        import zlib
+
+        def vint_size(n: int) -> bytes:
+            if n < 0x7F:
+                return bytes([0x80 | n])
+            if n < 0x3FFF:
+                return struct.pack(">H", 0x4000 | n)
+            return struct.pack(">I", 0x10000000 | n)
+
+        def elem(eid_bytes: bytes, data: bytes) -> bytes:
+            return eid_bytes + vint_size(len(data)) + data
+
+        ebml = elem(b"\x1a\x45\xdf\xa3", elem(b"\x42\x82", b"matroska"))
+        info = elem(b"\x15\x49\xa9\x66", elem(b"\x2a\xd7\xb1", (1_000_000).to_bytes(3, "big")))
+        t1 = elem(b"\xae", elem(b"\xd7", b"\x01") + elem(b"\x83", b"\x01") + elem(b"\x86", b"V_MPEG4/ISO/AVC"))
+        comp = elem(b"\x50\x34", elem(b"\x42\x54", b"\x00"))
+        t3 = elem(
+            b"\xae",
+            elem(b"\xd7", b"\x03") + elem(b"\x83", b"\x11")
+            + elem(b"\x86", b"S_TEXT/WEBVTT")
+            + elem(b"\x22\xb5\x9c", b"eng")
+            + elem(b"\x53\x6e", b"English")
+            + elem(b"\x63\xa2", b"WEBVTT\n")
+            + elem(b"\x6d\x80", elem(b"\x62\x40", comp)),
+        )
+        tracks_el = elem(b"\x16\x54\xae\x6b", t1 + t3)
+        vid_sb = elem(b"\xa3", b"\x81" + struct.pack(">h", 0) + b"\x80" + (b"\x00" * 512))
+        payload = zlib.compress(b"Up next,\na story from listener 7886.")
+        bg = elem(
+            b"\xa0",
+            elem(b"\xa1", b"\x83" + struct.pack(">h", 7150) + b"\x00" + payload)
+            + elem(b"\x9b", (2969).to_bytes(2, "big")),
+        )
+        cluster = elem(b"\x1f\x43\xb6\x75", elem(b"\xe7", (60000).to_bytes(2, "big")) + vid_sb + bg)
+        mkv = self.root / "Sister.2026.WEB-DL.mkv"
+        mkv.write_bytes(ebml + elem(b"\x18\x53\x80\x67", info + tracks_el + cluster))
+
+        app.STATE.video_path = mkv
+        app.STATE.load_seq = 3
+        # Simulate FFmpeg reporting S_TEXT/WEBVTT with missing codec_name
+        ffprobe_unknown = json.dumps({"streams": [{"index": 2, "disposition": {"default": 0, "forced": 0}}]})
+        with (
+            patch.object(app, "TEMP_MEDIA_DIR", self.root / "temp_media"),
+            patch.object(ai.subprocess, "run", return_value=Mock(returncode=0, stdout=ffprobe_unknown, stderr="")),
+        ):
+            res = self.api.get_embedded_subtitles()
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["extracted_count"], 1)
+            self.assertEqual(res["tracks"][0]["format"], "VTT")
+            self.assertEqual(res["tracks"][0]["language"], "eng")
+            loaded = self.api.load_embedded_subtitle(0, "replace")
+            self.assertTrue(loaded["ok"])
+            self.assertEqual(loaded["subtitles"][0]["start_ms"], 67150)
+            self.assertEqual(loaded["subtitles"][0]["end_ms"], 70119)
+            self.assertIn("listener 7886", loaded["subtitles"][0]["en"])
+
 
 class TranslationTests(unittest.TestCase):
     def transport(self, fn):

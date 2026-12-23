@@ -10,7 +10,7 @@ export const pad2 = (n) => String(n).padStart(2, "0");
 /** Create an element: h("div", { class: "x", onclick }, child, "text") */
 export function h(tag, props = {}, ...children) {
   const node = document.createElement(tag);
-  for (const [key, val] of Object.entries(props)) {
+  for (const [key, val] of Object.entries(props || {})) {
     if (val === undefined || val === null || val === false) continue;
     if (key === "class") node.className = val;
     else if (key === "dataset") Object.assign(node.dataset, val);

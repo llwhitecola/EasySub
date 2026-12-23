@@ -29,7 +29,7 @@ function paintCandidates(items) {
   const list = byId("tmdbCandidates");
   list.replaceChildren(h("option", { value: "" }, "选择影视条目"));
   items.forEach((item, i) => {
-    list.append(h("option", { value: String(i) }, `${label(item)} · ${item.kind === "tv" ? "剧集" : "电影"}`));
+    list.append(h("option", { value: String(i) }, `${label(item)} · ${item.kind === "tv" ? "剧集" : "电影"} · #${item.id}`));
   });
   byId("tmdbCandidateRow").hidden = items.length === 0;
   byId("btnTmdbAttach").disabled = true;
@@ -113,7 +113,7 @@ function lookup(query, fromFile) {
       paintCandidates([]);
       status("文件名包含多集，请手动搜索要翻译的季集");
     } else {
-      status(candidates.length ? "有多个可能结果或片名不完全一致，请选择" : "没有匹配结果，可搜索原名或加上年份");
+      status(candidates.length ? "有多个可能结果或片名不完全一致，请选择" : "没有匹配结果，可搜索原名、加上年份或直接输入 TMDB ID");
     }
   });
 }
@@ -130,7 +130,7 @@ function setSource(name) {
   source = name || "";
   sourceRevision++;
   byId("tmdbQuery").value = "";
-  clearMatch(seasonBatch ? "输入剧名即可搜索并关联整季" : "输入片名即可手动搜索");
+  clearMatch(seasonBatch ? "输入剧名、TMDB ID 或链接即可搜索并关联整季" : "输入片名、TMDB ID 或链接即可手动搜索");
   if (source && canAutoMatch()) lookup(source, !seasonBatch);
 }
 
@@ -145,7 +145,7 @@ export function setTmdbSeason(batch, enabled) {
   }
   seasonBatch = batch;
   byId("tmdbHeading").textContent = batch ? "TMDB 整季背景" : "TMDB 影视背景";
-  byId("tmdbQuery").placeholder = batch ? "搜索剧名，可加年份" : "搜索片名，可加年份或季集号";
+  byId("tmdbQuery").placeholder = batch ? "搜索剧名、TMDB ID（如 1399）或链接" : "搜索片名、TMDB ID（如 12345 / tv/1399）或链接";
   byId("tmdbSeasonRow").hidden = !batch;
   const season = byId("tmdbSeason");
   season.value = batch?.season ?? 1;

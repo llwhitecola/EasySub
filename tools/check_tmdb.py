@@ -31,6 +31,10 @@ def main() -> None:
         if query == "Access Error":
             return httpx.Response(401, json={"status_message": "Private response"})
         if path == "/3/search/multi":
+            if query == "1917":
+                return httpx.Response(200, json={"total_pages": 1, "results": [
+                    {"id": 530915, "media_type": "movie", "title": "1917", "original_title": "1917", "release_date": "2019-12-25"},
+                ]})
             return httpx.Response(200, json={"total_pages": 1, "results": [
                 {"id": 1, "media_type": "movie", "title": "同名影片", "original_title": "Example Film", "release_date": "1980-01-01"},
                 {"id": 2, "media_type": "movie", "title": "同名影片", "original_title": "Example Film", "release_date": "2024-01-01"},
@@ -43,9 +47,21 @@ def main() -> None:
             ]})
         if path == "/3/tv/123":
             return httpx.Response(200, json={
-                "name": "示例剧集", "original_name": "Example Show", "first_air_date": "2020-01-01",
+                "id": 123, "name": "示例剧集", "original_name": "Example Show", "first_air_date": "2020-01-01",
                 "overview": "整个系列的故事。", "external_ids": {"wikidata_id": "Q123"},
                 "credits": {"cast": [{"name": "Actor 1", "character": "Series Lead"}]},
+            })
+        if path == "/3/movie/987654":
+            return httpx.Response(200, json={
+                "id": 987654, "title": "测试电影", "original_title": "Test Movie", "release_date": "2026-01-01",
+            })
+        if path == "/3/tv/987654":
+            return httpx.Response(404, json={"status_message": "Not found"})
+        if path == "/3/movie/1917":
+            return httpx.Response(404, json={"status_message": "Not found"})
+        if path == "/3/tv/1917":
+            return httpx.Response(200, json={
+                "id": 1917, "name": "旧剧", "original_name": "Old Show", "first_air_date": "1999-01-01",
             })
         if path == "/3/tv/123/season/2/episode/3":
             if request.url.params.get("language") == "en-US":
@@ -73,6 +89,19 @@ def main() -> None:
         match = tmdb.search_media(credential, "Example.Show.S02E03.srt")["match"]
         assert match["episode"] == 3 and match["kind"] == "tv"
         assert tmdb.search_media(credential, "Example.Show.S02E03E04.srt")["match"] is None
+
+        # TMDB ID lookups: bare 5+ digit ID, prefixed ID, URL with season/episode, filename {tmdb-...} tag, and short numeric title collision
+        by_bare_id = tmdb.search_media(credential, "987654", filename=False)
+        assert by_bare_id["match"]["id"] == 987654 and by_bare_id["match"]["kind"] == "movie"
+        by_prefix = tmdb.search_media(credential, "tv/123 S02E03", filename=False)
+        assert by_prefix["match"]["id"] == 123 and by_prefix["match"]["season"] == 2 and by_prefix["match"]["episode"] == 3
+        by_url = tmdb.search_media(credential, "https://www.themoviedb.org/tv/123-example-show/season/2/episode/3", filename=False)
+        assert by_url["match"]["id"] == 123 and by_url["match"]["season"] == 2 and by_url["match"]["episode"] == 3
+        by_tag = tmdb.search_media(credential, "Sister.2026.{tmdb-987654}.1080p.mkv", filename=True)
+        assert by_tag["match"]["id"] == 987654 and by_tag["match"]["kind"] == "movie"
+        by_short_num = tmdb.search_media(credential, "1917", filename=False)
+        assert by_short_num["match"] is None and [c["id"] for c in by_short_num["candidates"]] == [1917, 530915]
+
         meta = tmdb.load_metadata(credential, match)
         assert meta["episode_overview"] == "Episode three summary."
         assert meta["roles"][0]["character"] == "Guest Lead" and len(meta["roles"]) == 2

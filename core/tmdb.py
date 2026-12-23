@@ -121,9 +121,169 @@ def _key(title: str) -> str:
     return "".join(c for c in unicodedata.normalize("NFKC", title).casefold() if c.isalnum())
 
 
+TMDB_URL_RE = re.compile(
+    r"https?://(?:www\.)?themoviedb\.org/(movie|tv)/(\d{1,9})(?:-[^/?#\s]*)?"
+    r"(?:/season/(\d{1,3})(?:/episode/(\d{1,4}))?)?",
+    re.I,
+)
+TMDB_TAG_RE = re.compile(
+    r"[\[{]\s*(?:(movie|tv)|tmdb(?:id)?)\s*[-:=]\s*(\d{1,9})\s*[\]}]",
+    re.I,
+)
+TMDB_PREFIX_RE = re.compile(
+    r"^(?:(movie|tv)\s*[/:\s-]\s*|(?:tmdb(?:id)?|id)\s*[:/#\s-]\s*)(\d{1,9})\s*$",
+    re.I,
+)
+TMDB_BARE_ID_RE = re.compile(r"^#?(\d{1,9})$")
+
+
+def parse_tmdb_id_query(name: str, *, filename: bool = False) -> dict[str, Any] | None:
+    """Detect a TMDB URL, `{tmdb-12345}` tag, `tv/1399` prefix, or manual numeric TMDB ID."""
+    raw = unicodedata.normalize("NFKC", _text(name, 500))
+    if not raw:
+        return None
+
+    m_url = TMDB_URL_RE.search(raw)
+    if m_url:
+        ident = int(m_url.group(2))
+        if ident <= 0:
+            return None
+        season = int(m_url.group(3)) if m_url.group(3) else None
+        episode = int(m_url.group(4)) if m_url.group(4) else None
+        multiple = False
+        if season is None:
+            ep = EPISODE.search(raw[m_url.end():])
+            if ep:
+                season, episode = map(int, (x for x in ep.groups() if x is not None))
+                multiple = bool(re.match(r"^(?:[ ._]*e|[ ._]*-[ ._]*e?)\d", raw[m_url.end() + ep.end():], re.I))
+        return {
+            "id": ident, "kind": m_url.group(1).lower(), "explicit": True,
+            "season": season, "episode": episode, "multiple": multiple,
+        }
+
+    season = episode = None
+    multiple = False
+    ep = EPISODE.search(raw)
+    rest = raw
+    if ep:
+        season, episode = map(int, (x for x in ep.groups() if x is not None))
+        multiple = bool(re.match(r"^(?:[ ._]*e|[ ._]*-[ ._]*e?)\d", raw[ep.end():], re.I))
+        rest = f"{raw[:ep.start()]} {raw[ep.end():]}".strip()
+
+    m_tag = TMDB_TAG_RE.search(raw)
+    if m_tag:
+        ident = int(m_tag.group(2))
+        if ident > 0:
+            return {
+                "id": ident, "kind": m_tag.group(1).lower() if m_tag.group(1) else None,
+                "explicit": True, "season": season, "episode": episode, "multiple": multiple,
+            }
+
+    if filename:
+        return None
+
+    m_pref = TMDB_PREFIX_RE.fullmatch(rest)
+    if m_pref:
+        ident = int(m_pref.group(2))
+        if ident > 0:
+            return {
+                "id": ident, "kind": m_pref.group(1).lower() if m_pref.group(1) else None,
+                "explicit": True, "season": season, "episode": episode, "multiple": multiple,
+            }
+
+    m_bare = TMDB_BARE_ID_RE.fullmatch(rest)
+    if m_bare:
+        ident = int(m_bare.group(1))
+        if ident > 0:
+            return {
+                "id": ident, "kind": None,
+                "explicit": False, "season": season, "episode": episode, "multiple": multiple,
+            }
+    return None
+
+
+def _candidate_from_detail(row: dict[str, Any], kind: str, season: int | None, episode: int | None) -> dict[str, Any] | None:
+    if not isinstance(row, dict) or type(row.get("id")) is not int:
+        return None
+    label = _text(row.get("title") or row.get("name"))
+    original = _text(row.get("original_title") or row.get("original_name"))
+    if not (label or original):
+        return None
+    dt = _text(row.get("release_date") or row.get("first_air_date"), 10)
+    year = int(dt[:4]) if dt[:4].isdigit() else None
+    return {
+        "id": row["id"], "kind": kind, "title": label or original,
+        "original_title": original, "year": year,
+        "season": season if kind == "tv" else None,
+        "episode": episode if kind == "tv" else None,
+    }
+
+
+def _lookup_by_id(
+    client: httpx.Client,
+    id_query: dict[str, Any],
+    *,
+    series_only: bool = False,
+) -> list[dict[str, Any]]:
+    ident = id_query["id"]
+    tv_only = series_only or id_query["season"] is not None
+    if tv_only:
+        if id_query["kind"] == "movie":
+            raise TmdbError("当前模式仅支持剧集，请输入剧集的 TMDB ID。")
+        kinds = ["tv"]
+    elif id_query["kind"]:
+        kinds = [id_query["kind"]]
+    else:
+        kinds = ["movie", "tv"]
+
+    found: list[dict[str, Any]] = []
+    for kind in kinds:
+        try:
+            row = _get(client, f"{kind}/{ident}", language="zh-CN")
+        except TmdbError as exc:
+            if "没有这条记录" in str(exc):
+                continue
+            raise
+        cand = _candidate_from_detail(row, kind, id_query["season"], id_query["episode"])
+        if cand:
+            found.append(cand)
+    return found
+
+
 def search_media(
     credential: str, name: str, *, filename: bool = True, series_only: bool = False,
 ) -> dict[str, Any]:
+    id_query = parse_tmdb_id_query(name, filename=filename)
+    if id_query:
+        query_meta = {
+            "title": str(id_query["id"]), "year": None,
+            "season": id_query["season"], "episode": id_query["episode"],
+            "multiple": id_query["multiple"], "tmdb_id": id_query["id"],
+        }
+        with _client(credential) as client:
+            id_hits = _lookup_by_id(client, id_query, series_only=series_only)
+            # Explicit URL/prefix, 5+ digit IDs, or TV-only ID lookups return direct ID results
+            if id_query["explicit"] or id_query["id"] >= 10000 or series_only or id_query["season"] is not None:
+                auto = id_hits[0] if (len(id_hits) == 1 and not id_query["multiple"]) else None
+                return {"query": query_meta, "candidates": id_hits, "match": auto}
+            # Short bare numbers (e.g. 300, 1917) can be either a TMDB ID or a movie title: show both
+            payload = _get(client, "search/multi", query=str(id_query["id"]), language="zh-CN", include_adult="false")
+        seen = {(c["kind"], c["id"]) for c in id_hits}
+        extra: list[dict[str, Any]] = []
+        for row in payload.get("results") or []:
+            if not isinstance(row, dict):
+                continue
+            kind = row.get("media_type")
+            if kind not in ("movie", "tv") or type(row.get("id")) is not int:
+                continue
+            if (kind, row["id"]) in seen:
+                continue
+            cand = _candidate_from_detail(row, kind, None, None)
+            if cand:
+                seen.add((kind, row["id"]))
+                extra.append(cand)
+        return {"query": query_meta, "candidates": (id_hits + extra)[:8], "match": None}
+
     query = parse_media_name(name, filename=filename)
     title = query["title"]
     if not _key(title):

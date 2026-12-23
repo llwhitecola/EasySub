@@ -563,10 +563,10 @@
               <div class="box-head"><h4 id="tmdbHeading">TMDB 影视背景</h4><label class="switch"><input id="aiTmdbAutoMatch" type="checkbox" checked /><span>打开文件时自动匹配</span></label></div>
               <label class="lbl tmdb-season" id="tmdbSeasonRow" hidden><span>季号</span><input class="field" id="tmdbSeason" type="number" min="0" max="999" step="1" value="1" /></label>
               <div class="tmdb-input-row">
-                <input class="field" id="tmdbQuery" type="search" aria-label="搜索 TMDB 片名" placeholder="搜索片名，可加年份或季集号" />
+                <input class="field" id="tmdbQuery" type="search" aria-label="搜索 TMDB 片名或 ID" placeholder="搜索片名、TMDB ID（如 12345 / tv/1399）或链接" />
                 <button class="btn" id="btnTmdbSearch" type="button">搜索 TMDB</button>
               </div>
-              <p class="hint" id="tmdbStatus" role="status">输入片名即可手动搜索</p>
+              <p class="hint" id="tmdbStatus" role="status">输入片名、TMDB ID 或链接即可手动搜索</p>
               <div class="tmdb-input-row" id="tmdbCandidateRow" hidden>
                 <select class="field" id="tmdbCandidates" aria-label="TMDB 搜索结果"></select>
                 <button class="btn" id="btnTmdbAttach" type="button" disabled>关联条目</button>

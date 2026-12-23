@@ -302,7 +302,10 @@ def _track_display_label(sub_index: int, language: str, title: str, codec: str) 
 
 
 def probe_subtitle_tracks(video_path: str | Path) -> list[dict[str, Any]]:
-    """Inspect all embedded subtitle streams in a video container via ffprobe."""
+    """Inspect all embedded subtitle streams in a video container via ffprobe + Matroska EBML."""
+    from core.mkv_webvtt import is_mkv_webvtt_codec_id, probe_mkv_subtitle_tracks
+
+    mkv_tracks = probe_mkv_subtitle_tracks(video_path)
     cmd = [
         "ffprobe",
         "-v",
@@ -315,6 +318,7 @@ def probe_subtitle_tracks(video_path: str | Path) -> list[dict[str, Any]]:
         "json",
         str(video_path),
     ]
+    payload: dict[str, Any] = {}
     try:
         res = subprocess.run(
             cmd,
@@ -325,45 +329,89 @@ def probe_subtitle_tracks(video_path: str | Path) -> list[dict[str, Any]]:
             timeout=20,
             creationflags=WIN_NO_WINDOW,
         )
+        if res.returncode == 0 and res.stdout.strip():
+            payload = json.loads(res.stdout)
     except Exception:
-        return []
-    if res.returncode != 0 or not res.stdout.strip():
-        return []
-    try:
-        payload = json.loads(res.stdout)
-    except ValueError:
-        return []
+        payload = {}
 
+    streams = payload.get("streams") or []
     tracks: list[dict[str, Any]] = []
-    for sub_idx, stream in enumerate(payload.get("streams") or []):
-        codec = str(stream.get("codec_name") or "").strip().lower()
-        tags = stream.get("tags") or {}
-        # Tags keys can vary in case across containers (e.g. LANGUAGE / language)
-        norm_tags = {str(k).lower(): str(v).strip() for k, v in tags.items() if v is not None}
-        language = norm_tags.get("language", "")
-        title = norm_tags.get("title", "")
-        disp = stream.get("disposition") or {}
-        is_default = bool(disp.get("default"))
-        is_forced = bool(disp.get("forced"))
-        extractable, fmt_badge, ext = _subtitle_codec_meta(codec)
-        tracks.append({
-            "stream_index": int(stream.get("index", sub_idx)),
-            "sub_index": sub_idx,
-            "codec": codec or "unknown",
-            "format": fmt_badge,
-            "ext": ext,
-            "language": language,
-            "lang_name": _TRACK_LANG_NAMES.get(language.lower(), language.upper() if language and language.lower() != "und" else ""),
-            "title": title,
-            "default": is_default,
-            "forced": is_forced,
-            "extractable": extractable,
-            "extracted": False,
-            "file_path": "",
-            "file_name": "",
-            "label": _track_display_label(sub_idx, language, title, codec),
-            "reason": "" if extractable else "图形字幕（PGS/VobSub），暂不支持直接提取为文本",
-        })
+    if streams:
+        for sub_idx, stream in enumerate(streams):
+            codec = str(stream.get("codec_name") or "").strip().lower()
+            tags = stream.get("tags") or {}
+            # Tags keys can vary in case across containers (e.g. LANGUAGE / language)
+            norm_tags = {str(k).lower(): str(v).strip() for k, v in tags.items() if v is not None}
+            language = norm_tags.get("language", "")
+            title = norm_tags.get("title", "")
+            disp = stream.get("disposition") or {}
+            is_default = bool(disp.get("default"))
+            is_forced = bool(disp.get("forced"))
+            mkv_track_number: int | None = None
+            mkv_native_vtt = False
+
+            # MKVToolNix S_TEXT/WEBVTT is unrecognized by FFmpeg (codec_name missing/unknown).
+            # Match against Matroska Tracks header so we can extract it natively in Python.
+            mkv_t = mkv_tracks[sub_idx] if sub_idx < len(mkv_tracks) else None
+            if mkv_t and is_mkv_webvtt_codec_id(mkv_t.get("codec_id", "")):
+                mkv_track_number = int(mkv_t["track_number"])
+                if codec not in _TEXT_SUB_CODECS or mkv_t.get("codec_id", "").upper() == "S_TEXT/WEBVTT":
+                    codec = "webvtt"
+                    mkv_native_vtt = True
+                if not language and mkv_t.get("language"):
+                    language = str(mkv_t["language"])
+                if not title and mkv_t.get("title"):
+                    title = str(mkv_t["title"])
+
+            extractable, fmt_badge, ext = _subtitle_codec_meta(codec)
+            tracks.append({
+                "stream_index": int(stream.get("index", sub_idx)),
+                "sub_index": sub_idx,
+                "codec": codec or "unknown",
+                "format": fmt_badge,
+                "ext": ext,
+                "language": language,
+                "lang_name": _TRACK_LANG_NAMES.get(language.lower(), language.upper() if language and language.lower() != "und" else ""),
+                "title": title,
+                "default": is_default,
+                "forced": is_forced,
+                "extractable": extractable,
+                "extracted": False,
+                "file_path": "",
+                "file_name": "",
+                "mkv_track_number": mkv_track_number,
+                "mkv_native_vtt": mkv_native_vtt,
+                "label": _track_display_label(sub_idx, language, title, codec),
+                "reason": "" if extractable else "图形字幕（PGS/VobSub），暂不支持直接提取为文本",
+            })
+    elif mkv_tracks:
+        # Fallback if ffprobe is unavailable or skipped all S_TEXT/WEBVTT streams
+        for sub_idx, mkv_t in enumerate(mkv_tracks):
+            is_vtt = is_mkv_webvtt_codec_id(mkv_t.get("codec_id", ""))
+            codec = "webvtt" if is_vtt else (mkv_t.get("codec_id") or "unknown").lower()
+            language = str(mkv_t.get("language") or "")
+            title = str(mkv_t.get("title") or "")
+            extractable, fmt_badge, ext = _subtitle_codec_meta("webvtt" if is_vtt else codec)
+            tracks.append({
+                "stream_index": int(mkv_t.get("track_number", sub_idx)),
+                "sub_index": sub_idx,
+                "codec": codec,
+                "format": fmt_badge,
+                "ext": ext,
+                "language": language,
+                "lang_name": _TRACK_LANG_NAMES.get(language.lower(), language.upper() if language and language.lower() != "und" else ""),
+                "title": title,
+                "default": bool(mkv_t.get("default")),
+                "forced": bool(mkv_t.get("forced")),
+                "extractable": extractable,
+                "extracted": False,
+                "file_path": "",
+                "file_name": "",
+                "mkv_track_number": int(mkv_t["track_number"]) if is_vtt else None,
+                "mkv_native_vtt": is_vtt,
+                "label": _track_display_label(sub_idx, language, title, codec),
+                "reason": "" if extractable else "图形字幕（PGS/VobSub），暂不支持直接提取为文本",
+            })
     return tracks
 
 
@@ -429,39 +477,63 @@ def extract_all_subtitle_tracks(
         except Exception:
             return False
 
-    # Single pass reads the container once (much faster on large MKV/REMUX files)
-    batch_primary = [(t, f, _primary_codec_arg(t)) for t, f in targets]
-    ok = _run_extract(batch_primary, timeout_sec=180)
+    # Separate MKV S_TEXT/WEBVTT tracks (extracted natively in pure Python, bypassing FFmpeg limitation)
+    # from standard FFmpeg-extractable tracks.
+    native_targets = [(t, f) for t, f in targets if t.get("mkv_native_vtt") and t.get("mkv_track_number")]
+    ffmpeg_targets = [(t, f) for t, f in targets if not (t.get("mkv_native_vtt") and t.get("mkv_track_number"))]
 
     resolved: list[tuple[dict[str, Any], Path]] = []
-    for track, out_file in targets:
-        if ok and _has_valid_subtitle_content(out_file, track["ext"]):
-            resolved.append((track, out_file))
-            continue
 
-        # Fallback per-track extraction (for WebVTT: copy -> webvtt -> srt)
-        fallbacks: list[tuple[Path, str, str]] = []
-        if track["ext"] == ".vtt":
-            fallbacks = [
-                (out_file, "copy", ".vtt"),
-                (out_file, "webvtt", ".vtt"),
-                (out_file.with_suffix(".srt"), "srt", ".srt"),
-            ]
-        elif track["ext"] == ".ass":
-            fallbacks = [(out_file, "ass", ".ass"), (out_file, "copy", ".ass")]
-        else:
-            fallbacks = [(out_file, "srt", ".srt")]
+    if native_targets:
+        from core.mkv_webvtt import extract_mkv_webvtt_tracks
 
-        final_file = out_file
-        for cand_file, cand_codec, cand_ext in fallbacks:
-            if _has_valid_subtitle_content(cand_file, cand_ext):
-                final_file = cand_file
-                break
-            _run_extract([(track, cand_file, cand_codec)], timeout_sec=60)
-            if _has_valid_subtitle_content(cand_file, cand_ext):
-                final_file = cand_file
-                break
-        resolved.append((track, final_file))
+        tn_map = {int(t["mkv_track_number"]): f for t, f in native_targets}
+        extract_mkv_webvtt_tracks(src, tn_map)
+        for track, out_file in native_targets:
+            if _has_valid_subtitle_content(out_file, ".vtt"):
+                resolved.append((track, out_file))
+            else:
+                ffmpeg_targets.append((track, out_file))
+
+    if ffmpeg_targets:
+        # Single pass reads the container once (much faster on large MKV/REMUX files)
+        batch_primary = [(t, f, _primary_codec_arg(t)) for t, f in ffmpeg_targets]
+        ok = _run_extract(batch_primary, timeout_sec=180)
+
+        for track, out_file in ffmpeg_targets:
+            if ok and _has_valid_subtitle_content(out_file, track["ext"]):
+                resolved.append((track, out_file))
+                continue
+
+            # Fallback per-track extraction (for WebVTT: copy -> webvtt -> srt -> pure-Python MKV)
+            fallbacks: list[tuple[Path, str, str]] = []
+            if track["ext"] == ".vtt":
+                fallbacks = [
+                    (out_file, "copy", ".vtt"),
+                    (out_file, "webvtt", ".vtt"),
+                    (out_file.with_suffix(".srt"), "srt", ".srt"),
+                ]
+            elif track["ext"] == ".ass":
+                fallbacks = [(out_file, "ass", ".ass"), (out_file, "copy", ".ass")]
+            else:
+                fallbacks = [(out_file, "srt", ".srt")]
+
+            final_file = out_file
+            for cand_file, cand_codec, cand_ext in fallbacks:
+                if _has_valid_subtitle_content(cand_file, cand_ext):
+                    final_file = cand_file
+                    break
+                _run_extract([(track, cand_file, cand_codec)], timeout_sec=60)
+                if _has_valid_subtitle_content(cand_file, cand_ext):
+                    final_file = cand_file
+                    break
+            if not _has_valid_subtitle_content(final_file, final_file.suffix.lower()) and track.get("mkv_track_number"):
+                from core.mkv_webvtt import extract_mkv_webvtt_tracks
+
+                extract_mkv_webvtt_tracks(src, {int(track["mkv_track_number"]): out_file})
+                if _has_valid_subtitle_content(out_file, ".vtt"):
+                    final_file = out_file
+            resolved.append((track, final_file))
 
     for track, out_file in resolved:
         if _has_valid_subtitle_content(out_file, out_file.suffix.lower()):
