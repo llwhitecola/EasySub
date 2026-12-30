@@ -695,7 +695,7 @@
           <label class="fix"><div class="fix-txt"><b>清除音效与说话人标签</b><small>去掉「（相机卷片声）」「（早生）」等提示，保留对白、场景说明和歌词</small></div><span class="switch"><input type="checkbox" id="fixSdh" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>拆分双人同轴对话</b><small id="fixDualNote">把“- 甲 - 乙”拆成前后两句并去掉“-”，单句孤立“-”一并清除</small></div><span class="switch"><input type="checkbox" id="fixDualSpeaker" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>智能分割长句</b><small id="fixLongNote">按语法意群和声波气口拆开超长句，倒装与快语速句自动转为平衡折行</small></div><span class="switch"><input type="checkbox" id="fixSplitLong" checked /></span></label>
-          <label class="fix" id="fixAnchorRow"><div class="fix-txt"><b>在线词义对齐</b><small>本次精修会将候选双语长句的外语片段发给 Google 翻译，关闭时在本地分割</small></div><span class="switch"><input type="checkbox" id="fixOnlineAnchors" /></span></label>
+          <label class="fix" id="fixAnchorRow"><div class="fix-txt"><b>在线词义对齐与错位核对</b><small id="fixAnchorNote">本次精修会将疑似错位段和候选长句的外语片段发给翻译引擎做语义对齐，关闭时仅在本地纠偏与分割</small></div><span class="switch"><input type="checkbox" id="fixOnlineAnchors" /></span></label>
           <label class="fix"><div class="fix-txt"><b>清除制作组署名</b><small id="fixCreditsNote">删除片头片尾“翻译/校对/时间轴/仅供交流”等单语署名行</small></div><span class="switch"><input type="checkbox" id="fixCredits" /></span></label>
           <label class="fix"><div class="fix-txt"><b>修平时间重叠</b><small>修剪前后打架的时间，播放时不再上下跳闪</small></div><span class="switch"><input type="checkbox" id="fixOverlap" checked /></span></label>
           <label class="fix"><div class="fix-txt"><b>AI 补全漏译</b><small>把仍缺中文或外语的对白自动识别语种并翻译补齐，使用 AI 面板里的引擎</small></div><span class="switch"><input type="checkbox" id="fixFill" /></span></label>

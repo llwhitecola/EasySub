@@ -72,7 +72,9 @@ from core.subtitles import (
     parse_ass,
     parse_plain_text,
     read_text_auto_encoding,
+    reindex_subtitles,
     remaining_overlaps,
+    repair_misaligned_bilingual_cues,
     smart_split_long_subtitles,
     split_dual_speaker_and_clean_dashes,
     split_subtitle_cue_in_two,
@@ -952,9 +954,26 @@ class DesktopBridgeApi:
                         action_lbl = "吸附合并断句孤行" if orphan_mode == "merge" else "AI 切分对齐断句孤行"
                         summary_parts.append(f"{action_lbl} {fixed_orphans} 处")
 
+                # 2.2 Detect and realign locally shifted/misaligned bilingual pairs (semantic + optional translation hints)
+                online = options.get("online_anchors") is True
+                STATE.set_task(
+                    True,
+                    "正在使用在线翻译核对并纠偏中英错位…" if online else "正在扫描并纠偏中英语义错位…",
+                    56,
+                )
+                work, align_st = repair_misaligned_bilingual_cues(
+                    work,
+                    use_translation_hints=online,
+                )
+                if align_st["repaired_cues"] > 0:
+                    summary_parts.append(f"语义纠偏中英错位 {align_st['repaired_cues']} 处")
+                if align_st["remaining_suspect_count"] > 0 and not online:
+                    summary_parts.append(
+                        f"检测到 {align_st['remaining_suspect_count']} 句疑似错位（可勾选「在线词义对齐」翻译核对）"
+                    )
+
                 # 2.5 Intelligently split overlong sentences (linguistic + waveform + anchor + inversion protection)
                 if options.get("split_long_cues", True):
-                    online = options.get("online_anchors") is True
                     STATE.set_task(True, "正在使用 Google 在线词义对齐…" if online else "正在本地分割长句…", 62)
                     work, long_st = smart_split_long_subtitles(
                         work,
@@ -970,11 +989,13 @@ class DesktopBridgeApi:
                     if long_st["boundary_protected"]:
                         summary_parts.append(f"保留未找到可靠断点或未启用拆分的长句 {long_st['boundary_protected']} 句")
 
-                # 3. Repair remaining overlapping timestamps
+                # 3. Repair remaining overlapping timestamps and restore chronological order
                 if options.get("fix_overlaps", True):
                     work, ov_cnt = fix_overlapping_timestamps(work)
                     if ov_cnt > 0:
                         summary_parts.append(f"消除时间轴重叠 {ov_cnt} 处")
+                    work.sort(key=lambda r: (int(r.get("start_ms", 0)), int(r.get("end_ms", 0))))
+                    reindex_subtitles(work)
                     if residual := remaining_overlaps(work):
                         summary_parts.append(f"仍有 {residual} 处时间轴重叠，请手动检查")
 
@@ -1391,6 +1412,9 @@ class DesktopBridgeApi:
                     "count": len(merged),
                     "matched_count": stats["matched_count"],
                     "unmatched_secondary": stats["unmatched_secondary"],
+                    "detected_offset_ms": stats.get("detected_offset_ms", 0),
+                    "repaired_mismatch_count": stats.get("repaired_mismatch_count", 0),
+                    "suspect_mismatch_count": stats.get("suspect_mismatch_count", 0),
                 }
             STATE.subtitle_path = path
             result = {

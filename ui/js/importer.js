@@ -55,7 +55,12 @@ async function pickMerge(btn) {
       sourcePath: res.file_path || "",
     });
     closeModal("modalImport");
-    const detail = res.matched_count !== undefined ? `：配对 ${res.matched_count} 组，单独保留 ${res.unmatched_secondary || 0} 句` : "";
+    const extra = [];
+    if (res.detected_offset_ms) extra.push(`已自动补偿时间偏移 ${(res.detected_offset_ms / 1000).toFixed(2)}s`);
+    if (res.repaired_mismatch_count) extra.push(`自动纠偏 ${res.repaired_mismatch_count} 处错位`);
+    if (res.suspect_mismatch_count) extra.push(`另有 ${res.suspect_mismatch_count} 句疑似错位，可在智能精修中核对`);
+    const extraNote = extra.length ? `，${extra.join("，")}` : "";
+    const detail = res.matched_count !== undefined ? `：配对 ${res.matched_count} 组，单独保留 ${res.unmatched_secondary || 0} 句${extraNote}` : "";
     toast(`合并完成，共 ${res.count} 句${detail}`, { type: "success", action: undoAction() });
   });
 }
@@ -136,7 +141,12 @@ async function loadTrack(subIndex, action, btn) {
         sourcePath: res.file_path || "",
       });
       closeModal("modalImport");
-      const detail = res.matched_count !== undefined ? `：配对 ${res.matched_count} 组，单独保留 ${res.unmatched_secondary || 0} 句` : "";
+      const extra = [];
+      if (res.detected_offset_ms) extra.push(`已自动补偿时间偏移 ${(res.detected_offset_ms / 1000).toFixed(2)}s`);
+      if (res.repaired_mismatch_count) extra.push(`自动纠偏 ${res.repaired_mismatch_count} 处错位`);
+      if (res.suspect_mismatch_count) extra.push(`另有 ${res.suspect_mismatch_count} 句疑似错位，可在智能精修中核对`);
+      const extraNote = extra.length ? `，${extra.join("，")}` : "";
+      const detail = res.matched_count !== undefined ? `：配对 ${res.matched_count} 组，单独保留 ${res.unmatched_secondary || 0} 句${extraNote}` : "";
       toast(`已合入 ${res.track_label || "内嵌轨道"}，共 ${res.count} 句${detail}`, { type: "success", action: undoAction() });
       return;
     }

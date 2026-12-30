@@ -641,6 +641,139 @@ def check_zh_sdh_alignment_punct_and_anim_blur() -> None:
     assert ln_cnt == 2 and r"\N- " in wrapped_multi, (wrapped_multi, ln_cnt)
 
 
+def check_sdh_colon_offset_lyrics_and_overlap_fixes() -> None:
+    from core.subtitles import fix_overlapping_timestamps, remaining_overlaps
+
+    # 1) English SDH speaker labels, compound speakers, dangling colons, empty ♪ ♪, & mixed lyrics
+    dirty_sdh = [
+        {"id": 1, "start_ms": 1000, "end_ms": 2000, "zh": "天啊", "en": "(whispering): Jesus."},
+        {"id": 2, "start_ms": 2100, "end_ms": 3100, "zh": "你好", "en": "- (PAM): Hi. - (GREG): Hi."},
+        {"id": 3, "start_ms": 3200, "end_ms": 4200, "zh": "哇", "en": "GREG and SAMANTHA: Whoa."},
+        {"id": 4, "start_ms": 4300, "end_ms": 5300, "zh": "- 你没事吧 - 没事", "en": "- Hey! - PAM: You okay? - OFFICER 2: Get back!"},
+        {"id": 5, "start_ms": 5400, "end_ms": 6400, "zh": "别说了", "en": "Please stop talking. - : Okay."},
+        {"id": 6, "start_ms": 6500, "end_ms": 7500, "zh": "省省吧", "en": "Henry. : Save it."},
+        {"id": 7, "start_ms": 7600, "end_ms": 8600, "zh": "我最怕的：你爸", "en": "I've become what I feared most: your dad."},
+        {"id": 8, "start_ms": 8700, "end_ms": 9700, "zh": "", "en": "♪ ♪", "lyric": True, "pos": "top_right"},
+        {"id": 9, "start_ms": 9800, "end_ms": 11800, "zh": "", "en": "(slow, distorted): ♪ Does his teeth ♪", "lyric": True, "pos": "top_right"},
+        {"id": 10, "start_ms": 12000, "end_ms": 14000, "zh": "", "en": "- ♪ And he's rolling... ♪ - (growling)", "lyric": True, "pos": "top_right"},
+        {"id": 11, "start_ms": 14100, "end_ms": 15100, "zh": "", "en": "(Lazarus snuffling)"},
+        {"id": 12, "start_ms": 15200, "end_ms": 16200, "zh": "", "en": "(Greg mouthing)"},
+        {"id": 13, "start_ms": 16300, "end_ms": 17300, "zh": "", "en": '- (bicycle bell dings) - ("I Need You" by Jon Batiste)'},
+        {"id": 14, "start_ms": 17400, "end_ms": 18400, "zh": "三年后", "en": "[Three Years Later]"},
+    ]
+    cleaned, sdh_st = clean_sdh_and_hearing_tags(dirty_sdh)
+    assert sdh_st["removed_rows"] == 4, f"Expected 4 pure SDH rows removed: {sdh_st}"
+    by_s = {r["start_ms"]: r for r in cleaned}
+    assert by_s[1000]["en"] == "Jesus.", by_s[1000]
+    assert by_s[2100]["en"] == "- Hi. - Hi.", by_s[2100]
+    assert by_s[3200]["en"] == "Whoa.", by_s[3200]
+    assert by_s[4300]["en"] == "- Hey! - You okay? - Get back!", by_s[4300]
+    assert by_s[5400]["en"] == "Please stop talking. - Okay.", by_s[5400]
+    assert by_s[6500]["en"] == "Henry. Save it.", by_s[6500]
+    assert by_s[7600]["en"] == "I've become what I feared most: your dad.", by_s[7600]
+    assert 8700 not in by_s, "Empty ♪ ♪ row must be removed"
+    assert by_s[9800]["en"] == "♪ Does his teeth ♪", by_s[9800]
+    assert by_s[12000]["en"] == "♪ And he's rolling... ♪", by_s[12000]
+    assert 16300 not in by_s, "Paired sound+song credit SDH row must be removed"
+    assert by_s[17400]["en"] == "[Three Years Later]", by_s[17400]
+
+    # 2) Global time offset auto-detection & compensation (-1100ms CN shift) in merge_two_subtitles
+    en_base = [
+        {"id": i + 1, "start_ms": 5000 + i * 1600, "end_ms": 5000 + i * 1600 + 1300, "zh": "", "en": f"Line {i}"}
+        for i in range(40)
+    ]
+    cn_shifted = [
+        {"id": i + 1, "start_ms": 5000 + i * 1600 - 1100, "end_ms": 5000 + i * 1600 + 200, "zh": f"台词 {i}", "en": ""}
+        for i in range(40)
+    ]
+    merged_off, st_off = merge_two_subtitles(en_base, cn_shifted, align_mode="time", time_base="union", return_stats=True)
+    assert abs(st_off["detected_offset_ms"] - 1100) <= 50, f"Offset not detected: {st_off}"
+    assert len(merged_off) == 40 and st_off["matched_count"] == 40, st_off
+    for i, row in enumerate(merged_off):
+        assert row["zh"] == f"台词 {i}" and row["en"] == f"Line {i}", f"Row {i} misaligned: {row}"
+        assert row["end_ms"] - row["start_ms"] <= 1400, f"Union time bloated by offset: {row}"
+
+    # 3) Cross-plane lyric pairing (top_right EN ♪ + bottom CN without ♪), isolating scene cards
+    en_lyrics = [
+        {"id": 1, "start_ms": 50_000, "end_ms": 52_000, "zh": "", "en": "♪ And I'm so dizzy ♪", "pos": "top_right", "lyric": True},
+        {"id": 2, "start_ms": 52_100, "end_ms": 54_000, "zh": "", "en": "♪ Don't know what hit me ♪", "pos": "top_right", "lyric": True},
+        {"id": 3, "start_ms": 54_100, "end_ms": 56_000, "zh": "", "en": "♪ But I'll be all right ♪", "pos": "top_right", "lyric": True},
+        {"id": 4, "start_ms": 70_000, "end_ms": 74_000, "zh": "", "en": "♪ When you're a fool in love ♪", "pos": "top_right", "lyric": True},
+    ]
+    cn_lyrics = [
+        {"id": 1, "start_ms": 50_100, "end_ms": 55_900, "zh": "天旋地转 不知是什么击中我 但我不会有事", "en": ""},
+        {"id": 2, "start_ms": 71_000, "end_ms": 73_000, "zh": "（芝加哥纪念医院）", "en": ""},
+    ]
+    merged_lyr = merge_two_subtitles(en_lyrics, cn_lyrics, align_mode="time", time_base="union")
+    song_row = next(r for r in merged_lyr if "天旋地转" in r.get("zh", ""))
+    assert song_row.get("pos") == "top_right" and song_row.get("lyric"), song_row
+    assert "dizzy" in song_row["en"] and "all right" in song_row["en"], song_row
+    card_row = next(r for r in merged_lyr if "芝加哥纪念医院" in r.get("zh", ""))
+    assert card_row.get("en", "") == "" and card_row.get("pos", "") != "top_right", card_row
+
+    # 4) Contained/out-of-order overlap must NOT crush long later cue to a ~0.37s flash cue
+    overlap_cues = [
+        {"id": 1, "start_ms": 139_650, "end_ms": 140_310, "zh": "早", "en": "Hey, man."},
+        {"id": 2, "start_ms": 139_260, "end_ms": 143_830, "zh": "爱德华多 亲爱的 我们不是说过你不能用我们的浴室", "en": "Uh, Eduardo, sweetheart, we talked about you using our bathroom."},
+    ]
+    fixed_ov, ov_cnt = fix_overlapping_timestamps(overlap_cues)
+    assert ov_cnt == 1 and remaining_overlaps(fixed_ov) == 0, (ov_cnt, fixed_ov)
+    assert fixed_ov[0]["start_ms"] == 139_650 and fixed_ov[0]["end_ms"] == 140_310
+    assert fixed_ov[1]["start_ms"] == 140_330 and fixed_ov[1]["end_ms"] == 143_830, fixed_ov[1]
+
+    # 5) Staggered multi-row dual-speaker chain (Focker.In-Law 1:16:36 liar scene) must align turn-by-turn!
+    from core.subtitles import detect_misaligned_bilingual_cues, repair_misaligned_bilingual_cues
+    cn_liar = [
+        {"id": 1, "start_ms": 4597_680, "end_ms": 4599_260, "zh": "-我？骗子？ -对", "en": ""},
+        {"id": 2, "start_ms": 4599_350, "end_ms": 4602_350, "zh": "-你才是骗子 -什么？", "en": ""},
+        {"id": 3, "start_ms": 4602_430, "end_ms": 4603_310, "zh": "-对 -什么叫我才是？", "en": ""},
+        {"id": 4, "start_ms": 4603_390, "end_ms": 4604_640, "zh": "你满嘴谎话", "en": ""},
+    ]
+    en_liar = [
+        {"id": 1, "start_ms": 4596_840, "end_ms": 4598_590, "zh": "", "en": "I'm a liar?"},
+        {"id": 2, "start_ms": 4598_720, "end_ms": 4601_390, "zh": "", "en": "- Yeah. - Okay, you're the liar."},
+        {"id": 3, "start_ms": 4601_600, "end_ms": 4602_720, "zh": "", "en": "- What? - Yeah."},
+        {"id": 4, "start_ms": 4602_850, "end_ms": 4604_350, "zh": "", "en": "- Okay, how? - You... All you do is lie."},
+    ]
+    merged_liar = merge_two_subtitles(en_liar, cn_liar, align_mode="time", time_base="union")
+    pairs_liar = [(r["zh"], r["en"]) for r in merged_liar]
+    assert pairs_liar == [
+        ("我？骗子？", "I'm a liar?"),
+        ("对", "Yeah."),
+        ("你才是骗子", "Okay, you're the liar."),
+        ("什么？", "What?"),
+        ("对", "Yeah."),
+        ("什么叫我才是？", "Okay, how?"),
+        ("你满嘴谎话", "You... All you do is lie."),
+    ], f"Staggered dual-speaker chain misaligned: {pairs_liar}"
+
+    # 6) Already-merged misaligned window must be detected and repaired (with optional translation hints)
+    already_bad = [
+        {"id": 1, "start_ms": 10_000, "end_ms": 11_000, "zh": "对", "en": ""},
+        {"id": 2, "start_ms": 11_050, "end_ms": 12_000, "zh": "你才是骗子", "en": "Yeah."},
+        {"id": 3, "start_ms": 12_050, "end_ms": 13_300, "zh": "什么", "en": "Okay, you're the liar."},
+        {"id": 4, "start_ms": 13_350, "end_ms": 14_000, "zh": "对", "en": "What?"},
+        {"id": 5, "start_ms": 14_050, "end_ms": 14_800, "zh": "什么叫我才是", "en": "Yeah."},
+        {"id": 6, "start_ms": 14_850, "end_ms": 16_000, "zh": "你满嘴谎话", "en": "Okay, how?"},
+    ]
+    flagged_bad = detect_misaligned_bilingual_cues(already_bad)
+    assert len(flagged_bad) >= 4, f"Expected misaligned rows to be flagged: {flagged_bad}"
+    fake_trans = {
+        "Yeah.": "对",
+        "Okay, you're the liar.": "好吧，你才是骗子。",
+        "What?": "什么？",
+        "Okay, how?": "好吧，怎么说？",
+    }
+    repaired_bad, rep_st = repair_misaligned_bilingual_cues(
+        already_bad,
+        translator_fn=lambda txts, _d: [fake_trans.get(t, "") for t in txts],
+    )
+    assert rep_st["repaired_windows"] == 1, rep_st
+    rep_pairs = [(r["zh"], r["en"]) for r in repaired_bad if r["zh"] and r["en"]]
+    assert ("你才是骗子", "Okay, you're the liar.") in rep_pairs, rep_pairs
+    assert ("什么", "What?") in rep_pairs, rep_pairs
+
+
 if __name__ == "__main__":
     check_flaw1_symmetry_and_no_snowball()
     check_flaw2_ass_vector_and_frame_dedup()
@@ -650,5 +783,6 @@ if __name__ == "__main__":
     check_ready_made_bilingual_ass_upgrades()
     check_smart_long_split_and_balanced_wrap()
     check_zh_sdh_alignment_punct_and_anim_blur()
+    check_sdh_colon_offset_lyrics_and_overlap_fixes()
     check_large_movie_performance()
     print("All bilingual merge & parsing checks passed.")
