@@ -1880,16 +1880,53 @@ def _is_zh_scene_note(text: str) -> bool:
     return bool(t and _ZH_SCENE_NOTE_RE.match(t) and has_cjk(t) and not _FOREIGN_LANG_PREFIX_RE.match(t))
 
 
+_EN_TITLE_ABBR_END_RE = re.compile(
+    r"(?:\b(?:mr|mrs|ms|dr|st|mt|jr|sr|inc|ltd|co|corp|no|ch|pt|vol|dept|ave|blvd|rd|ln|vs|etc)\.|(?:a|p)\.m\.)$",
+    re.IGNORECASE,
+)
+_EN_INITIAL_END_RE = re.compile(r"(?<![A-Za-z])[A-Z]\.$")
+_EN_TITLE_MINOR_WORDS = frozenset({
+    "a", "an", "and", "as", "at", "but", "by", "for", "from",
+    "in", "into", "nor", "of", "on", "or", "over", "per", "the", "to", "up", "via", "vs", "with",
+})
+
+
 def _is_en_spoken_dialogue_not_note(text: str) -> bool:
     """True when English text looks like normal spoken dialogue rather than a bracketed/title-case card."""
     t = (text or "").strip()
     if not t or re.fullmatch(r"[\(\[][^)\]]+[\)\]]", t):
         return False
+    # Leading speaker dash (e.g. '- Good luck.') is always spoken dialogue
+    if re.match(r"^\s*-\s+\S", t):
+        return True
     words = re.findall(r"[A-Za-z][A-Za-z']*", t)
-    if len(words) < 3:
+    if not words:
         return False
+    # Quoted Title Case card (e.g. '"Take the Money and Run."', '“Pulp Fiction.”') is a title card, not spoken dialogue
+    if len(t) >= 4 and ((t[0] == '"' and t[-1] == '"') or (t[0] == "“" and t[-1] == "”")):
+        inner = t[1:-1].strip().rstrip(".")
+        inner_words = re.findall(r"[A-Za-z][A-Za-z']*", inner)
+        if len(inner_words) >= 2 and all(
+            (w[0].isupper() or w.lower() in _EN_TITLE_MINOR_WORDS) for w in inner_words
+        ):
+            return False
+    stripped_end = t.rstrip("\"'”’)]}")
+    has_terminal_punct = stripped_end.endswith((".", "?", "!", "…", "--", "—")) and not (
+        _EN_TITLE_ABBR_END_RE.search(stripped_end) or _EN_INITIAL_END_RE.search(stripped_end)
+    )
+    # Short or normal spoken utterances with terminal sentence punctuation (e.g. 'Good luck.',
+    # 'Wait.', 'Thank you.', 'What?', 'Shut up!') are spoken dialogue, NOT title/location cards
+    # (which are Title Case / ALL CAPS without terminal punctuation, or end in abbreviations like 'St.' / 'a.m.').
+    if has_terminal_punct and any("a" <= ch <= "z" for ch in stripped_end):
+        return True
     lower_words = [w for w in words if w.islower()]
-    return len(lower_words) >= 2
+    if len(words) >= 3 and len(lower_words) >= 2:
+        # Exclude pure Title Case cards like 'Take the Money and Run' (where only minor
+        # articles/prepositions/conjunctions are lowercase and there is no terminal punctuation).
+        lower_content = [w for w in lower_words if w not in _EN_TITLE_MINOR_WORDS]
+        if lower_content:
+            return True
+    return False
 
 
 def _join_merged_slice_texts(texts: list[str]) -> str:
@@ -1969,15 +2006,20 @@ def _score_pair_slice(
 
         # align_mode == 'time' (1:1)
         mid_dist = abs((c_s + c_e) * 0.5 - (e_s + e_e) * 0.5)
+        expanded_gap_only = False
         if overlap > 0:
             span = max(1, max(c_e, e_e) - min(c_s, e_s))
             iou_bonus = int(round((overlap / span) * 4_000))
             base = 10_000 + overlap * 2 + iou_bonus - int(round((start_diff + end_diff) * 0.8))
         elif mid_dist <= tol:
             base = int(round(4_500 * (1.0 - mid_dist / max(1.0, tol + 1.0)) - (start_diff + end_diff) * 0.3))
+        elif (cn_slice[0].get("_expanded_from") or en_slice[0].get("_expanded_from")) and (-overlap) <= tol:
+            expanded_gap_only = True
+            base = 0
         else:
             return 0
     else:
+        expanded_gap_only = False
         # Multi-cue group (1:2, 2:1, 1:3, 3:1), allowed only in align_mode == 'time'
         if align_mode != "time" or (len(cn_slice) > 1 and len(en_slice) > 1):
             return 0
@@ -2015,6 +2057,9 @@ def _score_pair_slice(
         if comb_err > best_single_err - 150:
             return 0
 
+        exp_ids = [s.get("_expanded_from") for s in subs]
+        remerging_expanded_turns = exp_ids[0] is not None and all(eid == exp_ids[0] for eid in exp_ids)
+        multi_bonus = 0 if remerging_expanded_turns else 3_500 * (len(subs) - 1)
         span = max(1, max(c_e, e_e) - min(c_s, e_s))
         iou_bonus = int(round((max(0, overlap) / span) * 4_000))
         base = (
@@ -2022,7 +2067,7 @@ def _score_pair_slice(
             + max(0, overlap) * 2
             + iou_bonus
             - int(round((start_diff + end_diff) * 0.8))
-            + 3_500 * (len(subs) - 1)
+            + multi_bonus
         )
 
     # Zero-AI cross-lingual structural tie-breakers (strictly symmetric!)
@@ -2049,7 +2094,18 @@ def _score_pair_slice(
         if zh_nums and (zh_nums & en_nums):
             base += 1_200
     else:
-        sem_delta, _ = _fast_bilingual_semantic_score(zh_txt, en_txt)
+        sem_delta, sem_bad = _fast_bilingual_semantic_score(zh_txt, en_txt)
+        if (
+            len(cn_slice) == 1
+            and len(en_slice) == 1
+            and overlap <= 0
+            and (cn_slice[0].get("_expanded_from") or en_slice[0].get("_expanded_from"))
+        ):
+            gap = -overlap
+            if gap <= tol and not sem_bad and sem_delta >= 950:
+                base = max(base, int(round(7_500 * (1.0 - gap / max(1.0, tol + 1.0)))))
+            elif expanded_gap_only:
+                return 0
         base += sem_delta
         # Slight tie-breaker favoring same-plane spoken pairing over cross-plane lyric stealing
         # when both have identical timing & zero semantic preference.
@@ -2307,7 +2363,16 @@ _FAST_EN_ZH_LEXICON: dict[str, tuple[str, ...]] = {
     "run": ("跑",),
     "walk": ("走",),
     "sit": ("坐",),
+    "seat": ("座", "坐"),
     "stand": ("站",),
+    "there": ("那", "这儿", "这里"),
+    "here": ("这儿", "这里", "这"),
+    "going": ("去", "走"),
+    "shut": ("闭", "关"),
+    "excited": ("激动", "兴奋"),
+    "single": ("单身", "单个", "唯一"),
+    "grandmother": ("奶奶", "外婆"),
+    "grandma": ("奶奶", "外婆"),
     "sleep": ("睡",),
     "wake": ("醒",),
     "cry": ("哭",),
@@ -2387,8 +2452,8 @@ _FAST_EN_ZH_LEXICON: dict[str, tuple[str, ...]] = {
     "ridiculous": ("荒唐", "离谱", "可笑"),
     "frustrating": ("崩溃", "抓狂", "郁闷"),
     "impressive": ("厉害", "了不起"),
-    "luck": ("运气", "找到", "幸运"),
-    "lucky": ("幸运", "运气"),
+    "luck": ("运气", "好运", "运", "找到", "幸运"),
+    "lucky": ("幸运", "好运", "运气"),
     "seriously": ("认真", "真的", "严肃"),
     "crazy": ("疯", "离谱", "巧", "夸张", "不可思议"),
     "seen": ("见", "看"),
@@ -2688,15 +2753,21 @@ def _fast_bilingual_semantic_score(
     severe = False
 
     # 1) Fast lexical anchor overlap (computed early so confirmed semantic hits guard length heuristics)
+    # Deduplicate matched Chinese anchors too so pronoun variants like 'he' + 'he's' or 'i' + 'my'
+    # never double-count the same single Chinese character ('他' / '我').
     lex_hits = 0
     seen_en: set[str] = set()
+    seen_zh_kw: set[str] = set()
     for w in en_tokens:
         if w in seen_en:
             continue
         seen_en.add(w)
         kws = _lookup_en_lexicon(w)
-        if kws and any(kw in zh_s for kw in kws):
-            lex_hits += 1
+        if kws:
+            hit_kw = next((kw for kw in kws if kw in zh_s and kw not in seen_zh_kw), None)
+            if hit_kw is not None:
+                seen_zh_kw.add(hit_kw)
+                lex_hits += 1
     if lex_hits:
         score += min(3800, lex_hits * 950)
 
@@ -2804,14 +2875,21 @@ def _fast_bilingual_semantic_score(
         score -= 1800
     elif (
         zh_is_bare_affirm
-        and en_eff_w >= 6
+        and en_eff_w >= 5
         and not en_is_short_affirm
-        and lex_hits == 0
-        and not any(w in _SHORT_AFFIRM_EN_WORDS for w in en_tokens)
+        and (
+            (lex_hits == 0 and not any(w in _SHORT_AFFIRM_EN_WORDS for w in en_tokens))
+            or (
+                lex_hits <= 1
+                and len([w for w in en_content if w not in _SHORT_AFFIRM_EN_WORDS]) >= 3
+            )
+        )
     ):
         score -= 2800
         severe = True
-    elif zh_is_short_query and en_eff_w >= 4 and not en_q and not any(w in _SHORT_QUERY_EN_WORDS for w in en_tokens):
+    elif (zh_is_short_query and en_eff_w >= 4 and not en_q and not any(w in _SHORT_QUERY_EN_WORDS for w in en_tokens)) or (
+        en_is_short_query and zh_eff_len >= 5 and not zh_q and lex_hits == 0
+    ):
         score -= 3000
         severe = True
     elif (zh_is_short_thanks and en_eff_w >= 4 and not en_is_short_thanks and lex_hits == 0) or (
@@ -2880,7 +2958,12 @@ def _extract_spoken_turns_for_merge(text: str) -> list[str]:
     return spoken if len(spoken) >= 2 else []
 
 
-def _expand_cue_to_turns(item: dict[str, Any], lang: str, turns: list[str]) -> list[dict[str, Any]]:
+def _expand_cue_to_turns(
+    item: dict[str, Any],
+    lang: str,
+    turns: list[str],
+    group_id: int | None = None,
+) -> list[dict[str, Any]]:
     """Split a multi-turn cue proportionally across its `turns` while keeping `_origin` and metadata."""
     s_ms = int(item["start_ms"])
     e_ms = int(item["end_ms"])
@@ -2902,6 +2985,8 @@ def _expand_cue_to_turns(item: dict[str, Any], lang: str, turns: list[str]) -> l
         sub["start_ms"] = cur_s
         sub["end_ms"] = cur_e
         sub[lang] = _strip_leading_speaker_dash(turn)
+        if group_id is not None:
+            sub["_expanded_from"] = group_id
         out.append(sub)
         cur_s = cur_e + 20
     return out
@@ -2990,22 +3075,30 @@ def _decompose_staggered_dual_turns(
         if len(oth_turns) == 0:
             # Isolated 1-vs-1 asymmetric dual-speaker cue (e.g. CN='嗨' vs EN='- You look good... - Hi.'):
             # Only pre-expand if an immediate neighbor within 1.5s is part of a staggered dual-speaker
-            # chain or semantically matches one of our spilled turns; otherwise preserve `- A - B`
-            # intact so post-merge `split_dual_speaker_and_clean_dashes` resolves it cleanly!
-            for nb in (best_j - 1, best_j + 1):
+            # chain or semantically matches the spilled boundary turn strictly better than `best_j`;
+            # otherwise preserve `- A - B` intact for post-merge `split_dual_speaker_and_clean_dashes`!
+            cur_oth_txt = (oth_pool[best_j].get(oth_lang) or "").strip()
+            for nb, t_seg in ((best_j - 1, turns[0]), (best_j + 1, turns[-1])):
                 if 0 <= nb < len(oth_pool):
                     if oth_ends[nb] >= s0 - 1500 and oth_starts[nb] <= e0 + 1500:
                         if oth_turns_list[nb]:
                             return True
                         nb_txt = (oth_pool[nb].get(oth_lang) or "").strip()
                         if nb_txt:
-                            for t_seg in turns:
-                                sc_nb, bad_nb = (
-                                    _fast_bilingual_semantic_score(t_seg, nb_txt)
+                            sc_nb, bad_nb = (
+                                _fast_bilingual_semantic_score(t_seg, nb_txt)
+                                if is_cn
+                                else _fast_bilingual_semantic_score(nb_txt, t_seg)
+                            )
+                            if not bad_nb and sc_nb >= 1800:
+                                return True
+                            if not bad_nb and sc_nb >= 950:
+                                sc_cur, _ = (
+                                    _fast_bilingual_semantic_score(t_seg, cur_oth_txt)
                                     if is_cn
-                                    else _fast_bilingual_semantic_score(nb_txt, t_seg)
+                                    else _fast_bilingual_semantic_score(cur_oth_txt, t_seg)
                                 )
-                                if not bad_nb and sc_nb >= 1800:
+                                if sc_nb > sc_cur:
                                     return True
             return False
         if len(oth_turns) != len(turns):
@@ -3017,14 +3110,14 @@ def _decompose_staggered_dual_turns(
     new_cn: list[dict[str, Any]] = []
     for i, c in enumerate(cn_pool):
         if cn_turns_list[i] and should_expand(i, is_cn=True):
-            new_cn.extend(_expand_cue_to_turns(c, "zh", cn_turns_list[i]))
+            new_cn.extend(_expand_cue_to_turns(c, "zh", cn_turns_list[i], group_id=i + 1))
         else:
             new_cn.append(c)
 
     new_en: list[dict[str, Any]] = []
     for j, e in enumerate(en_pool):
         if en_turns_list[j] and should_expand(j, is_cn=False):
-            new_en.extend(_expand_cue_to_turns(e, "en", en_turns_list[j]))
+            new_en.extend(_expand_cue_to_turns(e, "en", en_turns_list[j], group_id=-(j + 1)))
         else:
             new_en.append(e)
 
@@ -3072,7 +3165,14 @@ def _align_cn_en_monotonic(
             ov = (c_e if c_e < e_e else e_e) - (c_s if c_s > e_s else e_s)
 
             # (1, 1): fast reject before allocating slices
-            if ov > 0 or abs((c_s + c_e) - (e_s + e_e)) <= two_tol:
+            if (
+                ov > 0
+                or abs((c_s + c_e) - (e_s + e_e)) <= two_tol
+                or (
+                    (-ov) <= tol
+                    and (cn_cues[i].get("_expanded_from") is not None or en_cues[j].get("_expanded_from") is not None)
+                )
+            ):
                 sc11 = _score_pair_slice(cn_cues[i : i + 1], en_cues[j : j + 1], align_mode, tol)
                 if sc11 > 0:
                     bid = len(blocks)
@@ -3768,6 +3868,7 @@ def merge_two_subtitles(
                         row_out = dict(pri_slice[0])
                         row_out.pop("_origin", None)
                         row_out.pop("_cross_lyric", None)
+                        row_out.pop("_expanded_from", None)
                         row_out["start_ms"] = rs
                         row_out["end_ms"] = re_ms
                         row_out["zh"] = z_part
@@ -3809,6 +3910,7 @@ def merge_two_subtitles(
                         row_out = dict(pri_slice[0])
                         row_out.pop("_origin", None)
                         row_out.pop("_cross_lyric", None)
+                        row_out.pop("_expanded_from", None)
                         row_out["start_ms"] = rs
                         row_out["end_ms"] = re_ms
                         row_out["zh"] = _strip_leading_speaker_dash(c_item["zh"])
@@ -3817,16 +3919,44 @@ def merge_two_subtitles(
                     continue
 
             pri_s, pri_e = (cn_s, cn_e) if pri_slice is cn_slice else (en_s, en_e)
-            ns, ne = _resolve_merged_times(cn_s, cn_e, en_s, en_e, time_base, pri_s, pri_e)
+            if (
+                time_base == "union"
+                and len(cn_slice) == 1
+                and len(en_slice) == 1
+                and (cn_slice[0].get("_expanded_from") is not None) != (en_slice[0].get("_expanded_from") is not None)
+            ):
+                # Prefer the exact unexpanded cue's timestamps over a proportionally estimated turn slice
+                ns, ne = (en_s, en_e) if cn_slice[0].get("_expanded_from") is not None else (cn_s, cn_e)
+            else:
+                ns, ne = _resolve_merged_times(cn_s, cn_e, en_s, en_e, time_base, pri_s, pri_e)
 
             lyr_src = next((x for x in cn_slice + en_slice if x.get("_cross_lyric")), None)
             base_template = dict(lyr_src if is_cross_lyr and lyr_src else pri_slice[0])
             base_template.pop("_origin", None)
             base_template.pop("_cross_lyric", None)
+            base_template.pop("_expanded_from", None)
             base_template["start_ms"] = ns
             base_template["end_ms"] = ne
-            base_template["zh"] = _join_merged_slice_texts([x["zh"] for x in cn_slice])
-            base_template["en"] = _join_merged_slice_texts([x["en"] for x in en_slice])
+            cn_remerged_turns = (
+                len(cn_slice) >= 2
+                and cn_slice[0].get("_expanded_from") is not None
+                and all(x.get("_expanded_from") == cn_slice[0].get("_expanded_from") for x in cn_slice)
+            )
+            en_remerged_turns = (
+                len(en_slice) >= 2
+                and en_slice[0].get("_expanded_from") is not None
+                and all(x.get("_expanded_from") == en_slice[0].get("_expanded_from") for x in en_slice)
+            )
+            base_template["zh"] = (
+                " ".join(f"- {x['zh'].strip()}" for x in cn_slice if (x.get("zh") or "").strip())
+                if cn_remerged_turns
+                else _join_merged_slice_texts([x["zh"] for x in cn_slice])
+            )
+            base_template["en"] = (
+                " ".join(f"- {x['en'].strip()}" for x in en_slice if (x.get("en") or "").strip())
+                if en_remerged_turns
+                else _join_merged_slice_texts([x["en"] for x in en_slice])
+            )
             if keep_raw_times and not is_top_plane and not is_cross_lyr:
                 base_template["_cn_s"] = cn_s
                 base_template["_cn_e"] = cn_e
@@ -3866,6 +3996,7 @@ def merge_two_subtitles(
             clean_r = dict(r)
             clean_r.pop("_origin", None)
             clean_r.pop("_cross_lyric", None)
+            clean_r.pop("_expanded_from", None)
             plane_out.append(clean_r)
 
         leftovers = (
@@ -3891,6 +4022,7 @@ def merge_two_subtitles(
             clean_r = dict(adj_r)
             was_cross_lyr = bool(clean_r.pop("_cross_lyric", False))
             clean_r.pop("_origin", None)
+            clean_r.pop("_expanded_from", None)
             if is_top_plane and not (clean_r.get("zh") and clean_r.get("en")):
                 # Preserve exact pre-warp timestamps so cross-plane lyric competition never suffers
                 # lossy inverse-warp drift across piecewise cuts or t=0 clamping.
@@ -4208,28 +4340,108 @@ def _scan_bilingual_alignment(
                         flagged_set.add(i + 1)
                         continue
 
-        # 3) Asymmetric dual-speaker turn spill onto immediate next row (e.g. EN='- Sure. - Thanks.' + next ZH='谢谢')
-        if ("-" in en or "-" in zh) and (i + 1) < n and _is_dialogue_row(subtitles[i + 1]):
-            gap_n = int(subtitles[i + 1]["start_ms"]) - int(row["end_ms"])
-            if -500 <= gap_n <= 1200:
-                en_t = _extract_spoken_turns_for_merge(en) if "-" in en else []
-                zh_t = _extract_spoken_turns_for_merge(zh) if "-" in zh else []
-                nxt_zh = (subtitles[i + 1].get("zh") or "").strip()
-                nxt_en = (subtitles[i + 1].get("en") or "").strip()
-                if en_t and not zh_t and nxt_zh:
-                    nxt_sc = bi_scores[i + 1][0] if (i + 1) in bi_scores else -900
-                    spill_sc, spill_bad = _fast_bilingual_semantic_score(nxt_zh, en_t[-1])
-                    if not spill_bad and spill_sc >= max(1800, nxt_sc + 1400):
-                        flagged_set.add(i)
-                        if (i + 1) in bi_scores:
-                            flagged_set.add(i + 1)
-                elif zh_t and not en_t and nxt_en:
-                    nxt_sc = bi_scores[i + 1][0] if (i + 1) in bi_scores else -900
-                    spill_sc, spill_bad = _fast_bilingual_semantic_score(zh_t[-1], nxt_en)
-                    if not spill_bad and spill_sc >= max(1800, nxt_sc + 1400):
-                        flagged_set.add(i)
-                        if (i + 1) in bi_scores:
-                            flagged_set.add(i + 1)
+        # 3) Asymmetric dual-speaker turn spill onto immediate dialogue neighbor (stepping over any
+        #    standalone scene-note card like '《拿钱就跑》' sitting at the same timestamp!)
+        if "-" in en or "-" in zh:
+            en_t = _extract_spoken_turns_for_merge(en) if "-" in en else []
+            zh_t = _extract_spoken_turns_for_merge(zh) if "-" in zh else []
+            if (en_t and not zh_t) or (zh_t and not en_t):
+                for step_dir, is_next in ((1, True), (-1, False)):
+                    nb_idx = i + step_dir
+                    # Skip up to 2 adjacent standalone scene-note rows sitting at the boundary
+                    skipped_notes = 0
+                    while (
+                        0 <= nb_idx < n
+                        and skipped_notes < 2
+                        and not _is_dialogue_row(subtitles[nb_idx])
+                        and _is_zh_scene_note((subtitles[nb_idx].get("zh") or "").strip())
+                        and not (subtitles[nb_idx].get("en") or "").strip()
+                    ):
+                        nb_idx += step_dir
+                        skipped_notes += 1
+                    if not (0 <= nb_idx < n) or not _is_dialogue_row(subtitles[nb_idx]):
+                        continue
+                    gap_n = (
+                        int(subtitles[nb_idx]["start_ms"]) - int(row["end_ms"])
+                        if is_next
+                        else int(row["start_ms"]) - int(subtitles[nb_idx]["end_ms"])
+                    )
+                    if not (-500 <= gap_n <= 1200):
+                        continue
+                    nb_zh = (subtitles[nb_idx].get("zh") or "").strip()
+                    nb_en = (subtitles[nb_idx].get("en") or "").strip()
+                    nb_sc = bi_scores[nb_idx][0] if nb_idx in bi_scores else -900
+                    if en_t and not zh_t and nb_zh:
+                        spill_seg = en_t[-1] if is_next else en_t[0]
+                        spill_sc, spill_bad = _fast_bilingual_semantic_score(nb_zh, spill_seg)
+                        if not spill_bad and spill_sc >= max(1800, nb_sc + 1400):
+                            flagged_set.add(i)
+                            if nb_idx in bi_scores:
+                                flagged_set.add(nb_idx)
+                        else:
+                            # Also check leading/trailing clause of neighbor ZH (e.g. EN='- Pryce? - Yes.' + next ZH='对 安珀琳恩...')
+                            nb_parts = nb_zh.split()
+                            if len(nb_parts) >= 2:
+                                edge_zh = nb_parts[0] if is_next else nb_parts[-1]
+                                e_sc, e_bad = _fast_bilingual_semantic_score(edge_zh, spill_seg)
+                                if not e_bad and e_sc >= 2400:
+                                    flagged_set.add(i)
+                                    flagged_set.add(nb_idx)
+                    elif zh_t and not en_t and nb_en:
+                        spill_seg = zh_t[-1] if is_next else zh_t[0]
+                        spill_sc, spill_bad = _fast_bilingual_semantic_score(spill_seg, nb_en)
+                        if not spill_bad and spill_sc >= max(1800, nb_sc + 1400):
+                            flagged_set.add(i)
+                            if nb_idx in bi_scores:
+                                flagged_set.add(nb_idx)
+
+        if i in flagged_set:
+            continue
+
+        # 4) Complete-sentence tail/head straddle across adjacent cues
+        #    (e.g. #301 EN='...go ahead. I'm not going.' + #302 ZH='我不去',
+        #     #513 EN='I shared my location with you. Why?' + #514 ZH='为什么 我要回萝瑞尔家')
+        if (i + 1) in bi_scores and (i + 1) not in inverted_protected:
+            nxt_r = subtitles[i + 1]
+            gap_s = int(nxt_r["start_ms"]) - int(row["end_ms"])
+            if -500 <= gap_s <= 600:
+                nxt_zh = (nxt_r.get("zh") or "").strip()
+                nxt_en = (nxt_r.get("en") or "").strip()
+                nxt_sc = bi_scores[i + 1][0]
+                en_sent_splits = _candidate_clause_splits(en, is_en=True, sentence_only=True)
+                if nxt_sc <= 950:
+                    for h_e, t_e in en_sent_splits:
+                        t_w = len(_EN_WORD_RE.findall(t_e.lower()))
+                        if t_w < 2 and not t_e.rstrip("\"'”’)]}").endswith("?"):
+                            continue
+                        dst_sc, dst_bad = _fast_bilingual_semantic_score(nxt_zh, t_e)
+                        if not dst_bad and dst_sc >= 1900:
+                            src_sc, _ = _fast_bilingual_semantic_score(zh, t_e)
+                            if dst_sc >= src_sc + 1400:
+                                flagged_set.add(i)
+                                flagged_set.add(i + 1)
+                                break
+                if i not in flagged_set and " " in nxt_zh and en_sent_splits:
+                    head_z = nxt_zh.split()[0]
+                    # Only flag if the leading Chinese clause in row i+1 is NOT already translated in row i+1's EN
+                    head_in_nxt, _ = _fast_bilingual_semantic_score(head_z, nxt_en)
+                    if head_in_nxt <= 0:
+                        for h_e, t_e in en_sent_splits:
+                            t_w = len(_EN_WORD_RE.findall(t_e.lower()))
+                            if t_w < 2 and not t_e.rstrip("\"'”’)]}").endswith("?"):
+                                continue
+                            dst_sc, dst_bad = _fast_bilingual_semantic_score(head_z, t_e)
+                            if not dst_bad and dst_sc >= 2400:
+                                src_sc, _ = _fast_bilingual_semantic_score(zh, t_e)
+                                src_head_sc, _ = (
+                                    _fast_bilingual_semantic_score(zh.split()[-1], t_e)
+                                    if " " in zh
+                                    else (src_sc, False)
+                                )
+                                if src_sc <= 0 and src_head_sc <= 0:
+                                    flagged_set.add(i)
+                                    flagged_set.add(i + 1)
+                                    break
 
     # A monotonic alignment cannot express a genuine adjacent transposition.
     # Require independent, complete utterances and strong evidence in BOTH
@@ -4267,7 +4479,13 @@ _EN_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<=[.?!…])|(?<=,))\s+(?=[A-Za-z\"'])")
 _ZH_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<=[。？！?!，,；;…])|\s+)")
 
 
-def _candidate_clause_splits(text: str, *, is_en: bool) -> list[tuple[str, str]]:
+def _candidate_clause_splits(
+    text: str,
+    *,
+    is_en: bool,
+    sentence_only: bool = False,
+    allow_short_zh_head: bool = False,
+) -> list[tuple[str, str]]:
     """Return clean `(head, tail)` sentence/clause splits of `text` for boundary rebalancing."""
     s = (text or "").strip()
     if not s:
@@ -4281,14 +4499,20 @@ def _candidate_clause_splits(text: str, *, is_en: bool) -> list[tuple[str, str]]
             tail = s[m.end() :].strip()
             if not head or not tail:
                 continue
-            # Require at least 2 words on each side (or 1 strong sentence-ending word like 'No.' / 'Hey,')
+            is_comma = head.endswith(",")
+            if sentence_only and is_comma:
+                continue
             h_w = len(_EN_WORD_RE.findall(head.lower()))
             t_w = len(_EN_WORD_RE.findall(tail.lower()))
-            if h_w < 1 or t_w < 2:
+            tail_is_short_sentence = t_w == 1 and tail.rstrip("\"'”’)]}").endswith(("?", "!", "."))
+            if h_w < 1 or (t_w < 2 and not tail_is_short_sentence):
                 continue
-            # For comma splits, require substantial clause (>= 3 words on both sides) so we never rip short phrases
-            if head.endswith(",") and (h_w < 3 or t_w < 3):
-                continue
+            # For comma splits, require substantial clause (>= 3 words on both sides) unless
+            # tail is a question tag like ', right?' / ', huh?'
+            if is_comma:
+                is_q_tag = t_w <= 2 and tail.rstrip("\"'”’)]}").endswith("?") and h_w >= 3
+                if not is_q_tag and (h_w < 3 or t_w < 3):
+                    continue
             pair = (head, tail)
             if pair not in seen:
                 seen.add(pair)
@@ -4297,7 +4521,10 @@ def _candidate_clause_splits(text: str, *, is_en: bool) -> list[tuple[str, str]]
         for m in _ZH_CLAUSE_SPLIT_RE.finditer(s):
             head = s[: m.start()].strip()
             tail = s[m.end() :].strip()
-            if len(CJK_RE.findall(head)) >= 2 and len(CJK_RE.findall(tail)) >= 2:
+            h_c = len(CJK_RE.findall(head))
+            t_c = len(CJK_RE.findall(tail))
+            short_ok = allow_short_zh_head and h_c == 1 and head in ("对", "是", "好", "不", "嗯", "嗨", "嘿", "行")
+            if (h_c >= 2 or short_ok) and t_c >= 2:
                 pair = (head, tail)
                 if pair not in seen:
                     seen.add(pair)
@@ -4308,6 +4535,8 @@ def _candidate_clause_splits(text: str, *, is_en: bool) -> list[tuple[str, str]]
 def _rebalance_cross_cue_boundaries(
     subtitles: list[dict[str, Any]],
     hint_map: dict[str, str] | None = None,
+    *,
+    skip_severe: bool = False,
 ) -> tuple[list[dict[str, Any]], int]:
     """
     Rebalance adjacent bilingual cues where a sentence or clause straddled the cue cut in one
@@ -4379,6 +4608,9 @@ def _rebalance_cross_cue_boundaries(
         h_e2 = (hint_map or {}).get(e2, "")
         old_s1, old_b1 = _fast_bilingual_semantic_score(z1, e1, h_e1)
         old_s2, old_b2 = _fast_bilingual_semantic_score(z2, e2, h_e2)
+        if skip_severe and (old_b1 or old_b2 or (old_s1 <= 0 and old_s2 <= 0)):
+            i += 1
+            continue
         old_sem = old_s1 + old_s2
         old_bad = int(old_b1) + int(old_b2)
 
@@ -4458,8 +4690,62 @@ def repair_misaligned_bilingual_cues(
     flagged suspect windows), followed by cross-cue clause boundary rebalancing.
     Never mutates cleanly aligned sections.
     """
+    # Pre-pass 1: in-place cross-cue clause boundary rebalancing for clean 2-cue straddles
+    # (e.g. 'Nah. No, thanks. Hey, have you seen that bag' + 'that Kevin gave us...').
+    # Running this before local DP keeps continuous sentences together in 2 clean cues instead
+    # of splitting them into 3 fragments.
+    subtitles, rebalanced_pre = _rebalance_cross_cue_boundaries(subtitles, None, skip_severe=True)
+
+    # Pre-pass 2: detach already-merged Chinese scene/title cards (e.g. '《拿钱就跑》') that were
+    # erroneously paired with unrelated spoken English dialogue (e.g. 'Good luck.'), placing the
+    # freed spoken English cue adjacent to its dialogue neighbor so local DP can immediately reunite it.
+    detached_scene_notes = 0
+    if any(
+        not _is_top_pos(r)
+        and not r.get("motion")
+        and not r.get("credit")
+        and not r.get("lyric")
+        and _is_zh_scene_note((r.get("zh") or "").strip())
+        and _is_en_spoken_dialogue_not_note((r.get("en") or "").strip())
+        for r in subtitles
+    ):
+        detached_list: list[dict[str, Any]] = []
+        total_orig = len(subtitles)
+        for idx_r, r in enumerate(subtitles):
+            zh_s = (r.get("zh") or "").strip()
+            en_s = (r.get("en") or "").strip()
+            if (
+                not _is_top_pos(r)
+                and not r.get("motion")
+                and not r.get("credit")
+                and not r.get("lyric")
+                and _is_zh_scene_note(zh_s)
+                and _is_en_spoken_dialogue_not_note(en_s)
+                and _fast_bilingual_semantic_score(zh_s, en_s)[0] <= 0
+            ):
+                note_row = dict(r)
+                note_row["zh"] = zh_s
+                note_row["en"] = ""
+                en_row = dict(r)
+                en_row["zh"] = ""
+                en_row["en"] = en_s
+                # Place the freed spoken EN row next to the closer/asymmetric dialogue neighbor
+                prev_has_zh_turns = idx_r > 0 and bool(_extract_spoken_turns_for_merge((subtitles[idx_r - 1].get("zh") or "").strip()))
+                next_has_zh_turns = idx_r + 1 < total_orig and bool(_extract_spoken_turns_for_merge((subtitles[idx_r + 1].get("zh") or "").strip()))
+                if next_has_zh_turns and not prev_has_zh_turns:
+                    detached_list.append(note_row)
+                    detached_list.append(en_row)
+                else:
+                    detached_list.append(en_row)
+                    detached_list.append(note_row)
+                detached_scene_notes += 1
+            else:
+                detached_list.append(r)
+        if detached_scene_notes:
+            subtitles = detached_list
+
     flagged, swaps = _scan_bilingual_alignment(subtitles)
-    flagged_count = len(flagged)
+    flagged_count = len(flagged) + detached_scene_notes
     swapped = {k for i in swaps for k in (i, i + 1)}
     if swaps:
         subtitles = [dict(r) for r in subtitles]
@@ -4486,20 +4772,31 @@ def repair_misaligned_bilingual_cues(
 
     def window_edge(idx: int, direction: int) -> int:
         # Grow from the flagged row, stopping at the first gap, annotation or
-        # newly resolved pair. A barrier on one side must not block the other.
+        # newly resolved pair (stepping over standalone scene-note cards at the same timestamp).
         edge = idx
-        for distance in (1, 2, 3):
-            k = idx + direction * distance
-            if not 0 <= k < n or k in swapped or not _is_dialogue_row(subtitles[k]):
+        steps = 0
+        k = idx
+        while steps < 3:
+            k += direction
+            if not 0 <= k < n or k in swapped:
+                break
+            row_k = subtitles[k]
+            if not _is_dialogue_row(row_k):
+                # Allow stepping over a standalone Chinese scene/title note card (e.g. '《拿钱就跑》')
+                # sitting right between a dual-speaker row and its spilled English turn!
+                if _is_zh_scene_note((row_k.get("zh") or "").strip()) and not (row_k.get("en") or "").strip():
+                    left, right = sorted((edge, k))
+                    if int(subtitles[right]["start_ms"]) - int(subtitles[left]["end_ms"]) <= 1200:
+                        continue
                 break
             left, right = sorted((edge, k))
             gap = int(subtitles[right]["start_ms"]) - int(subtitles[left]["end_ms"])
             if gap > 3500:
                 break
-            if distance == 3:
-                row = subtitles[k]
-                if gap > 2000 or (row.get("zh") and row.get("en") and not (
-                    _extract_spoken_turns_for_merge(row["zh"]) or _extract_spoken_turns_for_merge(row["en"])
+            steps += 1
+            if steps == 3:
+                if gap > 2000 or (row_k.get("zh") and row_k.get("en") and not (
+                    _extract_spoken_turns_for_merge(row_k["zh"]) or _extract_spoken_turns_for_merge(row_k["en"])
                 )):
                     break
             edge = k
@@ -4556,8 +4853,8 @@ def repair_misaligned_bilingual_cues(
         return " ".join(p for p in parts if p)
 
     out_rows: list[dict[str, Any]] = []
-    repaired_windows = len(swaps)
-    repaired_cues = len(swapped)
+    repaired_windows = len(swaps) + detached_scene_notes
+    repaired_cues = len(swapped) + detached_scene_notes
     cursor = 0
 
     for lo, hi in windows:
@@ -4566,12 +4863,137 @@ def repair_misaligned_bilingual_cues(
         out_rows.extend(dict(subtitles[k]) for k in range(cursor, lo))
         win = subtitles[lo : hi + 1]
 
-        # Extract CN and EN atoms (expanding dual-speaker turns inside suspect windows),
-        # using true unmerged track timestamps `_cn_s/_en_s` when preserved by `merge_two_subtitles`.
+        # Extract CN and EN atoms (expanding dual-speaker turns AND straddling sentence/clause
+        # boundaries inside suspect windows), keeping standalone scene-note cards untouched.
         has_raw_times = any("_cn_s" in r and "_en_s" in r for r in win)
+        preserved_notes: list[dict[str, Any]] = []
+        dlg_win: list[dict[str, Any]] = []
+        for r in win:
+            zh_s = (r.get("zh") or "").strip()
+            en_s = (r.get("en") or "").strip()
+            is_standalone_zh_note = not _is_dialogue_row(r) and _is_zh_scene_note(zh_s) and not en_s
+            is_standalone_en_card = (
+                not zh_s
+                and bool(en_s)
+                and not is_sdh_sound_cue(en_s)
+                and not _is_en_spoken_dialogue_not_note(en_s)
+            )
+            if is_standalone_zh_note or is_standalone_en_card:
+                preserved_notes.append(dict(r))
+            else:
+                dlg_win.append(r)
+
+        def _best_window_clause_split(idx_w: int, is_en: bool) -> list[str] | None:
+            r_cur = dlg_win[idx_w]
+            src_txt = (r_cur.get("en" if is_en else "zh") or "").strip()
+            cur_oth = (r_cur.get("zh" if is_en else "en") or "").strip()
+            cands = _candidate_clause_splits(src_txt, is_en=is_en, allow_short_zh_head=(not is_en))
+            if not cands:
+                return None
+            best_rank: tuple[int, int, int, int, int] = (0, -999_999, -999_999, -999_999, -999_999)
+            best_pair: list[str] | None = None
+            prev_oth = (dlg_win[idx_w - 1].get("zh" if is_en else "en") or "").strip() if idx_w > 0 else ""
+            next_oth = (dlg_win[idx_w + 1].get("zh" if is_en else "en") or "").strip() if idx_w + 1 < len(dlg_win) else ""
+            # Also extract the edge clause of neighbor rows so a short spilled sentence (e.g. 'Why?'
+            # matching '为什么' at the start of '为什么 我要回萝瑞尔家') isn't penalized for neighbor length!
+            next_edge = ""
+            if next_oth:
+                if is_en and " " in next_oth:
+                    next_edge = next_oth.split()[0]
+                elif not is_en:
+                    n_sp = _candidate_clause_splits(next_oth, is_en=True)
+                    if n_sp:
+                        next_edge = n_sp[0][0]
+            prev_edge = ""
+            if prev_oth:
+                if is_en and " " in prev_oth:
+                    prev_edge = prev_oth.split()[-1]
+                elif not is_en:
+                    p_sp = _candidate_clause_splits(prev_oth, is_en=True)
+                    if p_sp:
+                        prev_edge = p_sp[-1][1]
+
+            for head, tail in cands:
+                is_strong_break = 1 if (not is_en or not head.endswith(",")) else 0
+                # Forward spill: tail belongs to next row's other language (or its leading clause)
+                if next_oth:
+                    s_dst, b_dst = (
+                        _fast_bilingual_semantic_score(next_oth, tail, _get_hint(tail))
+                        if is_en
+                        else _fast_bilingual_semantic_score(tail, next_oth, _get_hint(next_oth))
+                    )
+                    if next_edge:
+                        s_e, b_e = (
+                            _fast_bilingual_semantic_score(next_edge, tail, _get_hint(tail))
+                            if is_en
+                            else _fast_bilingual_semantic_score(tail, next_edge, _get_hint(next_edge))
+                        )
+                        if not b_e and (b_dst or s_e > s_dst):
+                            s_dst, b_dst = s_e, b_e
+                    s_src, _ = (
+                        _fast_bilingual_semantic_score(cur_oth, tail, _get_hint(tail))
+                        if is_en
+                        else _fast_bilingual_semantic_score(tail, cur_oth, _get_hint(cur_oth))
+                    )
+                    if not b_dst and s_dst >= 950 and s_dst >= s_src + 950:
+                        s_rem, b_rem = (
+                            _fast_bilingual_semantic_score(cur_oth, head, _get_hint(head))
+                            if is_en
+                            else _fast_bilingual_semantic_score(head, cur_oth, _get_hint(cur_oth))
+                        )
+                        s_rem_nb, _ = (
+                            _fast_bilingual_semantic_score(next_oth, head, _get_hint(head))
+                            if is_en
+                            else _fast_bilingual_semantic_score(head, next_oth, _get_hint(next_oth))
+                        )
+                        # Never rip a whole-cue shift in half: remaining half must stay with cur_oth, not next_oth!
+                        if not b_rem and s_rem >= 0 and s_rem_nb <= s_rem + 950:
+                            rank = (is_strong_break, s_dst - s_src + max(0, s_rem), s_dst, -s_src, -len(tail))
+                            if rank > best_rank:
+                                best_rank = rank
+                                best_pair = [head, tail]
+                # Backward spill: head belongs to previous row's other language (or its trailing clause)
+                if prev_oth:
+                    s_dst, b_dst = (
+                        _fast_bilingual_semantic_score(prev_oth, head, _get_hint(head))
+                        if is_en
+                        else _fast_bilingual_semantic_score(head, prev_oth, _get_hint(prev_oth))
+                    )
+                    if prev_edge:
+                        s_e, b_e = (
+                            _fast_bilingual_semantic_score(prev_edge, head, _get_hint(head))
+                            if is_en
+                            else _fast_bilingual_semantic_score(head, prev_edge, _get_hint(prev_edge))
+                        )
+                        if not b_e and (b_dst or s_e > s_dst):
+                            s_dst, b_dst = s_e, b_e
+                    s_src, _ = (
+                        _fast_bilingual_semantic_score(cur_oth, head, _get_hint(head))
+                        if is_en
+                        else _fast_bilingual_semantic_score(head, cur_oth, _get_hint(cur_oth))
+                    )
+                    if not b_dst and s_dst >= 950 and s_dst >= s_src + 950:
+                        s_rem, b_rem = (
+                            _fast_bilingual_semantic_score(cur_oth, tail, _get_hint(tail))
+                            if is_en
+                            else _fast_bilingual_semantic_score(tail, cur_oth, _get_hint(cur_oth))
+                        )
+                        s_rem_nb, _ = (
+                            _fast_bilingual_semantic_score(prev_oth, tail, _get_hint(tail))
+                            if is_en
+                            else _fast_bilingual_semantic_score(tail, prev_oth, _get_hint(prev_oth))
+                        )
+                        if not b_rem and s_rem >= 0 and s_rem_nb <= s_rem + 950:
+                            rank = (is_strong_break, s_dst - s_src + max(0, s_rem), s_dst, -s_src, -len(head))
+                            if rank > best_rank:
+                                best_rank = rank
+                                best_pair = [head, tail]
+            return best_pair
+
         cn_atoms: list[dict[str, Any]] = []
         en_atoms: list[dict[str, Any]] = []
-        for r in win:
+        window_had_split = False
+        for idx_w, r in enumerate(dlg_win):
             zh_s = (r.get("zh") or "").strip()
             en_s = (r.get("en") or "").strip()
             zt = _extract_spoken_turns_for_merge(zh_s) if zh_s else []
@@ -4585,7 +5007,15 @@ def repair_misaligned_bilingual_cues(
                     c_base["start_ms"] = int(r["_cn_s"])
                     c_base["end_ms"] = int(r["_cn_e"])
                 if zt and not keep_sym_intact:
-                    cn_atoms.extend(_expand_cue_to_turns(c_base, "zh", zt))
+                    cn_atoms.extend(_expand_cue_to_turns(c_base, "zh", zt, group_id=idx_w + 1))
+                    window_had_split = True
+                elif not zt and not keep_sym_intact:
+                    z_split = _best_window_clause_split(idx_w, is_en=False)
+                    if z_split:
+                        cn_atoms.extend(_expand_cue_to_turns(c_base, "zh", z_split))
+                        window_had_split = True
+                    else:
+                        cn_atoms.append(c_base)
                 else:
                     cn_atoms.append(c_base)
             if en_s:
@@ -4594,7 +5024,15 @@ def repair_misaligned_bilingual_cues(
                     e_base["start_ms"] = int(r["_en_s"])
                     e_base["end_ms"] = int(r["_en_e"])
                 if et and not keep_sym_intact:
-                    en_atoms.extend(_expand_cue_to_turns(e_base, "en", et))
+                    en_atoms.extend(_expand_cue_to_turns(e_base, "en", et, group_id=-(idx_w + 1)))
+                    window_had_split = True
+                elif not et and not keep_sym_intact:
+                    e_split = _best_window_clause_split(idx_w, is_en=True)
+                    if e_split:
+                        en_atoms.extend(_expand_cue_to_turns(e_base, "en", e_split))
+                        window_had_split = True
+                    else:
+                        en_atoms.append(e_base)
                 else:
                     en_atoms.append(e_base)
 
@@ -4604,11 +5042,11 @@ def repair_misaligned_bilingual_cues(
             cursor = hi + 1
             continue
 
-        # Baseline score & substantial orphan count of original window
+        # Baseline score & substantial orphan count of original dialogue rows in window
         old_sem = 0
         old_bad = 0
         old_heavy_orphans = 0
-        for r in win:
+        for r in dlg_win:
             zh_s = (r.get("zh") or "").strip()
             en_s = (r.get("en") or "").strip()
             if zh_s and en_s:
@@ -4713,6 +5151,7 @@ def repair_misaligned_bilingual_cues(
         for ci1, ci2, ej1, ej2, kind in ops:
             if kind == "skip_c":
                 row_c = dict(cn_atoms[ci1])
+                row_c.pop("_expanded_from", None)
                 row_c["en"] = ""
                 rebuilt.append(row_c)
                 new_sem -= 900
@@ -4720,14 +5159,35 @@ def repair_misaligned_bilingual_cues(
                     new_heavy_orphans += 1
             elif kind == "skip_e":
                 row_e = dict(en_atoms[ej1])
+                row_e.pop("_expanded_from", None)
                 row_e["zh"] = ""
                 rebuilt.append(row_e)
                 new_sem -= 900
                 if len(_EN_WORD_RE.findall(row_e["en"].lower())) >= 4:
                     new_heavy_orphans += 1
             else:
-                zh_j = _join_merged_slice_texts([cn_atoms[x]["zh"] for x in range(ci1, ci2)])
-                en_j = _join_merged_slice_texts([en_atoms[x]["en"] for x in range(ej1, ej2)])
+                cn_sl = cn_atoms[ci1:ci2]
+                en_sl = en_atoms[ej1:ej2]
+                cn_remerged = (
+                    len(cn_sl) >= 2
+                    and cn_sl[0].get("_expanded_from") is not None
+                    and all(x.get("_expanded_from") == cn_sl[0].get("_expanded_from") for x in cn_sl)
+                )
+                en_remerged = (
+                    len(en_sl) >= 2
+                    and en_sl[0].get("_expanded_from") is not None
+                    and all(x.get("_expanded_from") == en_sl[0].get("_expanded_from") for x in en_sl)
+                )
+                zh_j = (
+                    " ".join(f"- {x['zh'].strip()}" for x in cn_sl if (x.get("zh") or "").strip())
+                    if cn_remerged
+                    else _join_merged_slice_texts([x["zh"] for x in cn_sl])
+                )
+                en_j = (
+                    " ".join(f"- {x['en'].strip()}" for x in en_sl if (x.get("en") or "").strip())
+                    if en_remerged
+                    else _join_merged_slice_texts([x["en"] for x in en_sl])
+                )
                 zh_h = " ".join(hint_map.get(en_atoms[x]["en"], "") for x in range(ej1, ej2)).strip()
                 sc, bad = _fast_bilingual_semantic_score(zh_j, en_j, zh_h)
                 new_sem += sc
@@ -4739,7 +5199,8 @@ def repair_misaligned_bilingual_cues(
                 cs, ce = int(cn_atoms[ci1]["start_ms"]), int(cn_atoms[ci2 - 1]["end_ms"])
                 es, ee = int(en_atoms[ej1]["start_ms"]), int(en_atoms[ej2 - 1]["end_ms"])
                 base_r = dict(cn_atoms[ci1] if time_base == "zh" else en_atoms[ej1])
-                eff_base = time_base if (has_raw_times or time_base != "union") else "en"
+                base_r.pop("_expanded_from", None)
+                eff_base = time_base if (has_raw_times and not window_had_split) or time_base != "union" else "en"
                 base_r["start_ms"], base_r["end_ms"] = _resolve_merged_times(
                     cs, ce, es, ee, eff_base, es, ee
                 )
@@ -4756,11 +5217,12 @@ def repair_misaligned_bilingual_cues(
             (new_bad < old_bad and new_sem >= old_sem + 900)
             or (new_bad <= old_bad and new_sem >= old_sem + 1800)
         ):
+            rebuilt.extend(preserved_notes)
             rebuilt.sort(key=lambda r: (int(r["start_ms"]), int(r["end_ms"])))
             out_rows.extend(rebuilt)
             repaired_windows += 1
             repaired_cues += max(1, abs(old_bad - new_bad) + sum(
-                1 for a, b in zip(win, rebuilt)
+                1 for a, b in zip(dlg_win, rebuilt)
                 if (a.get("zh"), a.get("en")) != (b.get("zh"), b.get("en"))
             ))
         else:
@@ -4769,8 +5231,66 @@ def repair_misaligned_bilingual_cues(
 
     out_rows.extend(dict(subtitles[k]) for k in range(cursor, n))
 
-    # Cross-cue clause boundary rebalancing for straddling sentences/clauses
-    out_rows, rebalanced_cnt = _rebalance_cross_cue_boundaries(out_rows, hint_map)
+    # Pair adjacent overlapping standalone Chinese title/scene cards (e.g. '《拿钱就跑》') with
+    # standalone English Title-Case cards (e.g. '"Take the Money and Run."') when both were orphaned.
+    paired_cards = 0
+    if len(out_rows) >= 2:
+        merged_cards: list[dict[str, Any]] = []
+        skip_card: set[int] = set()
+        for ci, cr in enumerate(out_rows):
+            if ci in skip_card:
+                continue
+            cz = (cr.get("zh") or "").strip()
+            ce = (cr.get("en") or "").strip()
+            if (
+                not _is_top_pos(cr)
+                and not cr.get("motion")
+                and not cr.get("credit")
+                and cz
+                and not ce
+                and _is_zh_scene_note(cz)
+            ):
+                cs, cend = int(cr["start_ms"]), int(cr["end_ms"])
+                best_ej = -1
+                best_ov = 99
+                for ej in range(max(0, ci - 2), min(len(out_rows), ci + 3)):
+                    if ej == ci or ej in skip_card:
+                        continue
+                    er = out_rows[ej]
+                    ez = (er.get("zh") or "").strip()
+                    ee = (er.get("en") or "").strip()
+                    if (
+                        not ez
+                        and ee
+                        and not _is_top_pos(er)
+                        and not is_sdh_sound_cue(ee)
+                        and not _is_en_spoken_dialogue_not_note(ee)
+                    ):
+                        ov = min(cend, int(er["end_ms"])) - max(cs, int(er["start_ms"]))
+                        if ov > best_ov:
+                            best_ov = ov
+                            best_ej = ej
+                if best_ej >= 0:
+                    er = out_rows[best_ej]
+                    skip_card.add(best_ej)
+                    comb = dict(cr)
+                    comb["en"] = (er.get("en") or "").strip()
+                    comb["start_ms"], comb["end_ms"] = _resolve_merged_times(
+                        cs, cend, int(er["start_ms"]), int(er["end_ms"]),
+                        time_base, cs, cend,
+                    )
+                    merged_cards.append(comb)
+                    paired_cards += 1
+                    continue
+            merged_cards.append(cr)
+        if paired_cards:
+            out_rows = merged_cards
+            repaired_cues += paired_cards
+            repaired_windows += paired_cards
+
+    # Cross-cue clause boundary rebalancing for any straddling sentences/clauses remaining after DP
+    out_rows, rebalanced_post = _rebalance_cross_cue_boundaries(out_rows, hint_map)
+    rebalanced_cnt = rebalanced_pre + rebalanced_post
     if rebalanced_cnt > 0:
         repaired_cues += rebalanced_cnt
 

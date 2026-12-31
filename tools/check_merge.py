@@ -970,6 +970,99 @@ def check_advanced_alignment_capabilities() -> None:
     m_iso = merge_two_subtitles(iso_en, iso_cn, align_mode="time", time_base="union")
     assert len(m_iso) == 1 and "- You look good." in m_iso[0]["en"] and "- Hi." in m_iso[0]["en"], m_iso
 
+    # 10) Short 1-2 word spoken EN ('Good luck.') must NOT be stolen by a Chinese title card ('《拿钱就跑》'),
+    #     and a dual-speaker turn ('- 坐下吧…… - 祝你好运') must cleanly spill '祝你好运' across a 20ms frame gap
+    #     to reunite with 'Good luck.' — both at merge time (symmetric) and via SmartFix on already-merged cues!
+    from core.subtitles import _is_en_spoken_dialogue_not_note
+
+    for spoken_s in ("Good luck.", "Thanks.", "Wait.", "No!", "Really?", "- Good luck", "I think we should go"):
+        assert _is_en_spoken_dialogue_not_note(spoken_s), f"Expected spoken=True: {spoken_s!r}"
+    for card_s in (
+        "Take the Money and Run",
+        '"Take the Money and Run."',
+        "Three Years Later",
+        "St. Mary",
+        "NEW YORK",
+        "Mr. Smith",
+        "U.S.A.",
+        "8:00 a.m.",
+    ):
+        assert not _is_en_spoken_dialogue_not_note(card_s), f"Expected spoken=False: {card_s!r}"
+
+    card_cn = [
+        {"id": 1, "start_ms": 224_000, "end_ms": 226_510, "zh": "好的 嗯……我觉得我们该找座位了", "en": ""},
+        {"id": 2, "start_ms": 226_530, "end_ms": 227_610, "zh": "- 先走了 - 我们该……", "en": ""},
+        {"id": 3, "start_ms": 227_630, "end_ms": 228_760, "zh": "- 坐下吧…… - 祝你好运", "en": ""},
+        {"id": 4, "start_ms": 228_780, "end_ms": 229_080, "zh": "《拿钱就跑》", "en": ""},
+    ]
+    card_en = [
+        {"id": 1, "start_ms": 224_000, "end_ms": 226_510, "zh": "", "en": "Okay. Um... ...I think we should find our seats."},
+        {"id": 2, "start_ms": 226_530, "end_ms": 227_610, "zh": "", "en": "- Yeah. We'll go. Okay. - We should..."},
+        {"id": 3, "start_ms": 227_630, "end_ms": 228_760, "zh": "", "en": "You get some seats. Get some seats."},
+        {"id": 4, "start_ms": 228_780, "end_ms": 229_080, "zh": "", "en": "Good luck."},
+    ]
+    for a, b in ((card_en, card_cn), (card_cn, card_en)):
+        for tb in ("union", "en", "zh"):
+            m_card = merge_two_subtitles(a, b, align_mode="time", time_base=tb)
+            assert all(not any(k.startswith("_") for k in r) for r in m_card), m_card
+            assert any(r["zh"] == "坐下吧……" and r["en"] == "You get some seats. Get some seats." for r in m_card), m_card
+            assert any(r["zh"] == "祝你好运" and r["en"] == "Good luck." for r in m_card), m_card
+            assert any(r["zh"] == "《拿钱就跑》" and r["en"] == "" for r in m_card), m_card
+
+    # Already-merged SmartFix repair rescues polluted title-card row & preserves genuine title-card pairs
+    polluted_merged = [
+        {"id": 1, "start_ms": 226_530, "end_ms": 227_610, "zh": "- 先走了 - 我们该……", "en": "- Yeah. We'll go. Okay. - We should..."},
+        {"id": 2, "start_ms": 227_630, "end_ms": 228_760, "zh": "- 坐下吧…… - 祝你好运", "en": "You get some seats. Get some seats."},
+        {"id": 3, "start_ms": 228_780, "end_ms": 229_080, "zh": "《拿钱就跑》", "en": "Good luck."},
+        {"id": 4, "start_ms": 240_000, "end_ms": 242_000, "zh": "《拿钱就跑》", "en": "Take the Money and Run"},
+        {"id": 5, "start_ms": 245_000, "end_ms": 246_000, "zh": "（好吧）", "en": "Okay."},
+    ]
+    rep_card, st_card = repair_misaligned_bilingual_cues(polluted_merged, use_translation_hints=False, time_base="union")
+    assert st_card["repaired_cues"] >= 2 and st_card["remaining_suspect_count"] == 0, st_card
+    assert any(r["zh"] == "坐下吧……" and r["en"] == "You get some seats. Get some seats." for r in rep_card), rep_card
+    assert any(r["zh"] == "祝你好运" and r["en"] == "Good luck." for r in rep_card), rep_card
+    assert any(r["zh"] == "《拿钱就跑》" and r["en"] == "" for r in rep_card), rep_card
+    assert any(r["zh"] == "《拿钱就跑》" and r["en"] == "Take the Money and Run" for r in rep_card), rep_card
+    assert any(r["zh"] == "（好吧）" and r["en"] == "Okay." for r in rep_card), rep_card
+
+    # 11) Cascaded multi-cue clause straddling + scene-note bridging + quoted title card pairing
+    #     (real patterns from Apple TV+ bilingual subtitles)
+    cascaded_real = [
+        # 4-cue cascade (#38-#41)
+        {"id": 1, "start_ms": 145_320, "end_ms": 147_290, "zh": "你说安珀琳恩知道我会去的", "en": "And you said Amber-Linn knows I’m coming, right?"},
+        {"id": 2, "start_ms": 147_310, "end_ms": 148_900, "zh": "对吧", "en": "Yes, she does, and she’s excited."},
+        {"id": 3, "start_ms": 148_910, "end_ms": 149_840, "zh": "她知道 她很激动", "en": "Really?"},
+        {"id": 4, "start_ms": 149_850, "end_ms": 152_340, "zh": "真的吗 感觉她一直都不喜欢我", "en": "’Cause she never seemed to like me."},
+        # Scene note sitting between dual-speaker cue and spilled EN + quoted Title Case card (#71-#74)
+        {"id": 5, "start_ms": 227_640, "end_ms": 228_760, "zh": "- 坐下吧…… - 祝你好运", "en": "You get some seats. Get some seats."},
+        {"id": 6, "start_ms": 228_780, "end_ms": 229_280, "zh": "《拿钱就跑》", "en": ""},
+        {"id": 7, "start_ms": 228_780, "end_ms": 229_280, "zh": "", "en": "Good luck."},
+        {"id": 8, "start_ms": 229_110, "end_ms": 231_140, "zh": "", "en": '"Take the Money and Run."'},
+        # 3-cue cascade (#301-#303)
+        {"id": 9, "start_ms": 1057_600, "end_ms": 1060_710, "zh": "不好意思 请为单身女士让道……", "en": "Excuse us. Single lady coming through. Single lady, go ahead. I’m not going."},
+        {"id": 10, "start_ms": 1060_730, "end_ms": 1061_640, "zh": "我不去", "en": "No, no, you have to."},
+        {"id": 11, "start_ms": 1061_670, "end_ms": 1062_580, "zh": "不 你必须的 你是单身", "en": "You’re single."},
+        # 3-cue cascade (#409-#411)
+        {"id": 12, "start_ms": 1388_230, "end_ms": 1389_040, "zh": "抛媚眼", "en": "I made eyes? Who are you, my grandmother?"},
+        {"id": 13, "start_ms": 1389_060, "end_ms": 1390_220, "zh": "你是我奶奶那辈的", "en": "Oh, shut up!"},
+        {"id": 14, "start_ms": 1390_220, "end_ms": 1392_000, "zh": "闭嘴 你总是喜欢小题大做", "en": "You were always looking for drama."},
+        # 2-cue short-question straddle (#513-#514)
+        {"id": 15, "start_ms": 1852_230, "end_ms": 1853_820, "zh": "我和你分享实时定位了", "en": "I shared my location with you. Why?"},
+        {"id": 16, "start_ms": 1853_840, "end_ms": 1856_110, "zh": "为什么 我要回萝瑞尔家", "en": "Uh, I’m going back to Laurel’s place."},
+    ]
+    rep_cas, st_cas = repair_misaligned_bilingual_cues(cascaded_real, use_translation_hints=False, time_base="union")
+    assert st_cas["remaining_suspect_count"] == 0, st_cas
+    assert all(not any(k.startswith("_") for k in r) for r in rep_cas), rep_cas
+    assert any(r["zh"] == "真的吗" and r["en"] == "Really?" for r in rep_cas), rep_cas
+    assert any(r["zh"] == "祝你好运" and r["en"] == "Good luck." for r in rep_cas), rep_cas
+    assert any(r["zh"] == "《拿钱就跑》" and r["en"] == '"Take the Money and Run."' for r in rep_cas), rep_cas
+    assert any(r["zh"] == "我不去" and r["en"] == "I’m not going." for r in rep_cas), rep_cas
+    assert any(r["zh"] == "不 你必须的" and r["en"] == "No, no, you have to." for r in rep_cas), rep_cas
+    assert any(r["zh"] == "你是单身" and r["en"] == "You’re single." for r in rep_cas), rep_cas
+    assert any(r["zh"] == "你是我奶奶那辈的" and r["en"] == "Who are you, my grandmother?" for r in rep_cas), rep_cas
+    assert any(r["zh"] == "闭嘴" and r["en"] == "Oh, shut up!" for r in rep_cas), rep_cas
+    assert any(r["zh"] == "为什么" and r["en"] == "Why?" for r in rep_cas), rep_cas
+
 
 if __name__ == "__main__":
     check_flaw1_symmetry_and_no_snowball()

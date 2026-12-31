@@ -2369,12 +2369,14 @@ def bind_drag_and_drop(window: webview.Window, api: DesktopBridgeApi) -> None:
             files = e.get("dataTransfer", {}).get("files", [])
             paths = [f.get("pywebviewFullPath") or f.get("path") for f in files]
             paths = [p for p in paths if p]
-            # First media file, then first subtitle: the UI queues them in that order.
+            # Queue first media file, then all dropped subtitle files in order so dragging
+            # two single-language subtitles at once loads the first and auto-merges the second.
             media = next((p for p in paths if Path(p).suffix.lower() not in SUBTITLE_EXTS), None)
-            subtitle = next((p for p in paths if Path(p).suffix.lower() in SUBTITLE_EXTS), None)
-            for kind, full_path in (("video", media), ("subtitle", subtitle)):
-                if full_path:
-                    window.evaluate_js(f"window.onNativeFileDropped('{kind}', {json.dumps(full_path)})")
+            subtitles_dropped = [p for p in paths if Path(p).suffix.lower() in SUBTITLE_EXTS]
+            if media:
+                window.evaluate_js(f"window.onNativeFileDropped('video', {json.dumps(media)})")
+            for full_path in subtitles_dropped:
+                window.evaluate_js(f"window.onNativeFileDropped('subtitle', {json.dumps(full_path)})")
 
         window.dom.document.events.dragover += DOMEventHandler(
             lambda e: None, prevent_default=True
