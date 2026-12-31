@@ -774,6 +774,203 @@ def check_sdh_colon_offset_lyrics_and_overlap_fixes() -> None:
     assert ("什么", "What?") in rep_pairs, rep_pairs
 
 
+def check_advanced_alignment_capabilities() -> None:
+    from core.subtitles import detect_misaligned_bilingual_cues, repair_misaligned_bilingual_cues
+
+    # 1) Large constant offset (+9.5s studio logo difference)
+    en_logo = [
+        {"id": i + 1, "start_ms": 15_000 + i * 2400 + (i % 3) * 180, "end_ms": 15_000 + i * 2400 + (i % 3) * 180 + 1600, "zh": "", "en": f"Dialogue {i}"}
+        for i in range(45)
+    ]
+    cn_logo = [
+        {"id": i + 1, "start_ms": en_logo[i]["start_ms"] - 9500, "end_ms": en_logo[i]["end_ms"] - 9500, "zh": f"台词 {i}", "en": ""}
+        for i in range(45)
+    ]
+    m_logo, st_logo = merge_two_subtitles(en_logo, cn_logo, align_mode="time", time_base="union", return_stats=True)
+    assert abs(st_logo["detected_offset_ms"] - 9500) <= 60, st_logo
+    assert st_logo["matched_count"] == 45 and len(m_logo) == 45, st_logo
+    assert all(m_logo[i]["zh"] == f"台词 {i}" and m_logo[i]["en"] == f"Dialogue {i}" for i in range(45))
+
+    # 2) Cinema FPS linear drift (23.976fps vs 25fps PAL speedup -> >15s cumulative drift!)
+    fps_ratio = 25.0 / 23.976023976
+    cn_fps = [
+        {"id": i + 1, "start_ms": 10_000 + i * 5200 + (i % 5) * 370, "end_ms": 10_000 + i * 5200 + (i % 5) * 370 + 1800, "zh": f"第{i}句", "en": ""}
+        for i in range(100)
+    ]
+    en_fps = [
+        {
+            "id": i + 1,
+            "start_ms": int(round(c["start_ms"] * fps_ratio)) + 400,
+            "end_ms": int(round(c["end_ms"] * fps_ratio)) + 400,
+            "zh": "",
+            "en": f"Line {i}",
+        }
+        for i, c in enumerate(cn_fps)
+    ]
+    m_fps, st_fps = merge_two_subtitles(en_fps, cn_fps, align_mode="time", time_base="en", return_stats=True)
+    assert st_fps["detected_warp_mode"] == "linear" and st_fps["detected_drift_ms"] >= 15_000, st_fps
+    assert st_fps["matched_count"] == 100 and len(m_fps) == 100, st_fps
+    assert all(m_fps[i]["zh"] == f"第{i}句" and m_fps[i]["en"] == f"Line {i}" for i in range(100))
+
+    # 3) Piecewise step-cut offset (Act 1 offset=0ms, Act 2 jumps +3200ms after mid-episode cut)
+    en_step = []
+    cn_step = []
+    t_cur = 5_000
+    for i in range(120):
+        dur = 1400 + (i % 4) * 350
+        en_step.append({"id": i + 1, "start_ms": t_cur, "end_ms": t_cur + dur, "zh": "", "en": f"Step {i}"})
+        shift = 0 if i < 60 else -3200
+        cn_step.append({"id": i + 1, "start_ms": t_cur + shift, "end_ms": t_cur + dur + shift, "zh": f"分段 {i}", "en": ""})
+        t_cur += dur + 800 + (i % 5) * 290
+    m_step, st_step = merge_two_subtitles(en_step, cn_step, align_mode="time", time_base="en", return_stats=True)
+    assert st_step["detected_warp_mode"] == "piecewise" and st_step["detected_drift_ms"] >= 2800, st_step
+    matched_exact = sum(1 for r in m_step if r["zh"] and r["en"] and r["zh"].split()[-1] == r["en"].split()[-1])
+    assert matched_exact >= 116, f"Expected >=116/120 exact piecewise matches, got {matched_exact}"
+
+    # 4) Unified cross-plane lyric DP competition (prevents bottom spoken cue from stealing lyric translation!)
+    en_song_mix = [
+        {"id": 1, "start_ms": 4230_100, "end_ms": 4233_900, "zh": "", "en": "♪ How many times do I have to tell you? ♪", "pos": "top_right", "lyric": True},
+        {"id": 2, "start_ms": 4234_000, "end_ms": 4235_400, "zh": "", "en": "♪ Even when you cry, you're beaut... ♪", "pos": "top_right", "lyric": True},
+        {"id": 3, "start_ms": 4234_700, "end_ms": 4236_100, "zh": "", "en": "That's enough."},
+        {"id": 4, "start_ms": 4236_200, "end_ms": 4237_000, "zh": "", "en": "Okay. Okay."},
+    ]
+    cn_song_mix = [
+        {"id": 1, "start_ms": 4230_229, "end_ms": 4234_107, "zh": "我到底要说多少遍才行？", "en": ""},
+        {"id": 2, "start_ms": 4234_191, "end_ms": 4235_484, "zh": "即使你哭起来也美得...", "en": ""},
+        {"id": 3, "start_ms": 4235_567, "end_ms": 4236_200, "zh": "好了 够了", "en": ""},
+        {"id": 4, "start_ms": 4236_220, "end_ms": 4236_950, "zh": "好", "en": ""},
+    ]
+    m_song = merge_two_subtitles(en_song_mix, cn_song_mix, align_mode="time", time_base="union")
+    cry_row = next(r for r in m_song if "哭" in r.get("zh", ""))
+    assert cry_row.get("pos") == "top_right" and "cry" in cry_row["en"], f"Lyric stolen by spoken dialogue: {m_song}"
+    enough_row = next(r for r in m_song if "够了" in r.get("zh", ""))
+    assert "enough" in enough_row["en"].lower() and enough_row.get("pos", "") != "top_right", m_song
+
+    # Simultaneous untranslated background lyric + bilingual spoken dialogue must NOT steal spoken dialogue
+    en_bg_lyr = [
+        {"id": 1, "start_ms": 10_000, "end_ms": 14_000, "zh": "", "en": "♪ Background song playing softly ♪", "pos": "top_right", "lyric": True},
+        {"id": 2, "start_ms": 10_200, "end_ms": 12_000, "zh": "", "en": "Let's go home now."},
+        {"id": 3, "start_ms": 12_200, "end_ms": 13_900, "zh": "", "en": "Wait for me."},
+    ]
+    cn_bg_lyr = [
+        {"id": 1, "start_ms": 10_250, "end_ms": 11_950, "zh": "我们现在回家吧", "en": ""},
+        {"id": 2, "start_ms": 12_250, "end_ms": 13_850, "zh": "等等我", "en": ""},
+    ]
+    m_bg = merge_two_subtitles(en_bg_lyr, cn_bg_lyr, align_mode="time", time_base="union")
+    home_row = next(r for r in m_bg if "回家" in r.get("zh", ""))
+    assert home_row["en"] == "Let's go home now." and home_row.get("pos", "") != "top_right", m_bg
+    lyr_unmatched = next(r for r in m_bg if "Background song" in r.get("en", ""))
+    assert lyr_unmatched["zh"] == "" and lyr_unmatched.get("pos") == "top_right", m_bg
+
+    # 5) Number normalization, scale shorthand, repetition & evaluative reaction protection (zero false positives!)
+    clean_num_cues = [
+        {"id": 1, "start_ms": 1000, "end_ms": 4000, "zh": "总统先生 一枚炸弹之母就要1600万美元", "en": "Mr. President, the GBUs cost us $16 million apiece, sir."},
+        {"id": 2, "start_ms": 5000, "end_ms": 7000, "zh": "休息10分钟", "en": "That's ten minutes, everybody."},
+        {"id": 3, "start_ms": 8000, "end_ms": 10000, "zh": "20座左右", "en": "Twenty or so."},
+        {"id": 4, "start_ms": 11000, "end_ms": 13000, "zh": "好的 1200美元", "en": "Um, okay. 1,200? Mm-hmm."},
+        {"id": 5, "start_ms": 14000, "end_ms": 16000, "zh": "还是付1200", "en": "And we just stay at 12."},
+        {"id": 6, "start_ms": 17000, "end_ms": 20000, "zh": "毁掉……", "en": "Blow it up. Blow it up. Blow it up. Blow it up..."},
+        {"id": 7, "start_ms": 21000, "end_ms": 23000, "zh": "好了 够了 好", "en": "Okay. Okay."},
+        {"id": 8, "start_ms": 24000, "end_ms": 26500, "zh": "上帝保佑 上帝保佑", "en": "Godspeed. Godspeed."},
+        {"id": 9, "start_ms": 27000, "end_ms": 29500, "zh": "也许四千亿 甚至更高", "en": "Maybe 400, maybe. Upward."},
+        {"id": 10, "start_ms": 30000, "end_ms": 32000, "zh": "说了 很顺利", "en": "Oh, yeah, yeah. Good."},
+        {"id": 11, "start_ms": 32100, "end_ms": 34000, "zh": "太好了", "en": "That would be amazing."},
+        {"id": 12, "start_ms": 34100, "end_ms": 36000, "zh": "我去跟杰克说", "en": "I'll talk to Jack."},
+        # Donor-row protection: healthy row #13 must not cause #14/#15 to be flagged
+        {"id": 13, "start_ms": 40000, "end_ms": 41000, "zh": "好", "en": "Okay, okay. Okay, okay."},
+        {"id": 14, "start_ms": 41050, "end_ms": 41900, "zh": "行了 够了", "en": "That's enough."},
+        {"id": 15, "start_ms": 41950, "end_ms": 42800, "zh": "好了 那……", "en": "That's..."},
+    ]
+    assert detect_misaligned_bilingual_cues(clean_num_cues) == [], f"False positives: {detect_misaligned_bilingual_cues(clean_num_cues)}"
+
+    # Clean 2-cue human clause inversion must NOT be flagged or corrupted by DP repair!
+    clause_inv = [
+        {"id": 1, "start_ms": 484_610, "end_ms": 486_380, "zh": "你要我做什么", "en": "So what do you want me to do, Sandy?"},
+        {"id": 2, "start_ms": 486_400, "end_ms": 488_130, "zh": "为了比它大十倍的东西", "en": "Shut down a billion-dollar platform"},
+        {"id": 3, "start_ms": 488_150, "end_ms": 490_510, "zh": "关掉一座十亿美元的钻油平台", "en": "over something that's ten times the size of my dick?"},
+    ]
+    assert detect_misaligned_bilingual_cues(clause_inv) == [], f"Clause inversion falsely flagged: {detect_misaligned_bilingual_cues(clause_inv)}"
+    inv_rep, inv_st = repair_misaligned_bilingual_cues(clause_inv, use_translation_hints=False)
+    assert inv_st["repaired_windows"] == 0 and len(inv_rep) == 3, (inv_st, inv_rep)
+
+    # Genuine number conflict IS still detected
+    bad_num = [{"id": 1, "start_ms": 1000, "end_ms": 3000, "zh": "他在1942年出生", "en": "He was born in 1984."}]
+    assert detect_misaligned_bilingual_cues(bad_num) == [0]
+
+    # 6) Offline local shift & orphan-neighbor repair (no translator needed!)
+    shifted_offline = [
+        {"id": 1, "start_ms": 1824_100, "end_ms": 1825_010, "zh": "怎么回事", "en": "Honey, what do you need?"},
+        {"id": 2, "start_ms": 1825_030, "end_ms": 1825_650, "zh": "亲爱的 你要什么", "en": "Water?"},
+        {"id": 3, "start_ms": 1825_660, "end_ms": 1826_160, "zh": "水", "en": "Oh. Oh, my God."},
+        {"id": 4, "start_ms": 1826_160, "end_ms": 1827_240, "zh": "老天 我们该怎么帮他", "en": "How-how do we help?"},
+        {"id": 5, "start_ms": 1827_330, "end_ms": 1828_140, "zh": "福克先生", "en": "How do we help?"},
+        {"id": 6, "start_ms": 1828_160, "end_ms": 1828_660, "zh": "好……", "en": "Mr. F!"},
+        {"id": 7, "start_ms": 1828_580, "end_ms": 1830_540, "zh": "借过", "en": "Okay, um..."},
+    ]
+    rep_off, st_off_rep = repair_misaligned_bilingual_cues(shifted_offline, use_translation_hints=False)
+    assert st_off_rep["repaired_windows"] == 1, st_off_rep
+    pairs_off = {(r["zh"], r["en"]) for r in rep_off if r["zh"] and r["en"]}
+    assert ("亲爱的 你要什么", "Honey, what do you need?") in pairs_off, pairs_off
+    assert ("水", "Water?") in pairs_off, pairs_off
+    assert ("好……", "Okay, um...") in pairs_off, pairs_off
+
+    # Orphan-neighbor shift repair (EN-only orphan after shifted bilingual chain)
+    orphan_shift = [
+        {"id": 1, "start_ms": 3983_810, "end_ms": 3984_630, "zh": "好 谢谢你", "en": "All right? We'll go find it."},
+        {"id": 2, "start_ms": 3984_650, "end_ms": 3985_500, "zh": "没事 应该的", "en": "Thank you. Okay. Okay."},
+        {"id": 3, "start_ms": 3985_520, "end_ms": 3986_730, "zh": "我不知道还能丢在哪儿", "en": "Yeah, yeah, yeah. Of course."},
+        {"id": 4, "start_ms": 3986_730, "end_ms": 3987_400, "zh": "", "en": "I just don't know where else it could be."},
+    ]
+    rep_orp, st_orp = repair_misaligned_bilingual_cues(orphan_shift, use_translation_hints=False)
+    assert st_orp["repaired_windows"] == 1, st_orp
+    assert any(
+        r["zh"] == "我不知道还能丢在哪儿" and r["en"] == "I just don't know where else it could be."
+        for r in rep_orp
+    ), rep_orp
+
+    # 7) Cross-cue clause boundary rebalancing
+    straddle = [
+        {"id": 1, "start_ms": 325_700, "end_ms": 327_260, "zh": "拜托 这也太荒唐了 你们还要搜我的身吗", "en": "Come on. This is ridiculous."},
+        {"id": 2, "start_ms": 327_280, "end_ms": 330_020, "zh": "没错 请你帮忙", "en": "You want to search me? I'm... Yes. Yes, actually. I'm... I'd like for you to."},
+        {"id": 3, "start_ms": 420_340, "end_ms": 421_230, "zh": "不是吧", "en": "Oh, no. What are you talking about?"},
+        {"id": 4, "start_ms": 421_250, "end_ms": 422_730, "zh": "你们在说什么 这就是避孕药", "en": "It's birth control."},
+        {"id": 5, "start_ms": 4407_780, "end_ms": 4408_890, "zh": "不用了 谢谢", "en": "Nah. No, thanks. Hey, have you seen that bag"},
+        {"id": 6, "start_ms": 4408_910, "end_ms": 4410_640, "zh": "对了 你见过凯文送我们的那个包吗 就是放在书房里的那个", "en": "that Kevin gave us that was in the den?"},
+    ]
+    rep_str, st_str = repair_misaligned_bilingual_cues(straddle, use_translation_hints=False)
+    assert st_str["rebalanced_boundaries"] == 3, st_str
+    assert rep_str[0]["en"] == "Come on. This is ridiculous. You want to search me?", rep_str[0]
+    assert rep_str[2]["en"] == "Oh, no. What are you talking about?" and rep_str[2]["zh"] == "不是吧 你们在说什么", rep_str[2]
+    assert rep_str[4]["en"] == "Nah. No, thanks.", rep_str[4]
+    assert rep_str[5]["en"] == "Hey, have you seen that bag that Kevin gave us that was in the den?", rep_str[5]
+
+    # 8) ASS duplicate-event collapsing must preserve consecutive repeated spoken lines separated by 20ms!
+    rep_ass = "\n".join([
+        "[Script Info]",
+        "ScriptType: v4.00+",
+        "[V4+ Styles]",
+        "Format: Name, Fontname, Fontsize, Alignment",
+        "Style: ZH,Arial,48,2",
+        "Style: EN,Arial,36,2",
+        "[Events]",
+        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        r"Dialogue: 1,0:09:21.35,0:09:22.71,ZH,,0,0,56,,同款哦",
+        r"Dialogue: 0,0:09:21.35,0:09:22.71,EN,,0,0,15,,Twinsies.",
+        r"Dialogue: 1,0:09:22.73,0:09:23.79,ZH,,0,0,56,,同款",
+        r"Dialogue: 0,0:09:22.73,0:09:23.79,EN,,0,0,15,,Twinsies.",
+    ])
+    parsed_rep = parse_ass(rep_ass)
+    assert len(parsed_rep) == 2, f"Consecutive spoken Twinsies collapsed wrongly: {parsed_rep}"
+    assert parsed_rep[0]["zh"] == "同款哦" and parsed_rep[0]["en"] == "Twinsies."
+    assert parsed_rep[1]["zh"] == "同款" and parsed_rep[1]["en"] == "Twinsies."
+
+    # 9) Isolated 1-vs-1 asymmetric dual-speaker cue keeps `-` intact instead of stripping it during merge
+    iso_cn = [{"id": 1, "start_ms": 888_300, "end_ms": 889_980, "zh": "嗨", "en": ""}]
+    iso_en = [{"id": 1, "start_ms": 888_300, "end_ms": 889_980, "zh": "", "en": "- You look good. And, uh... - Hi."}]
+    m_iso = merge_two_subtitles(iso_en, iso_cn, align_mode="time", time_base="union")
+    assert len(m_iso) == 1 and "- You look good." in m_iso[0]["en"] and "- Hi." in m_iso[0]["en"], m_iso
+
+
 if __name__ == "__main__":
     check_flaw1_symmetry_and_no_snowball()
     check_flaw2_ass_vector_and_frame_dedup()
@@ -784,5 +981,6 @@ if __name__ == "__main__":
     check_smart_long_split_and_balanced_wrap()
     check_zh_sdh_alignment_punct_and_anim_blur()
     check_sdh_colon_offset_lyrics_and_overlap_fixes()
+    check_advanced_alignment_capabilities()
     check_large_movie_performance()
     print("All bilingual merge & parsing checks passed.")

@@ -34,6 +34,24 @@ async function pickReplace(btn) {
   });
 }
 
+function mergeDetails(res) {
+  if (res.matched_count === undefined) return "";
+  const notes = [`配对 ${res.matched_count} 组`, `单独保留 ${res.unmatched_secondary || 0} 句`];
+  const seconds = ms => (ms / 1000).toFixed(2) + " 秒";
+  if (res.detected_warp_mode === "piecewise") {
+    const drift = res.detected_fps_ratio && res.detected_fps_ratio !== 1 ? "并修正时间漂移" : "";
+    notes.push(`已分段校准${drift}（各段偏移量最大相差 ${seconds(res.detected_drift_ms)}）`);
+  } else if (res.detected_warp_mode === "linear") {
+    notes.push(`已校准时间漂移（累计 ${seconds(res.detected_drift_ms)}）`);
+  } else if (res.detected_offset_ms) {
+    const direction = res.detected_offset_ms > 0 ? "早" : "晚";
+    notes.push(`已校准时差（原中文轨比外语轨${direction} ${seconds(Math.abs(res.detected_offset_ms))}）`);
+  }
+  if (res.repaired_mismatch_count) notes.push(`自动纠偏 ${res.repaired_mismatch_count} 处错位`);
+  if (res.suspect_mismatch_count) notes.push(`另有 ${res.suspect_mismatch_count} 句疑似错位，可在智能精修中核对`);
+  return "，" + notes.join("，");
+}
+
 async function pickMerge(btn) {
   return withBusy(btn, async () => {
     if (!ownCues().length) return toast("请先打开第一份字幕，再合并第二份");
@@ -55,12 +73,7 @@ async function pickMerge(btn) {
       sourcePath: res.file_path || "",
     });
     closeModal("modalImport");
-    const extra = [];
-    if (res.detected_offset_ms) extra.push(`已自动补偿时间偏移 ${(res.detected_offset_ms / 1000).toFixed(2)}s`);
-    if (res.repaired_mismatch_count) extra.push(`自动纠偏 ${res.repaired_mismatch_count} 处错位`);
-    if (res.suspect_mismatch_count) extra.push(`另有 ${res.suspect_mismatch_count} 句疑似错位，可在智能精修中核对`);
-    const extraNote = extra.length ? `，${extra.join("，")}` : "";
-    const detail = res.matched_count !== undefined ? `：配对 ${res.matched_count} 组，单独保留 ${res.unmatched_secondary || 0} 句${extraNote}` : "";
+    const detail = mergeDetails(res);
     toast(`合并完成，共 ${res.count} 句${detail}`, { type: "success", action: undoAction() });
   });
 }
@@ -141,12 +154,7 @@ async function loadTrack(subIndex, action, btn) {
         sourcePath: res.file_path || "",
       });
       closeModal("modalImport");
-      const extra = [];
-      if (res.detected_offset_ms) extra.push(`已自动补偿时间偏移 ${(res.detected_offset_ms / 1000).toFixed(2)}s`);
-      if (res.repaired_mismatch_count) extra.push(`自动纠偏 ${res.repaired_mismatch_count} 处错位`);
-      if (res.suspect_mismatch_count) extra.push(`另有 ${res.suspect_mismatch_count} 句疑似错位，可在智能精修中核对`);
-      const extraNote = extra.length ? `，${extra.join("，")}` : "";
-      const detail = res.matched_count !== undefined ? `：配对 ${res.matched_count} 组，单独保留 ${res.unmatched_secondary || 0} 句${extraNote}` : "";
+      const detail = mergeDetails(res);
       toast(`已合入 ${res.track_label || "内嵌轨道"}，共 ${res.count} 句${detail}`, { type: "success", action: undoAction() });
       return;
     }

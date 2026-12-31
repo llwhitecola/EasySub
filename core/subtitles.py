@@ -13,6 +13,7 @@ import re
 from collections import Counter
 from pathlib import Path
 from typing import Any
+from core.subtitle_timing import fit_dialogue_clock
 from core.lyrics_fx import (
     VALID_ANIM_IDS,
     build_ass_anim_tag,
@@ -1120,23 +1121,32 @@ def _collapse_ass_duplicate_events(
 ) -> list[dict[str, Any]]:
     """
     Collapse multi-layer shadow/glow clones and frame-by-frame (e.g. 24/60fps) animation slices
-    in ASS files that share identical (pos_is_top, zh, en) and overlap or touch within <= max_gap_ms.
+    in ASS files that share identical (pos, zh, en). Overlapping clones always merge; touching
+    slices within `max_gap_ms` merge only when at least one slice is frame-length (<= 180ms),
+    preserving consecutive repeated spoken cues like 'Twinsies.' / '好' / '怎么了' separated by 20ms.
     """
     if len(events) < 2:
         return events
 
-    groups: dict[tuple[bool, str, str], list[dict[str, Any]]] = {}
+    groups: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
     for ev in events:
-        key = (ev.get("pos") or "bottom", ev.get("zh", ""), ev.get("en", ""))
+        key = (str(ev.get("pos") or "bottom"), ev.get("zh", ""), ev.get("en", ""))
         groups.setdefault(key, []).append(ev)
 
     collapsed: list[dict[str, Any]] = []
     for grp in groups.values():
         grp.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
         cur = dict(grp[0])
+        cur_frame_anim = (int(cur["end_ms"]) - int(cur["start_ms"])) <= 180
         for nxt in grp[1:]:
-            if int(nxt["start_ms"]) <= int(cur["end_ms"]) + max_gap_ms:
-                cur["end_ms"] = max(int(cur["end_ms"]), int(nxt["end_ms"]))
+            nxt_s, nxt_e = int(nxt["start_ms"]), int(nxt["end_ms"])
+            cur_e = int(cur["end_ms"])
+            overlaps = nxt_s < cur_e
+            nxt_frame_anim = (nxt_e - nxt_s) <= 180
+            if overlaps or (nxt_s <= cur_e + max_gap_ms and (cur_frame_anim or nxt_frame_anim)):
+                cur["end_ms"] = max(cur_e, nxt_e)
+                if nxt_frame_anim:
+                    cur_frame_anim = True
                 if nxt.get("lyric"):
                     cur["lyric"] = True
                 if nxt.get("credit"):
@@ -1144,6 +1154,7 @@ def _collapse_ass_duplicate_events(
             else:
                 collapsed.append(cur)
                 cur = dict(nxt)
+                cur_frame_anim = nxt_frame_anim
         collapsed.append(cur)
 
     collapsed.sort(key=lambda x: (x["start_ms"], x["end_ms"]))
@@ -1924,8 +1935,11 @@ def _score_pair_slice(
             return 0
 
     # Never pair a standalone parenthesized Chinese scene/location card like '(警监办公室 杰西卡·科尔特斯)'
-    # with normal spoken English dialogue.
+    # with normal spoken English dialogue or promoted cross-plane lyrics.
+    has_cross_lyric = any(x.get("_cross_lyric") for x in cn_slice) or any(x.get("_cross_lyric") for x in en_slice)
     if len(cn_slice) == 1 and _is_zh_scene_note(cn_slice[0].get("zh", "")):
+        if has_cross_lyric:
+            return 0
         en_joined = " ".join((x.get("en") or "").strip() for x in en_slice).strip()
         if _is_en_spoken_dialogue_not_note(en_joined):
             return 0
@@ -1972,10 +1986,17 @@ def _score_pair_slice(
         b_s, b_e = int(big["start_ms"]), int(big["end_ms"])
 
         # 0) Never stitch ♪/♫ background music cues together with non-music spoken dialogue cues!
+        # Cross-plane lyrics (where one track has top_right ♪ and the other has bottom lyric text
+        # without ♪) may only group together with other cross-plane lyrics, never mixed with spoken cues.
+        sub_cross = [bool(s.get("_cross_lyric")) for s in subs]
+        big_cross = bool(big.get("_cross_lyric"))
+        if any(sub_cross) and not all(sub_cross):
+            return 0
         sub_music = [bool(s.get("lyric") or re.search(r"[♪♫♬]", f"{s.get('zh', '')} {s.get('en', '')}")) for s in subs]
         big_music = bool(big.get("lyric") or re.search(r"[♪♫♬]", f"{big.get('zh', '')} {big.get('en', '')}"))
-        if any(sub_music) and (not all(sub_music) or not big_music):
-            return 0
+        if not (all(sub_cross) or big_cross):
+            if any(sub_music) and (not all(sub_music) or not big_music):
+                return 0
 
         # 1) Consecutive fragments must be temporally close
         for r in range(len(subs) - 1):
@@ -2022,14 +2043,18 @@ def _score_pair_slice(
     if ("♪" in zh_txt or "♫" in zh_txt) and ("♪" in en_txt or "♫" in en_txt):
         base += 1_200
 
-    zh_nums = set(re.findall(r"\d+", zh_txt))
-    en_nums = set(re.findall(r"\d+", en_txt))
-    if zh_nums and (zh_nums & en_nums):
-        base += 1_200
-
-    if align_mode == "time":
+    if align_mode != "time":
+        zh_nums = set(re.findall(r"\d+", zh_txt))
+        en_nums = set(re.findall(r"\d+", en_txt))
+        if zh_nums and (zh_nums & en_nums):
+            base += 1_200
+    else:
         sem_delta, _ = _fast_bilingual_semantic_score(zh_txt, en_txt)
         base += sem_delta
+        # Slight tie-breaker favoring same-plane spoken pairing over cross-plane lyric stealing
+        # when both have identical timing & zero semantic preference.
+        if has_cross_lyric and sem_delta <= 0:
+            base -= 450
 
     return max(1, base) if base > 0 else 0
 
@@ -2076,6 +2101,7 @@ _FAST_EN_ZH_LEXICON: dict[str, tuple[str, ...]] = {
     "hear": ("听",),
     "know": ("知道", "认识", "了解", "懂"),
     "think": ("觉得", "想", "认为", "以为"),
+    "thought": ("想", "以为", "觉得", "认为"),
     "want": ("想", "要"),
     "need": ("需要", "得", "必须"),
     "love": ("爱", "喜欢"),
@@ -2152,7 +2178,8 @@ _FAST_EN_ZH_LEXICON: dict[str, tuple[str, ...]] = {
     "great": ("太好了", "棒", "不错", "好", "很"),
     "awesome": ("棒", "厉害", "太好了"),
     "wonderful": ("精彩", "太棒", "美好", "太好了"),
-    "amazing": ("厉害", "太棒", "惊人", "了不起"),
+    "amazing": ("厉害", "太棒", "惊人", "了不起", "太好了"),
+    "perfect": ("完美", "太好了", "正好", "极好"),
     "nice": ("不错", "好", "高兴"),
     "good": ("好", "不错"),
     "bad": ("坏", "糟", "不好"),
@@ -2216,34 +2243,413 @@ _FAST_EN_ZH_LEXICON: dict[str, tuple[str, ...]] = {
     "people": ("人",),
     "kid": ("孩子", "小孩"),
     "kids": ("孩子", "小孩"),
+    "water": ("水",),
+    "mr": ("先生",),
+    "mrs": ("太太", "夫人", "女士"),
+    "ms": ("女士", "小姐"),
+    "sir": ("先生", "长官"),
+    "ma'am": ("女士", "夫人"),
+    "fire": ("火", "开火", "解雇"),
+    "flame": ("火", "火焰"),
+    "burn": ("烧", "烫"),
+    "drug": ("毒", "药"),
+    "meth": ("冰毒",),
+    "birth": ("避孕", "生", "出生"),
+    "control": ("控制", "避孕"),
+    "smart": ("聪明", "机灵"),
+    "sore": ("疼", "痛", "酸痛"),
+    "hurt": ("疼", "痛", "伤"),
+    "pain": ("痛", "疼"),
+    "worth": ("值", "值得"),
+    "drink": ("喝", "酒", "饮料"),
+    "eat": ("吃",),
+    "food": ("食物", "吃", "菜"),
+    "dish": ("菜", "盘"),
+    "cook": ("做", "煮", "厨"),
+    "steak": ("牛排",),
+    "choke": ("噎", "掐"),
+    "choking": ("噎", "掐"),
+    "die": ("死",),
+    "dead": ("死",),
+    "kill": ("杀", "弄死"),
+    "gun": ("枪",),
+    "shoot": ("开枪", "射"),
+    "police": ("警察", "警"),
+    "cop": ("警察",),
+    "president": ("总统",),
+    "bomb": ("炸弹",),
+    "minute": ("分钟", "分"),
+    "hour": ("小时", "点"),
+    "second": ("秒", "第二"),
+    "day": ("天", "日"),
+    "week": ("周", "星期"),
+    "month": ("月",),
+    "year": ("年", "岁"),
+    "dollar": ("美元", "块", "钱"),
+    "credit": ("信用",),
+    "card": ("卡",),
+    "laundry": ("洗", "洗衣"),
+    "wash": ("洗",),
+    "excuse": ("借过", "不好意思", "借口"),
+    "move": ("动", "挪", "搬", "进展"),
+    "fast": ("快",),
+    "quick": ("快",),
+    "slow": ("慢",),
+    "big": ("大",),
+    "small": ("小",),
+    "little": ("小", "一点", "简单"),
+    "new": ("新",),
+    "old": ("老", "旧"),
+    "open": ("开", "打开"),
+    "close": ("关", "近"),
+    "touch": ("碰", "摸"),
+    "start": ("开始",),
+    "run": ("跑",),
+    "walk": ("走",),
+    "sit": ("坐",),
+    "stand": ("站",),
+    "sleep": ("睡",),
+    "wake": ("醒",),
+    "cry": ("哭",),
+    "laugh": ("笑",),
+    "smile": ("笑",),
+    "sing": ("唱",),
+    "enough": ("够",),
+    "more": ("多", "更"),
+    "less": ("少",),
+    "always": ("总", "一直"),
+    "still": ("还", "依然"),
+    "already": ("已经",),
+    "soon": ("很快", "迟早", "马上"),
+    "eventually": ("迟早", "最终"),
+    "maybe": ("也许", "可能", "大概"),
+    "perhaps": ("也许", "可能"),
+    "probably": ("大概", "可能"),
+    "definitely": ("绝对", "一定", "肯定"),
+    "absolutely": ("绝对", "当然", "肯定"),
+    "actually": ("其实", "实际上", "真的"),
+    "course": ("当然", "应该"),
+    "problem": ("问题",),
+    "question": ("问题", "问"),
+    "answer": ("回答", "答案"),
+    "idea": ("主意", "想法"),
+    "plan": ("计划", "打算", "规划"),
+    "deal": ("交易", "成交", "事"),
+    "bet": ("赌", "打赌", "肯定"),
+    "try": ("试",),
+    "find": ("找", "发现"),
+    "found": ("找", "发现"),
+    "lost": ("丢", "输", "迷路"),
+    "keep": ("留", "保", "继续"),
+    "give": ("给", "送"),
+    "gave": ("给", "送"),
+    "take": ("拿", "带", "花"),
+    "took": ("拿", "带"),
+    "bring": ("带",),
+    "brought": ("带",),
+    "buy": ("买",),
+    "bought": ("买",),
+    "pay": ("付", "买单"),
+    "paid": ("付",),
+    "cost": ("花", "要", "代价"),
+    "meet": ("见", "认识", "会面"),
+    "met": ("见", "认识"),
+    "ask": ("问", "请"),
+    "feel": ("觉得", "感觉"),
+    "felt": ("觉得", "感觉"),
+    "mean": ("意思", "意思是"),
+    "meant": ("意思",),
+    "understand": ("明白", "懂", "理解"),
+    "understood": ("明白", "懂", "理解"),
+    "get": ("懂", "明白", "拿", "到", "搞"),
+    "got": ("懂", "明白", "拿", "到", "有"),
+    "chat": ("聊",),
+    "chatted": ("聊",),
+    "tour": ("参观",),
+    "follow": ("跟", "来"),
+    "beautiful": ("美", "漂亮", "好"),
+    "beaut": ("美", "漂亮"),
+    "pretty": ("漂亮", "挺", "美"),
+    "sweet": ("善良", "甜", "贴心"),
+    "wrong": ("错", "不对"),
+    "different": ("不一样", "不同"),
+    "same": ("同一", "一样", "同"),
+    "together": ("一起",),
+    "alone": ("独自", "一个人", "单独"),
+    "everyone": ("大家", "所有人", "每个人"),
+    "everybody": ("大家", "所有人", "各位"),
+    "nobody": ("没人", "没有人"),
+    "someone": ("有人",),
+    "somebody": ("有人",),
+    "everything": ("一切", "所有"),
+    "anything": ("任何", "什么"),
+    "something": ("东西", "事", "什么"),
+    "ridiculous": ("荒唐", "离谱", "可笑"),
+    "frustrating": ("崩溃", "抓狂", "郁闷"),
+    "impressive": ("厉害", "了不起"),
+    "luck": ("运气", "找到", "幸运"),
+    "lucky": ("幸运", "运气"),
+    "seriously": ("认真", "真的", "严肃"),
+    "crazy": ("疯", "离谱", "巧", "夸张", "不可思议"),
+    "seen": ("见", "看"),
+    "saw": ("见", "看"),
+    "went": ("去", "走"),
+    "came": ("来",),
+    "made": ("做", "弄", "让"),
+    "make": ("做", "弄", "让"),
+    "did": ("做", "了"),
+    "done": ("完", "好了", "够"),
+    "sure": ("当然", "好", "确定", "行", "肯定", "没问题"),
     "i": ("我",),
     "i'm": ("我",),
+    "i'll": ("我",),
+    "i've": ("我",),
+    "i'd": ("我",),
     "my": ("我",),
     "me": ("我",),
     "you": ("你", "您"),
     "you're": ("你", "您"),
+    "you'll": ("你", "您"),
+    "you've": ("你", "您"),
     "your": ("你", "您"),
     "we": ("我们", "咱们"),
     "we're": ("我们", "咱们"),
+    "we'll": ("我们", "咱们"),
+    "we've": ("我们", "咱们"),
+    "our": ("我们", "咱们"),
     "he": ("他",),
     "he's": ("他",),
     "she": ("她",),
     "she's": ("她",),
     "they": ("他们", "她们", "它们"),
     "they're": ("他们", "她们"),
+    "don't": ("不", "别", "没"),
+    "doesn't": ("不", "没"),
+    "didn't": ("没", "没有", "不"),
+    "can't": ("不能", "无法", "不", "没法"),
+    "won't": ("不会", "不"),
+    "isn't": ("不是", "不"),
+    "aren't": ("不是", "不"),
+    "wasn't": ("没", "不是"),
+    "weren't": ("没", "不是"),
 }
 
+_EN_NUM_WORDS: dict[str, int] = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+    "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14, "fifteen": 15,
+    "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19,
+    "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
+    "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90,
+}
+_EN_SCALE_WORDS: dict[str, int] = {
+    "hundred": 100, "thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000,
+}
+_ZH_DIGIT_MAP: dict[str, int] = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_ZH_UNIT_MAP: dict[str, int] = {"十": 10, "百": 100, "千": 1_000, "万": 10_000, "亿": 100_000_000}
+_ZH_IDIOM_NUM_RE = re.compile(
+    r"(?<![零〇一二两三四五六七八九十百千万亿])"
+    r"(?:一下|一起|一直|一样|一定|一点|一般|一切|一些|一边|一会儿?|万一|千万|十分(?!钟)|非常|不一|唯一)"
+)
+_ARABIC_WITH_SCALE_RE = re.compile(
+    r"(?<![A-Za-z0-9])(\d+(?:\.\d+)?)\s*(万亿|亿|万|千|百|billion|million|thousand|hundred|k\b)?",
+    re.IGNORECASE,
+)
+_EN_UNITS = "|".join(w for w, v in _EN_NUM_WORDS.items() if 0 < v < 10)
+_EN_TEENS = "|".join(w for w, v in _EN_NUM_WORDS.items() if v < 20)
+_EN_TENS = "|".join(w for w, v in _EN_NUM_WORDS.items() if v >= 20)
+_EN_TWO_DIGITS = rf"(?:(?:{_EN_TENS})(?:\s+(?:{_EN_UNITS}))?|{_EN_TEENS})"
+_EN_HUNDREDS = rf"(?:a|{_EN_TWO_DIGITS})\s+hundred(?:\s+(?:and\s+)?{_EN_TWO_DIGITS})?"
+_EN_WORD_NUM_RE = re.compile(
+    rf"\b(?P<base>{_EN_HUNDREDS}|{_EN_TWO_DIGITS}|(?:half\s+)?a(?=\s+(?:thousand|million|billion)))"
+    r"(?:(?P<half_before>\s+and\s+a\s+half)?\s+(?P<scale>thousand|million|billion)"
+    r"(?P<half_after>\s+and\s+a\s+half)?)?\b"
+)
+_ZH_NUM_SEQ_RE = re.compile(r"[零〇一二两三四五六七八九十百千万亿]+")
+
+
+def _parse_zh_numeral(seq: str) -> int | None:
+    if not seq or all(c in "零〇" for c in seq):
+        return 0 if seq else None
+    # Years and codes are often read digit by digit, e.g. 二〇二六.
+    if 3 <= len(seq) <= 16 and all(c in _ZH_DIGIT_MAP for c in seq):
+        return int("".join(str(_ZH_DIGIT_MAP[c]) for c in seq))
+    total = 0
+    section = 0
+    cur = 0
+    for ch in seq:
+        if ch in _ZH_DIGIT_MAP:
+            cur = _ZH_DIGIT_MAP[ch]
+        elif ch in ("十", "百", "千"):
+            unit = _ZH_UNIT_MAP[ch]
+            if cur == 0:
+                cur = 1 if ch == "十" else 0
+            section += cur * unit
+            cur = 0
+        elif ch in ("万", "亿"):
+            unit = _ZH_UNIT_MAP[ch]
+            section += cur
+            if section == 0:
+                section = 1
+            total += section * unit
+            section = 0
+            cur = 0
+    val = total + section + cur
+    return val if val > 0 else None
+
+
+_ZH_NUM_CHARS = frozenset("零〇一二两三四五六七八九十百千万亿")
+
+
+def _extract_normalized_numbers(text: str, *, include_small: bool = False) -> set[int]:
+    """
+    Extract normalized integer quantities from Chinese or English text, unifying:
+      - Arabic digits with commas & scales ('1,200' -> 1200, '1600万' & '$16 million' -> 16000000)
+      - Spelled-out English number words ('ten' -> 10, 'twenty-five' -> 25, 'two million' -> 2000000)
+      - Chinese numerals ('十' -> 10, '二十' -> 20, '七' -> 7) excluding idioms like '一下'/'一起'/'万一'
+    """
+    if not text:
+        return set()
+    nums: set[int] = set()
+    min_val = 2 if include_small else 10
+
+    has_digit = any("0" <= c <= "9" for c in text)
+    if has_digit:
+        cleaned = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text) if "," in text else text
+        scale_mult = {
+            "百": 100, "千": 1_000, "万": 10_000, "亿": 100_000_000, "万亿": 1_000_000_000_000,
+            "hundred": 100, "thousand": 1_000, "million": 1_000_000, "billion": 1_000_000_000, "k": 1_000,
+        }
+        for m in _ARABIC_WITH_SCALE_RE.finditer(cleaned):
+            raw_num, unit = m.group(1), (m.group(2) or "").strip().lower()
+            try:
+                fval = float(raw_num)
+            except ValueError:
+                continue
+            mult = scale_mult.get(unit, 1)
+            if not math.isfinite(fval * mult):
+                continue
+            val = int(round(fval * mult))
+            if val >= min_val:
+                nums.add(val)
+
+    has_latin = any("A" <= c <= "Z" or "a" <= c <= "z" for c in text)
+    if has_latin:
+        for m in _EN_WORD_NUM_RE.finditer(text.lower().replace("-", " ")):
+            val = 0
+            for tok in m["base"].split():
+                if tok in _EN_NUM_WORDS:
+                    val += _EN_NUM_WORDS[tok]
+                elif tok == "hundred":
+                    val = max(1, val) * 100
+            if m["scale"]:
+                scale = _EN_SCALE_WORDS[m["scale"]]
+                val = scale // 2 if m["base"].startswith("half") else max(1, val) * scale
+                if m["half_before"] or m["half_after"]:
+                    val += scale // 2
+            if val >= min_val:
+                nums.add(val)
+
+    if any(c in _ZH_NUM_CHARS for c in text):
+        # Units already consumed by an Arabic quantity are not extra numbers.
+        remainder = _ARABIC_WITH_SCALE_RE.sub(" ", cleaned) if has_digit else text
+        no_idioms = _ZH_IDIOM_NUM_RE.sub(" ", remainder)
+        for m in _ZH_NUM_SEQ_RE.finditer(no_idioms):
+            seq = m.group(0)
+            if seq == "一":
+                continue
+            val = _parse_zh_numeral(seq)
+            if val is not None and val >= min_val:
+                nums.add(val)
+
+    return nums
+
+
+_SPOKEN_SCALE_RATIOS = frozenset({100, 1_000, 10_000, 1_000_000, 100_000_000, 1_000_000_000})
+
+
+def _numbers_compatible(zh_nums: set[int], en_nums: set[int]) -> bool:
+    """Return True if two non-empty normalized number sets agree (exact or spoken scale shorthand)."""
+    if zh_nums & en_nums:
+        return True
+    for zn in zh_nums:
+        for en in en_nums:
+            hi, lo = (zn, en) if zn >= en else (en, zn)
+            if lo > 0 and hi % lo == 0:
+                q = hi // lo
+                # Spoken shorthand: 'stay at 12' <-> '付1200', 'Maybe 400' <-> '也许四千亿'
+                if q in _SPOKEN_SCALE_RATIOS:
+                    if q != 100 or (11 <= lo <= 99):
+                        return True
+    return False
+
+
+def _lookup_en_lexicon(word: str) -> tuple[str, ...] | None:
+    """Look up `word` in `_FAST_EN_ZH_LEXICON` with lightweight English morphological stemming."""
+    kws = _FAST_EN_ZH_LEXICON.get(word)
+    if kws is not None or len(word) <= 3:
+        return kws
+    if word.endswith("ies") and len(word) > 4:
+        kws = _FAST_EN_ZH_LEXICON.get(word[:-3] + "y")
+        if kws is not None:
+            return kws
+    if word.endswith("iest") and len(word) > 5:
+        kws = _FAST_EN_ZH_LEXICON.get(word[:-4] + "y")
+        if kws is not None:
+            return kws
+    if word.endswith("ing") and len(word) > 5:
+        for cand in (word[:-3], word[:-3] + "e", word[:-4] if word[-4] == word[-5] else ""):
+            if cand and cand in _FAST_EN_ZH_LEXICON:
+                return _FAST_EN_ZH_LEXICON[cand]
+    if word.endswith("ed") and len(word) > 4:
+        for cand in (word[:-2], word[:-1], word[:-3] if len(word) > 4 and word[-3] == word[-4] else ""):
+            if cand and cand in _FAST_EN_ZH_LEXICON:
+                return _FAST_EN_ZH_LEXICON[cand]
+    if word.endswith("est") and len(word) > 5:
+        for cand in (word[:-3], word[:-2]):
+            if cand in _FAST_EN_ZH_LEXICON:
+                return _FAST_EN_ZH_LEXICON[cand]
+    if word.endswith("es") and len(word) > 4:
+        kws = _FAST_EN_ZH_LEXICON.get(word[:-2])
+        if kws is not None:
+            return kws
+    if word.endswith("s") and not word.endswith("ss"):
+        kws = _FAST_EN_ZH_LEXICON.get(word[:-1])
+        if kws is not None:
+            return kws
+    return None
+
+
 _EN_WORD_RE = re.compile(r"[a-z]+(?:['-][a-z]+)*")
-_SHORT_AFFIRM_EN_WORDS = frozenset({
+_BARE_AFFIRM_EN_WORDS = frozenset({
     "yeah", "yes", "yep", "ok", "okay", "right", "sure", "alright",
-    "uh-huh", "mm-hmm", "cool", "fine", "great", "good", "exact", "exactly",
+    "uh-huh", "mm-hmm", "of", "course",
 })
+_EVAL_POSITIVE_EN_WORDS = frozenset({
+    "cool", "fine", "great", "good", "exact", "exactly",
+    "definitely", "absolutely", "amazing", "wonderful", "awesome",
+    "perfect", "fantastic", "brilliant", "incredible", "lovely",
+    "terrific", "certainly", "totally", "indeed", "agreed", "deal", "glad",
+})
+_SHORT_AFFIRM_EN_WORDS = _BARE_AFFIRM_EN_WORDS | _EVAL_POSITIVE_EN_WORDS
 _SHORT_NEG_EN_WORDS = frozenset({"no", "nope", "nah", "never"})
 _SHORT_QUERY_EN_WORDS = frozenset({"what", "huh", "why", "how", "who", "where", "when", "really"})
-_SHORT_FILLER_EN_WORDS = frozenset({"oh", "ah", "uh", "um", "well", "so", "hey", "hi", "hmm", "mm", "aw", "ew", "whoa", "wow", "man", "all"})
-_SHORT_AFFIRM_ZH_RE = re.compile(r"^(?:对|是的|是啊|嗯|好|好的|好吧|行|行吧|可以|没错|当然|没问题|确实|真的|耶|好嘞|好啊|嗯嗯|是的呀)+$")
+_SHORT_GREET_EN_WORDS = frozenset({"hi", "hey", "hello"})
+_SHORT_THANKS_EN_WORDS = frozenset({"thanks", "thank", "you"})
+_SHORT_FILLER_EN_WORDS = frozenset({"oh", "ah", "uh", "um", "well", "so", "hey", "hi", "hmm", "mm", "aw", "ew", "whoa", "wow", "man", "all", "ooh"})
+_BARE_AFFIRM_ZH_RE = re.compile(
+    r"^(?:对|是的|是啊|嗯|好|好的|好吧|行|行吧|可以|没错|当然|确实|耶|好嘞|好啊|嗯嗯|是的呀|愿意)+$"
+)
+_SHORT_AFFIRM_ZH_RE = re.compile(
+    r"^(?:对|是的|是啊|嗯|好|好的|好了|好吧|行|行了|行吧|可以|可以的|没错|当然|没问题|没事|确实|真的|耶|好嘞|好啊|嗯嗯|是的呀|够了|绝对|肯定|应该的|太好了|没关系|明白|懂了|知道了|愿意)+$"
+)
 _SHORT_NEG_ZH_RE = re.compile(r"^(?:不|不是|不行|没有|没|别|才不|不要|算了|不对|不是的)+$")
 _SHORT_QUERY_ZH_RE = re.compile(r"^(?:什么|啥|为什么|怎么|干嘛|哪|谁|真的吗|吗|什么意思|怎么了|真的|凭什么|什么叫.*)$")
+_SHORT_GREET_ZH_RE = re.compile(r"^(?:嗨|嘿|喂|你好|哈喽|早|早上好)+$")
+_SHORT_THANKS_ZH_RE = re.compile(r"^(?:谢|谢谢|谢谢你|多谢|感谢|非常感谢)+$")
 
 
 def _fast_bilingual_semantic_score(
@@ -2270,31 +2676,120 @@ def _fast_bilingual_semantic_score(
     if zh_len == 0 or en_w == 0:
         return 0, False
 
+    # Effective lengths discount stutters & repeated refrains on BOTH sides
+    # (e.g. 'Blow it up.' x4, 'no, no, no, no', '上帝保佑 上帝保佑')
+    zh_unique_c = len(set(zh_core))
+    zh_eff_len = min(zh_len, zh_unique_c + max(0, (zh_len - zh_unique_c) // 3))
+    en_unique_w = len(set(en_tokens))
+    en_eff_w = min(en_w, en_unique_w + max(0, (en_w - en_unique_w) // 3))
+    has_digits = bool(re.search(r"\d", en_s))
+
     score = 0
     severe = False
 
-    # 1) Information-density / length balance
-    if (zh_len >= 12 and en_w <= 2) or (en_w >= 10 and zh_len <= 2) or (zh_len >= 16 and en_w <= 3) or (en_w >= 13 and zh_len <= 3):
-        score -= 3800
-        severe = True
-    elif (zh_len >= 8 and en_w == 1) or (en_w >= 8 and zh_len <= 2):
-        score -= 2400
-        severe = True
+    # 1) Fast lexical anchor overlap (computed early so confirmed semantic hits guard length heuristics)
+    lex_hits = 0
+    seen_en: set[str] = set()
+    for w in en_tokens:
+        if w in seen_en:
+            continue
+        seen_en.add(w)
+        kws = _lookup_en_lexicon(w)
+        if kws and any(kw in zh_s for kw in kws):
+            lex_hits += 1
+    if lex_hits:
+        score += min(3800, lex_hits * 950)
 
-    # 2) Short-utterance polarity check (catches 'Yeah.' <-> '什么？', 'What?' <-> '对', '你才是骗子' <-> 'Yeah.')
+    # Shared Latin acronyms / proper tokens (e.g. 'VIP', 'FBI', 'DNA', 'GBU')
+    zh_acronyms = {w.lower() for w in re.findall(r"[A-Za-z]{2,}", zh_s)}
+    if zh_acronyms:
+        en_acronyms = {w.lower() for w in re.findall(r"[A-Za-z]{2,}", en_s)}
+        if zh_acronyms & en_acronyms:
+            score += 1600
+            lex_hits += 1
+
+    # 2) Information-density / length balance (using repetition-discounted lengths)
+    if (
+        (zh_eff_len >= 12 and en_eff_w <= 2)
+        or (en_eff_w >= 10 and zh_eff_len <= 2)
+        or (zh_eff_len >= 16 and en_eff_w <= 3)
+        or (en_eff_w >= 13 and zh_eff_len <= 3)
+    ):
+        if lex_hits == 0:
+            score -= 3800
+            severe = True
+        else:
+            score -= 1400
+    elif (zh_eff_len >= 8 and en_eff_w == 1) or (en_eff_w >= 8 and zh_eff_len <= 2):
+        if lex_hits == 0:
+            score -= 2400
+            severe = True
+        else:
+            score -= 900
+
+    # 3) Short-utterance polarity check (catches 'Yeah.' <-> '什么？', 'What?' <-> '对',
+    # '你才是骗子' <-> 'Yeah.', '我不知道还能丢在哪儿' <-> 'Yeah, yeah, yeah. Of course.')
     en_content = [w for w in en_tokens if w not in _SHORT_FILLER_EN_WORDS]
+    en_content_uniq = set(en_content)
     en_q = en_s.rstrip("\"'”’)]}").endswith("?")
-    zh_q = zh_s.rstrip("\"'”’)]}").endswith(("?", "？")) or bool(_SHORT_QUERY_ZH_RE.match(zh_core))
+    zh_q = zh_s.rstrip("\"'”’)]}").endswith(("?", "？")) or (
+        (zh_core != "真的" or "really" in en_content_uniq) and bool(_SHORT_QUERY_ZH_RE.match(zh_core))
+    )
 
-    en_is_short_affirm = (en_w <= 3 and bool(en_content) and all(w in _SHORT_AFFIRM_EN_WORDS for w in en_content) and not en_q)
-    en_is_short_neg = (en_w <= 3 and bool(en_content) and all(w in _SHORT_NEG_EN_WORDS for w in en_content) and not en_q)
-    en_is_short_query = (en_w <= 3 and (en_q or (bool(en_content) and all(w in _SHORT_QUERY_EN_WORDS for w in en_content))) and any(w in _SHORT_QUERY_EN_WORDS for w in en_tokens))
+    en_is_short_affirm = (
+        not has_digits
+        and en_eff_w <= 4
+        and bool(en_content_uniq)
+        and en_content_uniq.issubset(_SHORT_AFFIRM_EN_WORDS)
+        and en_content_uniq != {"of"}
+        and not en_q
+    )
+    en_is_bare_affirm = (
+        en_is_short_affirm
+        and en_content_uniq.issubset(_BARE_AFFIRM_EN_WORDS)
+    )
+    en_is_short_neg = (
+        not has_digits
+        and en_eff_w <= 3
+        and bool(en_content_uniq)
+        and en_content_uniq.issubset(_SHORT_NEG_EN_WORDS)
+        and not en_q
+    )
+    en_is_short_query = (
+        not has_digits
+        and en_eff_w <= 3
+        and (en_q or (bool(en_content_uniq) and en_content_uniq.issubset(_SHORT_QUERY_EN_WORDS)))
+        and any(w in _SHORT_QUERY_EN_WORDS for w in en_tokens)
+    )
+    en_is_short_greet = (
+        not has_digits
+        and en_eff_w <= 2
+        and bool(en_tokens)
+        and set(en_tokens).issubset(_SHORT_GREET_EN_WORDS | {"uh", "um", "oh"})
+        and any(w in _SHORT_GREET_EN_WORDS for w in en_tokens)
+    )
+    en_is_short_thanks = (
+        not has_digits
+        and en_eff_w <= 3
+        and bool(en_content_uniq)
+        and en_content_uniq.issubset(_SHORT_THANKS_EN_WORDS | {"so", "much", "very", "okay", "ok"})
+        and any(w in ("thanks", "thank") for w in en_tokens)
+    )
 
     zh_is_short_affirm = bool(_SHORT_AFFIRM_ZH_RE.match(zh_core)) and not zh_q
+    zh_is_bare_affirm = bool(_BARE_AFFIRM_ZH_RE.match(zh_core)) and not zh_q
     zh_is_short_neg = bool(_SHORT_NEG_ZH_RE.match(zh_core)) and not zh_q
-    zh_is_short_query = bool(_SHORT_QUERY_ZH_RE.match(zh_core))
+    zh_is_short_query = zh_q and bool(_SHORT_QUERY_ZH_RE.match(zh_core))
+    zh_is_short_greet = bool(_SHORT_GREET_ZH_RE.match(zh_core))
+    zh_is_short_thanks = bool(_SHORT_THANKS_ZH_RE.match(zh_core))
 
-    if (en_is_short_affirm and zh_is_short_affirm) or (en_is_short_neg and zh_is_short_neg) or (en_is_short_query and zh_is_short_query):
+    if (
+        (en_is_short_affirm and zh_is_short_affirm)
+        or (en_is_short_neg and zh_is_short_neg)
+        or (en_is_short_query and zh_is_short_query)
+        or (en_is_short_greet and zh_is_short_greet)
+        or (en_is_short_thanks and zh_is_short_thanks)
+    ):
         score += 2600
     elif (en_is_short_affirm and (zh_is_short_query or zh_q)) or (en_is_short_query and zh_is_short_affirm):
         score -= 4500
@@ -2302,43 +2797,56 @@ def _fast_bilingual_semantic_score(
     elif (en_is_short_affirm and zh_is_short_neg) or (en_is_short_neg and zh_is_short_affirm):
         score -= 3400
         severe = True
-    elif en_is_short_affirm and zh_len >= 5 and not zh_is_short_affirm:
+    elif en_is_bare_affirm and zh_eff_len >= 5 and not zh_is_short_affirm and lex_hits == 0:
         score -= 3200
         severe = True
-    elif zh_is_short_affirm and en_w >= 4 and not en_is_short_affirm and not any(w in _SHORT_AFFIRM_EN_WORDS for w in en_tokens):
+    elif en_is_bare_affirm and 3 <= zh_eff_len <= 4 and not zh_is_short_affirm and lex_hits == 0:
+        score -= 1800
+    elif (
+        zh_is_bare_affirm
+        and en_eff_w >= 6
+        and not en_is_short_affirm
+        and lex_hits == 0
+        and not any(w in _SHORT_AFFIRM_EN_WORDS for w in en_tokens)
+    ):
         score -= 2800
         severe = True
-    elif zh_is_short_query and en_w >= 4 and not en_q and not any(w in _SHORT_QUERY_EN_WORDS for w in en_tokens):
+    elif zh_is_short_query and en_eff_w >= 4 and not en_q and not any(w in _SHORT_QUERY_EN_WORDS for w in en_tokens):
         score -= 3000
         severe = True
+    elif (zh_is_short_thanks and en_eff_w >= 4 and not en_is_short_thanks and lex_hits == 0) or (
+        en_is_short_thanks and zh_eff_len >= 6 and not zh_is_short_thanks and lex_hits == 0
+    ):
+        score -= 2400
+        severe = True
+    elif zh_is_short_greet and en_eff_w >= 4 and not en_is_short_greet and lex_hits == 0:
+        score -= 2200
+        severe = True
 
-    # 3) Fast lexical anchor overlap (O(words) dict lookup)
-    lex_hits = 0
-    seen_en: set[str] = set()
-    for w in en_tokens:
-        if w in seen_en:
-            continue
-        seen_en.add(w)
-        kws = _FAST_EN_ZH_LEXICON.get(w)
-        if kws and any(kw in zh_s for kw in kws):
-            lex_hits += 1
-    if lex_hits:
-        score += min(3800, lex_hits * 950)
+    # A complete one-word translation ("Water?" / "水？") is stronger
+    # evidence than the same keyword buried in a longer sentence.
+    if en_w == 1 and score == 950 and len(en_tokens[0]) >= 3 and not has_digits:
+        if zh_core in (_lookup_en_lexicon(en_tokens[0]) or ()):
+            score += 1300
 
-    # Multi-digit number consistency (e.g. '1942', '400', '1,200' -> '1200')
-    zh_nums = {n for n in re.findall(r"\d+", re.sub(r"(?<=\d),(?=\d{3}\b)", "", zh_s)) if len(n) >= 2}
-    en_nums = {n for n in re.findall(r"\d+", re.sub(r"(?<=\d),(?=\d{3}\b)", "", en_s)) if len(n) >= 2}
+    # 4) Normalized multi-digit number consistency (handles '1600万' <-> '$16 million', '10分钟' <-> 'ten minutes', '1200' <-> '12')
+    zh_nums = _extract_normalized_numbers(zh_s, include_small=False)
+    en_nums = _extract_normalized_numbers(en_s, include_small=False)
     if zh_nums and en_nums:
-        if zh_nums & en_nums:
+        if _numbers_compatible(zh_nums, en_nums):
             score += 2200
         else:
             score -= 2200
             severe = True
-    elif (zh_nums and not en_nums and en_w <= 4) or (en_nums and not zh_nums and zh_len <= 4):
-        score -= 2200
-        severe = True
+    elif (zh_nums and not en_nums and en_eff_w <= 4) or (en_nums and not zh_nums and zh_len <= 4):
+        # Double-check small numbers (e.g. '10' vs spelled word or vice versa already extracted)
+        zh_all = _extract_normalized_numbers(zh_s, include_small=True)
+        en_all = _extract_normalized_numbers(en_s, include_small=True)
+        if not (zh_all and en_all and _numbers_compatible(zh_all, en_all)):
+            score -= 2200
+            severe = True
 
-    # 4) Optional translated Chinese hint similarity (char + bigram overlap)
+    # 5) Optional translated Chinese hint similarity (char + bigram overlap)
     hint = (zh_hint or "").strip()
     if hint:
         hint_cjk = [c for c in CJK_RE.findall(hint) if c not in _CJK_HINT_STOP_CHARS]
@@ -2421,7 +2929,7 @@ def _turns_look_staggered(cn_turns: list[str], en_turns: list[str]) -> bool:
 def _decompose_staggered_dual_turns(
     cn_pool: list[dict[str, Any]],
     en_pool: list[dict[str, Any]],
-    offset_ms: int,
+    time_warp: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """
     Symmetrically decompose staggered or mismatched-turn dual-speaker cues BEFORE DP alignment,
@@ -2436,8 +2944,9 @@ def _decompose_staggered_dual_turns(
     if not any(cn_turns_list) and not any(en_turns_list):
         return cn_pool, en_pool
 
-    cn_starts = [int(c["start_ms"]) + offset_ms for c in cn_pool]
-    cn_ends = [int(c["end_ms"]) + offset_ms for c in cn_pool]
+    mapped_cn = [_warp_cue_times(c, time_warp, to_en_clock=True) for c in cn_pool] if time_warp else cn_pool
+    cn_starts = [int(c["start_ms"]) for c in mapped_cn]
+    cn_ends = [int(c["end_ms"]) for c in mapped_cn]
     en_starts = [int(e["start_ms"]) for e in en_pool]
     en_ends = [int(e["end_ms"]) for e in en_pool]
 
@@ -2453,6 +2962,8 @@ def _decompose_staggered_dual_turns(
         oth_starts = en_starts if is_cn else cn_starts
         oth_ends = en_ends if is_cn else cn_ends
         oth_turns_list = en_turns_list if is_cn else cn_turns_list
+        oth_pool = en_pool if is_cn else cn_pool
+        oth_lang = "en" if is_cn else "zh"
 
         lo = max(0, bisect.bisect_left(oth_starts, s0 - 3000) - 2)
         hi = bisect.bisect_right(oth_starts, e0 + 1500)
@@ -2476,6 +2987,27 @@ def _decompose_staggered_dual_turns(
             return True
         best_j = max(overlaps, key=lambda pair: pair[1])[0]
         oth_turns = oth_turns_list[best_j]
+        if len(oth_turns) == 0:
+            # Isolated 1-vs-1 asymmetric dual-speaker cue (e.g. CN='嗨' vs EN='- You look good... - Hi.'):
+            # Only pre-expand if an immediate neighbor within 1.5s is part of a staggered dual-speaker
+            # chain or semantically matches one of our spilled turns; otherwise preserve `- A - B`
+            # intact so post-merge `split_dual_speaker_and_clean_dashes` resolves it cleanly!
+            for nb in (best_j - 1, best_j + 1):
+                if 0 <= nb < len(oth_pool):
+                    if oth_ends[nb] >= s0 - 1500 and oth_starts[nb] <= e0 + 1500:
+                        if oth_turns_list[nb]:
+                            return True
+                        nb_txt = (oth_pool[nb].get(oth_lang) or "").strip()
+                        if nb_txt:
+                            for t_seg in turns:
+                                sc_nb, bad_nb = (
+                                    _fast_bilingual_semantic_score(t_seg, nb_txt)
+                                    if is_cn
+                                    else _fast_bilingual_semantic_score(nb_txt, t_seg)
+                                )
+                                if not bad_nb and sc_nb >= 1800:
+                                    return True
+            return False
         if len(oth_turns) != len(turns):
             return True
         if is_cn:
@@ -2547,17 +3079,18 @@ def _align_cn_en_monotonic(
                     blocks.append((i, i + 1, j, j + 1, sc11))
                     blocks_by_i[i].append(bid)
 
-            # Multi-cue groups require the first fragment (i, j) itself to overlap >= 100ms
+            # Every fragment must overlap by >= 100 ms. Bound by the last
+            # start before allocating slices and running the text checks.
             if allow_multi and ov >= 100:
                 for k in (2, 3):
-                    if j + k <= n:
+                    if j + k <= n and en_starts[j + k - 1] <= c_e - 100:
                         sc1k = _score_pair_slice(cn_cues[i : i + 1], en_cues[j : j + k], align_mode, tol)
                         if sc1k > 0:
                             bid = len(blocks)
                             blocks.append((i, i + 1, j, j + k, sc1k))
                             blocks_by_i[i].append(bid)
                 for k in (2, 3):
-                    if i + k <= m:
+                    if i + k <= m and cn_starts[i + k - 1] <= e_e - 100:
                         sck1 = _score_pair_slice(cn_cues[i : i + k], en_cues[j : j + 1], align_mode, tol)
                         if sck1 > 0:
                             bid = len(blocks)
@@ -2759,34 +3292,31 @@ def merge_internal_bilingual_lines(
     }
 
 
-def _estimate_global_time_offset_ms(
-    cn_cues: list[dict[str, Any]],
-    en_cues: list[dict[str, Any]],
+def _histogram_offset_peak(
+    cn_sample: list[tuple[int, int]],
+    en_starts: list[int],
+    en_ends: list[int],
     *,
-    max_shift_ms: int = 5000,
-    min_cues: int = 25,
-) -> int:
+    center_ms: int = 0,
+    radius_ms: int = 15_000,
+    bin_ms: int = 50,
+) -> tuple[int, float, float, float, int]:
     """
-    Estimate constant global time offset `delta_ms = en_start - cn_start` between two subtitle
-    tracks via a duration-weighted start-time delta consensus histogram (O(N log N)).
-    Returns 0 unless a clear, statistically overwhelming shift (|delta| >= 350ms) is detected.
+    Fast duration-weighted start-time delta consensus histogram around `center_ms ± radius_ms`.
+    Returns `(refined_delta_ms, peak_score, zero_score, bg_median, inlier_count)`.
     """
-    if len(cn_cues) < min_cues or len(en_cues) < min_cues:
-        return 0
+    if not cn_sample or not en_starts:
+        return 0, 0.0, 0.0, 0.0, 0
 
-    bin_ms = 50
-    half_bins = max_shift_ms // bin_ms
+    half_bins = max(1, radius_ms // bin_ms)
     n_bins = half_bins * 2 + 1
     hist = [0.0] * n_bins
 
-    en_starts = [int(e["start_ms"]) for e in en_cues]
-    en_ends = [int(e["end_ms"]) for e in en_cues]
-
-    for c in cn_cues:
-        c_s = int(c["start_ms"])
-        c_e = int(c["end_ms"])
-        lo = bisect.bisect_left(en_starts, c_s - max_shift_ms)
-        hi = bisect.bisect_right(en_starts, c_s + max_shift_ms)
+    for c_s, c_e in cn_sample:
+        target_lo = c_s + center_ms - radius_ms
+        target_hi = c_s + center_ms + radius_ms
+        lo = bisect.bisect_left(en_starts, target_lo)
+        hi = bisect.bisect_right(en_starts, target_hi)
         best_per_bin: dict[int, float] = {}
         for j in range(lo, hi):
             d_start = en_starts[j] - c_s
@@ -2798,13 +3328,12 @@ def _estimate_global_time_offset_ms(
                 w = 0.6
             else:
                 continue
-            b = int(round(d_start / bin_ms)) + half_bins
+            b = int(round((d_start - center_ms) / bin_ms)) + half_bins
             if 0 <= b < n_bins and w > best_per_bin.get(b, 0.0):
                 best_per_bin[b] = w
         for b, w in best_per_bin.items():
             hist[b] += w
 
-    # Smooth with a ±150ms triangular kernel (7 bins) to absorb normal human spotting jitter
     kernel = (0.2, 0.5, 0.85, 1.0, 0.85, 0.5, 0.2)
     smoothed = [0.0] * n_bins
     for b in range(n_bins):
@@ -2815,23 +3344,20 @@ def _estimate_global_time_offset_ms(
                 acc += hist[nb] * kw
         smoothed[b] = acc
 
-    best_bin = max(range(n_bins), key=lambda idx: smoothed[idx])
+    best_bin = max(range(n_bins), key=lambda idx: (round(smoothed[idx], 4), -abs(idx - half_bins)))
     peak_score = smoothed[best_bin]
-    zero_lo = max(0, half_bins - 4)
-    zero_hi = min(n_bins - 1, half_bins + 4)
-    zero_score = max(smoothed[zero_lo : zero_hi + 1])
+    zero_bin = int(round((0 - center_ms) / bin_ms)) + half_bins
+    if 0 <= zero_bin < n_bins:
+        zero_lo = max(0, zero_bin - 4)
+        zero_hi = min(n_bins - 1, zero_bin + 4)
+        zero_score = max(smoothed[zero_lo : zero_hi + 1])
+    else:
+        zero_score = 0.0
     bg_median = sorted(smoothed)[n_bins // 2]
 
-    approx_delta = (best_bin - half_bins) * bin_ms
-    min_support = max(bg_median * 2.5, min(len(cn_cues), len(en_cues)) * 0.20)
-    if abs(approx_delta) < 350 or peak_score < min_support or peak_score < zero_score * 1.8:
-        return 0
-
-    # Refine to weighted median of raw d_start values within ±250ms of peak
+    approx_delta = center_ms + (best_bin - half_bins) * bin_ms
     deltas: list[int] = []
-    for c in cn_cues:
-        c_s = int(c["start_ms"])
-        c_e = int(c["end_ms"])
+    for c_s, c_e in cn_sample:
         target = c_s + approx_delta
         lo = bisect.bisect_left(en_starts, target - 250)
         hi = bisect.bisect_right(en_starts, target + 250)
@@ -2846,12 +3372,177 @@ def _estimate_global_time_offset_ms(
         if best_d is not None:
             deltas.append(best_d)
 
-    if len(deltas) < max(12, int(min(len(cn_cues), len(en_cues)) * 0.15)):
+    if not deltas:
+        return approx_delta, peak_score, zero_score, bg_median, 0
+    deltas.sort()
+    return deltas[len(deltas) // 2], peak_score, zero_score, bg_median, len(deltas)
+
+
+def _estimate_global_time_offset_ms(
+    cn_cues: list[dict[str, Any]],
+    en_cues: list[dict[str, Any]],
+    *,
+    max_shift_ms: int = 15_000,
+    min_cues: int = 25,
+) -> int:
+    """
+    Estimate constant global time offset `delta_ms = en_start - cn_start` between two subtitle
+    tracks via a duration-weighted start-time delta consensus histogram (O(N log N)).
+    Returns 0 unless a clear, statistically overwhelming shift (|delta| >= 350ms) is detected.
+    """
+    if len(cn_cues) < min_cues or len(en_cues) < min_cues:
         return 0
 
-    deltas.sort()
-    refined = deltas[len(deltas) // 2]
-    return refined if abs(refined) >= 350 else 0
+    step = max(1, len(cn_cues) // 320)
+    cn_sample = [(int(c["start_ms"]), int(c["end_ms"])) for c in cn_cues[::step]]
+    en_starts = [int(e["start_ms"]) for e in en_cues]
+    en_ends = [int(e["end_ms"]) for e in en_cues]
+    n_ref = min(len(cn_sample), len(en_cues))
+
+    refined, peak_score, zero_score, bg_median, inliers = _histogram_offset_peak(
+        cn_sample, en_starts, en_ends, center_ms=0, radius_ms=max_shift_ms, bin_ms=50
+    )
+    min_support = max(bg_median * 3, n_ref * 0.40)
+    if (
+        abs(refined) < 350
+        or peak_score < min_support
+        or peak_score < zero_score * 1.8
+        or inliers < max(12, int(n_ref * 0.32))
+    ):
+        return 0
+    return refined
+
+
+def _estimate_track_time_warp(
+    cn_cues: list[dict[str, Any]],
+    en_cues: list[dict[str, Any]],
+    *,
+    max_shift_ms: int = 90_000,
+    min_cues: int = 8,
+) -> dict[str, Any]:
+    """Estimate t_en = scale * t_cn + intercept, allowing cuts to change the intercept."""
+    no_warp: dict[str, Any] = {
+        "mode": "none", "offset_ms": 0, "scale": 1.0, "intercept_ms": 0.0,
+        "steps": [], "drift_span_ms": 0,
+    }
+    if min(len(cn_cues), len(en_cues)) < min_cues:
+        return no_warp
+    # Common case including re-imported bilingual tracks. No need to search
+    # other editions when every boundary already agrees to within a few frames.
+    if len(cn_cues) == len(en_cues) and all(
+        abs(int(c["start_ms"]) - int(e["start_ms"])) < 250
+        and abs(int(c["end_ms"]) - int(e["end_ms"])) < 250
+        for c, e in zip(cn_cues, en_cues)
+    ):
+        return no_warp
+
+    model = fit_dialogue_clock(cn_cues, en_cues, max_shift_ms)
+    if model is None:
+        # The original whole-track histogram can still recover a common offset
+        # when the tracks have very different segmentation and few local anchors.
+        off = _estimate_global_time_offset_ms(cn_cues, en_cues, max_shift_ms=min(15_000, max_shift_ms))
+        if not off:
+            return no_warp
+        return dict(no_warp, mode="constant", offset_ms=off, intercept_ms=float(off))
+
+    scale, steps = model
+    start, end = int(cn_cues[0]["start_ms"]), int(cn_cues[-1]["start_ms"])
+    if len(steps) > 1:
+        offsets = [off for _, off in steps]
+        # Anchor inverse cuts to actual EN starts. Even a frame of negative
+        # jitter can otherwise put the first cue back in the previous edit.
+        en_starts = [int(e["start_ms"]) for e in en_cues]
+        en_steps = [(0, offsets[0])]
+        monotonic_en = True
+        for cut, off in steps[1:]:
+            target = round(cut * scale + off)
+            j = bisect.bisect_left(en_starts, target)
+            window = en_starts[max(0, j - 1):j + 1]
+            nearest = min(window, key=lambda t: abs(t - target)) if window else target
+            en_cut = nearest if abs(nearest - target) <= 300 else target
+            if en_cut <= en_steps[-1][0]:
+                monotonic_en = False
+                break
+            en_steps.append((en_cut, off))
+        if monotonic_en:
+            return dict(no_warp, mode="piecewise", scale=scale, steps=steps, en_steps=en_steps,
+                        offset_ms=round((scale - 1) * (start + end) / 2) + sorted(offsets)[len(offsets) // 2],
+                        drift_span_ms=max(offsets) - min(offsets))
+        # Fall back to dominant constant/linear warp if cuts crossed backward in EN time
+        med_off = sorted(offsets)[len(offsets) // 2]
+        if scale != 1.0:
+            return dict(no_warp, mode="linear", scale=scale, intercept_ms=float(med_off),
+                        offset_ms=round((scale - 1) * (start + end) / 2 + med_off),
+                        drift_span_ms=round(abs(scale - 1) * (end - start)))
+        if abs(med_off) < 350:
+            return no_warp
+        return dict(no_warp, mode="constant", offset_ms=med_off, intercept_ms=float(med_off))
+    off = steps[0][1]
+    if scale != 1.0:
+        return dict(no_warp, mode="linear", scale=scale, intercept_ms=float(off),
+                    offset_ms=round((scale - 1) * (start + end) / 2 + off),
+                    drift_span_ms=round(abs(scale - 1) * (end - start)))
+    if abs(off) < 350:
+        return no_warp
+    return dict(no_warp, mode="constant", offset_ms=off, intercept_ms=float(off))
+
+
+def _warp_cn_time_ms(t_ms: int, warp: dict[str, Any], *, cue_start: int | None = None) -> int:
+    """Map a CN timestamp into the EN clock under `warp`."""
+    mode = warp.get("mode", "none")
+    if mode == "none":
+        return t_ms
+    if mode == "constant":
+        return max(0, t_ms + int(warp.get("offset_ms", 0)))
+    if mode == "linear":
+        return max(0, int(round(t_ms * float(warp.get("scale", 1.0)) + float(warp.get("intercept_ms", 0.0)))))
+    if mode == "piecewise":
+        steps = warp.get("steps") or []
+        scale = float(warp.get("scale", 1.0))
+        delta = 0
+        for from_t, d_ms in steps:
+            if (t_ms if cue_start is None else cue_start) >= from_t:
+                delta = d_ms
+            else:
+                break
+        return max(0, round(t_ms * scale + delta))
+    return t_ms
+
+
+def _warp_en_time_ms(t_ms: int, warp: dict[str, Any], *, cue_start: int | None = None) -> int:
+    """Inverse-map an EN timestamp into the CN clock under `warp`."""
+    mode = warp.get("mode", "none")
+    if mode == "none":
+        return t_ms
+    if mode == "constant":
+        return max(0, t_ms - int(warp.get("offset_ms", 0)))
+    if mode == "linear":
+        sc = float(warp.get("scale", 1.0)) or 1.0
+        return max(0, int(round((t_ms - float(warp.get("intercept_ms", 0.0))) / sc)))
+    if mode == "piecewise":
+        scale = float(warp.get("scale", 1.0))
+        steps = warp.get("en_steps") or [(round(t * scale + d), d) for t, d in warp["steps"]]
+        delta = 0
+        for from_t, d_ms in steps:
+            if (t_ms if cue_start is None else cue_start) >= from_t:
+                delta = d_ms
+            else:
+                break
+        return max(0, round((t_ms - delta) / scale))
+    return t_ms
+
+
+def _warp_cue_times(item: dict[str, Any], warp: dict[str, Any], *, to_en_clock: bool) -> dict[str, Any]:
+    if not warp or warp.get("mode", "none") == "none":
+        return item
+    fn = _warp_cn_time_ms if to_en_clock else _warp_en_time_ms
+    out = dict(item)
+    ns = fn(int(item["start_ms"]), warp)
+    # A cue ending on the cut belongs to the preceding segment at both ends.
+    ne = fn(int(item["end_ms"]), warp, cue_start=int(item["start_ms"]))
+    out["start_ms"] = ns
+    out["end_ms"] = max(ns + 200, ne)
+    return out
 
 
 def _shift_cue_times(item: dict[str, Any], delta_ms: int) -> dict[str, Any]:
@@ -2877,8 +3568,10 @@ def merge_two_subtitles(
     """
     Merge two subtitle lists into one clean bilingual subtitle list!
     - Symmetric, order-independent monotonic DP alignment (supports 1:1, 1:2, 2:1, 1:3, 3:1)
+    - Global offset, cinema FPS / linear drift, and piecewise step-cut auto-compensation
     - Frozen original timestamps during matching (no snowballing window drift)
-    - Strict plane isolation between `pos == 'top'` annotations and bottom dialogue
+    - Strict plane isolation between `pos == 'top'` annotations and bottom dialogue, while allowing
+      unmatched `top_right` ♪ lyrics to compete fairly with bottom lyric translations in DP
     - Isolates acoustic SDH cues and fansub watermarks/credits so they never steal dialogue pairs
     """
     motion_rows = [dict(item) for item in (*primary_subs, *secondary_subs) if item.get("motion")]
@@ -2964,17 +3657,11 @@ def merge_two_subtitles(
         r["_origin"] = "sec"
         norm_sec.append(r)
 
-    def merge_plane(
-        plane_items: list[dict[str, Any]],
-        is_top_plane: bool,
-        *,
-        fixed_offset_ms: int | None = None,
-    ) -> tuple[list[dict[str, Any]], int, int, int]:
+    def _split_plane_pools(plane_items: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
         bilingual_fixed: list[dict[str, Any]] = []
         isolated_rows: list[dict[str, Any]] = []
         cn_pool: list[dict[str, Any]] = []
         en_pool: list[dict[str, Any]] = []
-
         for r in plane_items:
             zh, en = r["zh"], r["en"]
             if zh and en:
@@ -2990,38 +3677,40 @@ def merge_two_subtitles(
                 cn_pool.append(r)
             else:
                 en_pool.append(r)
-
         cn_pool.sort(key=lambda x: (int(x["start_ms"]), int(x["end_ms"])))
         en_pool.sort(key=lambda x: (int(x["start_ms"]), int(x["end_ms"])))
+        return bilingual_fixed, isolated_rows, cn_pool, en_pool
 
+    def merge_plane(
+        plane_items: list[dict[str, Any]],
+        is_top_plane: bool,
+        *,
+        time_warp: dict[str, Any],
+        target_clock: str,
+        keep_raw_times: bool = False,
+    ) -> tuple[list[dict[str, Any]], int, int]:
+        bilingual_fixed, isolated_rows, cn_pool, en_pool = _split_plane_pools(plane_items)
         dp_mode = "strict_time" if align_mode == "strict_time" else "time"
-        if fixed_offset_ms is not None:
-            offset_ms = fixed_offset_ms
-        elif dp_mode == "time" and not is_top_plane:
-            offset_ms = _estimate_global_time_offset_ms(cn_pool, en_pool)
-        else:
-            offset_ms = 0
+        has_warp = time_warp.get("mode", "none") != "none"
 
         cn_pool, en_pool = (
-            _decompose_staggered_dual_turns(cn_pool, en_pool, offset_ms)
+            _decompose_staggered_dual_turns(cn_pool, en_pool, time_warp if has_warp else None)
             if (dp_mode == "time" and not is_top_plane)
             else (cn_pool, en_pool)
         )
-        cn_for_align = [_shift_cue_times(c, offset_ms) for c in cn_pool] if offset_ms else cn_pool
+        cn_for_align = (
+            [_warp_cue_times(c, time_warp, to_en_clock=True) for c in cn_pool]
+            if has_warp
+            else cn_pool
+        )
         blocks = _align_cn_en_monotonic(cn_for_align, en_pool, align_mode=dp_mode, tol=tol)
 
-        # Determine how to align secondary timestamps to the target clock when global offset is active
-        pri_is_cn = bool(cn_pool and cn_pool[0]["_origin"] == "pri")
-        if not offset_ms:
-            cn_out_shift, en_out_shift = 0, 0
-        elif time_base == "zh":
-            cn_out_shift, en_out_shift = 0, -offset_ms
-        elif time_base == "en":
-            cn_out_shift, en_out_shift = offset_ms, 0
-        elif pri_is_cn:
-            cn_out_shift, en_out_shift = 0, -offset_ms
-        else:
-            cn_out_shift, en_out_shift = offset_ms, 0
+        # Map complete cues once, using the same edit for both boundaries.
+        cn_out = cn_for_align if target_clock == "en" else cn_pool
+        en_out = (
+            [_warp_cue_times(e, time_warp, to_en_clock=False) for e in en_pool]
+            if target_clock == "cn" else en_pool
+        )
 
         used_cn: set[int] = set()
         used_en: set[int] = set()
@@ -3029,22 +3718,23 @@ def merge_two_subtitles(
         matched_groups = 0
 
         for i1, i2, j1, j2 in blocks:
-            cn_slice = cn_pool[i1:i2]
-            en_slice = en_pool[j1:j2]
+            cn_slice = cn_out[i1:i2]
+            en_slice = en_out[j1:j2]
             used_cn.update(range(i1, i2))
             used_en.update(range(j1, j2))
             matched_groups += 1
 
-            cn_s = max(0, int(cn_slice[0]["start_ms"]) + cn_out_shift)
-            cn_e = max(cn_s + 200, int(cn_slice[-1]["end_ms"]) + cn_out_shift)
-            en_s = max(0, int(en_slice[0]["start_ms"]) + en_out_shift)
-            en_e = max(en_s + 200, int(en_slice[-1]["end_ms"]) + en_out_shift)
+            cn_s = int(cn_slice[0]["start_ms"])
+            cn_e = max(cn_s + 200, int(cn_slice[-1]["end_ms"]))
+            en_s = int(en_slice[0]["start_ms"])
+            en_e = max(en_s + 200, int(en_slice[-1]["end_ms"]))
             pri_slice = cn_slice if cn_slice[0]["_origin"] == "pri" else en_slice
+            is_cross_lyr = any(x.get("_cross_lyric") for x in cn_slice + en_slice)
 
             # Direct 1:2 / 2:1 speaker-turn pairing: when 1 cue has 2 `-` turns and the other track
             # already split those exact 2 turns into 2 separate cues, pair them 1-to-1 preserving
             # the 2-cue track's exact original frame timestamps!
-            if not is_top_plane and len(cn_slice) == 1 and len(en_slice) == 2:
+            if not is_top_plane and not is_cross_lyr and len(cn_slice) == 1 and len(en_slice) == 2:
                 zt_pair = _extract_dual_speaker_turns(cn_slice[0]["zh"])
                 if (
                     zt_pair
@@ -3053,16 +3743,16 @@ def merge_two_subtitles(
                     and not _extract_dual_speaker_turns(en_slice[1]["en"])
                 ):
                     e0, e1 = en_slice[0], en_slice[1]
-                    e0_s = max(0, int(e0["start_ms"]) + en_out_shift)
-                    e0_e = max(e0_s + 200, int(e0["end_ms"]) + en_out_shift)
-                    e1_s = max(0, int(e1["start_ms"]) + en_out_shift)
-                    e1_e = max(e1_s + 200, int(e1["end_ms"]) + en_out_shift)
+                    e0_s = int(e0["start_ms"])
+                    e0_e = max(e0_s + 200, int(e0["end_ms"]))
+                    e1_s = int(e1["start_ms"])
+                    e1_e = max(e1_s + 200, int(e1["end_ms"]))
                     if time_base == "union":
                         r0_s = min(cn_s, e0_s)
                         r0_e = max(e0_e, r0_s + 200)
                         r1_s = e1_s
                         r1_e = max(cn_e, e1_e, r1_s + 200)
-                    elif time_base == "zh":
+                    elif time_base == "zh" or (time_base == "primary" and pri_slice is cn_slice):
                         r0_s = cn_s
                         r0_e = max(cn_s + 200, min(cn_e - 200, e0_e))
                         r1_s = max(r0_e + 1, e1_s)
@@ -3077,6 +3767,7 @@ def merge_two_subtitles(
                     ):
                         row_out = dict(pri_slice[0])
                         row_out.pop("_origin", None)
+                        row_out.pop("_cross_lyric", None)
                         row_out["start_ms"] = rs
                         row_out["end_ms"] = re_ms
                         row_out["zh"] = z_part
@@ -3084,7 +3775,7 @@ def merge_two_subtitles(
                         plane_out.append(row_out)
                     continue
 
-            if not is_top_plane and len(cn_slice) == 2 and len(en_slice) == 1:
+            if not is_top_plane and not is_cross_lyr and len(cn_slice) == 2 and len(en_slice) == 1:
                 et_pair = _extract_dual_speaker_turns(en_slice[0]["en"])
                 if (
                     et_pair
@@ -3093,16 +3784,16 @@ def merge_two_subtitles(
                     and not _extract_dual_speaker_turns(cn_slice[1]["zh"])
                 ):
                     c0, c1 = cn_slice[0], cn_slice[1]
-                    c0_s = max(0, int(c0["start_ms"]) + cn_out_shift)
-                    c0_e = max(c0_s + 200, int(c0["end_ms"]) + cn_out_shift)
-                    c1_s = max(0, int(c1["start_ms"]) + cn_out_shift)
-                    c1_e = max(c1_s + 200, int(c1["end_ms"]) + cn_out_shift)
+                    c0_s = int(c0["start_ms"])
+                    c0_e = max(c0_s + 200, int(c0["end_ms"]))
+                    c1_s = int(c1["start_ms"])
+                    c1_e = max(c1_s + 200, int(c1["end_ms"]))
                     if time_base == "union":
                         r0_s = min(c0_s, en_s)
                         r0_e = max(c0_e, r0_s + 200)
                         r1_s = c1_s
                         r1_e = max(c1_e, en_e, r1_s + 200)
-                    elif time_base == "en":
+                    elif time_base == "en" or (time_base == "primary" and pri_slice is en_slice):
                         r0_s = en_s
                         r0_e = max(en_s + 200, min(en_e - 200, c0_e))
                         r1_s = max(r0_e + 1, c1_s)
@@ -3117,6 +3808,7 @@ def merge_two_subtitles(
                     ):
                         row_out = dict(pri_slice[0])
                         row_out.pop("_origin", None)
+                        row_out.pop("_cross_lyric", None)
                         row_out["start_ms"] = rs
                         row_out["end_ms"] = re_ms
                         row_out["zh"] = _strip_leading_speaker_dash(c_item["zh"])
@@ -3124,24 +3816,34 @@ def merge_two_subtitles(
                         plane_out.append(row_out)
                     continue
 
-            pri_s, pri_e = int(pri_slice[0]["start_ms"]), int(pri_slice[-1]["end_ms"])
+            pri_s, pri_e = (cn_s, cn_e) if pri_slice is cn_slice else (en_s, en_e)
             ns, ne = _resolve_merged_times(cn_s, cn_e, en_s, en_e, time_base, pri_s, pri_e)
 
-            base_template = dict(pri_slice[0])
+            lyr_src = next((x for x in cn_slice + en_slice if x.get("_cross_lyric")), None)
+            base_template = dict(lyr_src if is_cross_lyr and lyr_src else pri_slice[0])
             base_template.pop("_origin", None)
+            base_template.pop("_cross_lyric", None)
             base_template["start_ms"] = ns
             base_template["end_ms"] = ne
             base_template["zh"] = _join_merged_slice_texts([x["zh"] for x in cn_slice])
             base_template["en"] = _join_merged_slice_texts([x["en"] for x in en_slice])
-            if is_top_plane:
+            if keep_raw_times and not is_top_plane and not is_cross_lyr:
+                base_template["_cn_s"] = cn_s
+                base_template["_cn_e"] = cn_e
+                base_template["_en_s"] = en_s
+                base_template["_en_e"] = en_e
+            if is_top_plane or is_cross_lyr:
                 base_template["pos"] = (
                     "top_right"
                     if (
-                        any(x.get("pos") == "top_right" for x in cn_slice + en_slice)
+                        is_cross_lyr
+                        or any(x.get("pos") == "top_right" for x in cn_slice + en_slice)
                         or base_template.get("lyric")
                     )
                     else "top"
                 )
+                if is_cross_lyr:
+                    base_template["lyric"] = True
             plane_out.append(base_template)
 
         def covered_by_existing_bilingual(cand: dict[str, Any]) -> bool:
@@ -3163,6 +3865,7 @@ def merge_two_subtitles(
         for r in bilingual_fixed:
             clean_r = dict(r)
             clean_r.pop("_origin", None)
+            clean_r.pop("_cross_lyric", None)
             plane_out.append(clean_r)
 
         leftovers = (
@@ -3171,128 +3874,158 @@ def merge_two_subtitles(
             + isolated_rows
         )
         for r in leftovers:
-            shift_r = cn_out_shift if (r["zh"] and not r["en"]) else (en_out_shift if (r["en"] and not r["zh"]) else 0)
-            adj_r = _shift_cue_times(r, shift_r) if shift_r else r
+            if has_warp:
+                if r["zh"] and not r["en"] and target_clock == "en":
+                    adj_r = _warp_cue_times(r, time_warp, to_en_clock=True)
+                elif r["en"] and not r["zh"] and target_clock == "cn":
+                    adj_r = _warp_cue_times(r, time_warp, to_en_clock=False)
+                else:
+                    adj_r = r
+            else:
+                adj_r = r
             if r["_origin"] == "sec" and covered_by_existing_bilingual(adj_r):
                 matched_groups += 1
                 continue
             if r["_origin"] == "sec":
                 unmatched_sec_count += 1
             clean_r = dict(adj_r)
+            was_cross_lyr = bool(clean_r.pop("_cross_lyric", False))
             clean_r.pop("_origin", None)
-            if is_top_plane:
+            if is_top_plane and not (clean_r.get("zh") and clean_r.get("en")):
+                # Preserve exact pre-warp timestamps so cross-plane lyric competition never suffers
+                # lossy inverse-warp drift across piecewise cuts or t=0 clamping.
+                clean_r["_raw_start_ms"] = int(r["start_ms"])
+                clean_r["_raw_end_ms"] = int(r["end_ms"])
+            if is_top_plane or was_cross_lyr:
                 clean_r["pos"] = (
                     "top_right"
-                    if (clean_r.get("pos") == "top_right" or clean_r.get("lyric"))
+                    if (was_cross_lyr or clean_r.get("pos") == "top_right" or clean_r.get("lyric"))
                     else "top"
                 )
+                if was_cross_lyr:
+                    clean_r["lyric"] = True
             plane_out.append(clean_r)
 
-        return plane_out, matched_groups, unmatched_sec_count, offset_ms
+        return plane_out, matched_groups, unmatched_sec_count
 
     all_items = norm_pri + norm_sec
     top_items = [x for x in all_items if _is_top_pos(x)]
     bot_items = [x for x in all_items if not _is_top_pos(x)]
 
-    bot_out, bot_matched, bot_unmatched_sec, detected_offset_ms = merge_plane(bot_items, is_top_plane=False)
-    top_out, top_matched, top_unmatched_sec, _ = merge_plane(
-        top_items, is_top_plane=True, fixed_offset_ms=detected_offset_ms
+    # Estimate global offset / linear FPS drift / piecewise step offset from bottom dialogue pools
+    _, _, probe_cn, probe_en = _split_plane_pools(bot_items)
+    if align_mode != "strict_time":
+        time_warp = _estimate_track_time_warp(probe_cn, probe_en)
+    else:
+        time_warp = {"mode": "none", "offset_ms": 0, "scale": 1.0, "intercept_ms": 0.0, "steps": [], "drift_span_ms": 0}
+    detected_offset_ms = int(time_warp.get("offset_ms", 0))
+
+    pri_is_cn = bool(probe_cn and probe_cn[0]["_origin"] == "pri")
+    if time_warp.get("mode", "none") == "none":
+        target_clock = "none"
+    elif time_base == "zh":
+        target_clock = "cn"
+    elif time_base == "en":
+        target_clock = "en"
+    elif pri_is_cn:
+        target_clock = "cn"
+    else:
+        target_clock = "en"
+
+    # 1) Align top-plane items first (keeps `pos == 'top'` signs strictly isolated, and pairs
+    #    any `top_right` lyrics that already have both languages on the top plane).
+    top_out, top_matched, top_unmatched_sec = merge_plane(
+        top_items, is_top_plane=True, time_warp=time_warp, target_clock=target_clock
     )
 
-    # Cross-plane lyric pairing: pair unmatched `top_right` ♪ lyrics (one language) with
-    # unmatched bottom single-language lyric translations (other language, without ♪),
-    # while keeping genuine top-center annotations and bottom scene cards strictly isolated.
-    cross_matched = 0
-    if align_mode == "time" and bot_out and top_out:
-        top_lyric_idx_en = [
-            i for i, r in enumerate(top_out)
-            if r.get("pos") == "top_right"
-            and (r.get("lyric") or _has_music_symbol(r.get("en") or ""))
-            and (r.get("en") or "").strip() and not (r.get("zh") or "").strip()
-            and not is_sdh_sound_cue(r.get("en") or "")
-        ]
-        bot_single_idx_zh = [
-            i for i, r in enumerate(bot_out)
-            if (r.get("zh") or "").strip() and not (r.get("en") or "").strip()
-            and not is_sdh_sound_cue(r.get("zh") or "")
-            and not is_credits_or_watermark(r.get("zh") or "")
-            and not _is_zh_scene_note(r.get("zh") or "")
-        ]
-        top_lyric_idx_zh = [
-            i for i, r in enumerate(top_out)
-            if r.get("pos") == "top_right"
-            and (r.get("lyric") or _has_music_symbol(r.get("zh") or ""))
-            and (r.get("zh") or "").strip() and not (r.get("en") or "").strip()
-            and not is_sdh_sound_cue(r.get("zh") or "")
-        ]
-        bot_single_idx_en = [
-            i for i, r in enumerate(bot_out)
-            if (r.get("en") or "").strip() and not (r.get("zh") or "").strip()
-            and not is_sdh_sound_cue(r.get("en") or "")
-            and not is_credits_or_watermark(r.get("en") or "")
-        ]
+    # 2) Unified cross-plane lyric competition: pass unmatched single-language `top_right` ♪ lyrics
+    #    into bottom DP tagged `_cross_lyric=True` so bottom spoken cues cannot steal lyric translations
+    #    (while keeping `pos == 'top'` signs and `_is_zh_scene_note` cards strictly isolated!).
+    cross_lyric_candidates: list[dict[str, Any]] = []
+    remaining_top: list[dict[str, Any]] = []
+    if align_mode == "time" and top_out and bot_items:
+        has_bot_zh = any(r["zh"] and not r["en"] for r in bot_items)
+        has_bot_en = any(r["en"] and not r["zh"] for r in bot_items)
+        for r in top_out:
+            zh_s = (r.get("zh") or "").strip()
+            en_s = (r.get("en") or "").strip()
+            is_top_right_lyr = (
+                r.get("pos") == "top_right"
+                and (r.get("lyric") or _has_music_symbol(zh_s) or _has_music_symbol(en_s))
+            )
+            if is_top_right_lyr and en_s and not zh_s and has_bot_zh and not is_sdh_sound_cue(en_s):
+                cand = dict(r)
+                if "_raw_start_ms" in cand and "_raw_end_ms" in cand:
+                    cand["start_ms"] = int(cand.pop("_raw_start_ms"))
+                    cand["end_ms"] = int(cand.pop("_raw_end_ms"))
+                elif time_warp.get("mode", "none") != "none" and target_clock == "cn":
+                    cand = _warp_cue_times(cand, time_warp, to_en_clock=True)
+                cand["_origin"] = "pri" if not pri_is_cn else "sec"
+                cand["_cross_lyric"] = True
+                cross_lyric_candidates.append(cand)
+            elif is_top_right_lyr and zh_s and not en_s and has_bot_en and not is_sdh_sound_cue(zh_s):
+                cand = dict(r)
+                if "_raw_start_ms" in cand and "_raw_end_ms" in cand:
+                    cand["start_ms"] = int(cand.pop("_raw_start_ms"))
+                    cand["end_ms"] = int(cand.pop("_raw_end_ms"))
+                elif time_warp.get("mode", "none") != "none" and target_clock == "en":
+                    cand = _warp_cue_times(cand, time_warp, to_en_clock=False)
+                cand["_origin"] = "pri" if pri_is_cn else "sec"
+                cand["_cross_lyric"] = True
+                cross_lyric_candidates.append(cand)
+            else:
+                clean_top = dict(r)
+                clean_top.pop("_raw_start_ms", None)
+                clean_top.pop("_raw_end_ms", None)
+                remaining_top.append(clean_top)
+        if cross_lyric_candidates:
+            # Subtract any sec-origin candidates from top_unmatched_sec since bot_items will account for them
+            top_unmatched_sec = max(
+                0,
+                top_unmatched_sec - sum(1 for c in cross_lyric_candidates if c.get("_origin") == "sec"),
+            )
+            top_out = remaining_top
 
-        consumed_bot: set[int] = set()
-        consumed_top: set[int] = set()
-        promoted_top: list[dict[str, Any]] = []
+    bot_raw_out, bot_matched, bot_unmatched_sec = merge_plane(
+        bot_items + cross_lyric_candidates,
+        is_top_plane=False,
+        time_warp=time_warp,
+        target_clock=target_clock,
+        keep_raw_times=(align_mode == "time"),
+    )
 
-        def _pair_cross_lyrics(
-            cn_indices: list[int],
-            en_indices: list[int],
-            *,
-            cn_from_bot: bool,
-        ) -> None:
-            nonlocal cross_matched, bot_unmatched_sec, top_unmatched_sec
-            if not cn_indices or not en_indices:
-                return
-            cn_src = bot_out if cn_from_bot else top_out
-            en_src = top_out if cn_from_bot else bot_out
-            cn_ord = sorted(cn_indices, key=lambda idx: (int(cn_src[idx]["start_ms"]), int(cn_src[idx]["end_ms"])))
-            en_ord = sorted(en_indices, key=lambda idx: (int(en_src[idx]["start_ms"]), int(en_src[idx]["end_ms"])))
-            cn_cues = [dict(cn_src[idx], lyric=True) if cn_from_bot else cn_src[idx] for idx in cn_ord]
-            en_cues = [en_src[idx] if cn_from_bot else dict(en_src[idx], lyric=True) for idx in en_ord]
-            # Note: both bot_out and top_out leftovers were already shifted to the shared target clock!
-            c_blocks = _align_cn_en_monotonic(cn_cues, en_cues, align_mode="time", tol=tol)
-            for i1, i2, j1, j2 in c_blocks:
-                cn_sl = [cn_cues[k] for k in range(i1, i2)]
-                en_sl = [en_cues[k] for k in range(j1, j2)]
-                for k in range(i1, i2):
-                    (consumed_bot if cn_from_bot else consumed_top).add(cn_ord[k])
-                for k in range(j1, j2):
-                    (consumed_top if cn_from_bot else consumed_bot).add(en_ord[k])
-                cn_s, cn_e = int(cn_sl[0]["start_ms"]), int(cn_sl[-1]["end_ms"])
-                en_s, en_e = int(en_sl[0]["start_ms"]), int(en_sl[-1]["end_ms"])
-                lyr_template = dict(en_sl[0] if cn_from_bot else cn_sl[0])
-                pri_s, pri_e = int(lyr_template["start_ms"]), int(lyr_template["end_ms"])
-                ns, ne = _resolve_merged_times(cn_s, cn_e, en_s, en_e, time_base, pri_s, pri_e)
-                lyr_template["start_ms"] = ns
-                lyr_template["end_ms"] = ne
-                lyr_template["zh"] = _join_merged_slice_texts([x["zh"] for x in cn_sl])
-                lyr_template["en"] = _join_merged_slice_texts([x["en"] for x in en_sl])
-                lyr_template["pos"] = "top_right"
-                lyr_template["lyric"] = True
-                promoted_top.append(lyr_template)
-                cross_matched += 1
-                if bot_unmatched_sec > 0:
-                    bot_unmatched_sec -= 1
-                elif top_unmatched_sec > 0:
-                    top_unmatched_sec -= 1
+    # Separate promoted/returned `top_right` lyrics back onto `top_out`
+    bot_out: list[dict[str, Any]] = []
+    for r in bot_raw_out:
+        if _is_top_pos(r):
+            top_out.append(r)
+        else:
+            bot_out.append(r)
 
-        _pair_cross_lyrics(bot_single_idx_zh, top_lyric_idx_en, cn_from_bot=True)
-        _pair_cross_lyrics(top_lyric_idx_zh, bot_single_idx_en, cn_from_bot=False)
-        if consumed_bot or consumed_top:
-            bot_out = [r for i, r in enumerate(bot_out) if i not in consumed_bot]
-            top_out = [r for i, r in enumerate(top_out) if i not in consumed_top] + promoted_top
-
-    # Absorb any remaining 1-to-N split-sentence orphans on the bottom plane when align_mode == 'time'
+    # Realign local semantic shifts FIRST (while any single-language orphans at the end of a shifted
+    # chain are still separate and can realign 1-to-1!), then absorb remaining 1-to-N split orphans.
     repaired_mismatches = 0
     suspect_mismatches = 0
     if align_mode == "time" and bot_out:
         bot_out.sort(key=lambda x: (int(x["start_ms"]), int(x["end_ms"])))
-        bot_out, _ = fix_split_orphan_lines(bot_out, mode="merge")
-        bot_out, sem_st = repair_misaligned_bilingual_cues(bot_out, use_translation_hints=False)
+        repair_base = ("zh" if pri_is_cn else "en") if time_base == "primary" else time_base
+        bot_out, sem_st = repair_misaligned_bilingual_cues(bot_out, time_base=repair_base)
         repaired_mismatches = sem_st["repaired_cues"]
-        suspect_mismatches = sem_st["remaining_suspect_count"]
+        bot_out, _ = fix_split_orphan_lines(bot_out, mode="merge")
+        for r in bot_out:
+            r.pop("_cn_s", None)
+            r.pop("_cn_e", None)
+            r.pop("_en_s", None)
+            r.pop("_en_e", None)
+        suspect_mismatches = (
+            len(detect_misaligned_bilingual_cues(bot_out))
+            if (repaired_mismatches > 0 or sem_st["remaining_suspect_count"] > 0)
+            else 0
+        )
+
+    for r in top_out:
+        r.pop("_raw_start_ms", None)
+        r.pop("_raw_end_ms", None)
 
     combined_out = bot_out + top_out + motion_rows
     combined_out.sort(key=lambda x: (int(x["start_ms"]), int(x["end_ms"])))
@@ -3300,58 +4033,416 @@ def merge_two_subtitles(
 
     if return_stats:
         return final_list, {
-            "matched_count": bot_matched + top_matched + cross_matched,
+            "matched_count": bot_matched + top_matched,
             "unmatched_secondary": max(0, bot_unmatched_sec + top_unmatched_sec),
             "detected_offset_ms": detected_offset_ms,
+            "detected_warp_mode": time_warp.get("mode", "none"),
+            "detected_drift_ms": int(time_warp.get("drift_span_ms", 0)),
+            "detected_fps_ratio": round(float(time_warp.get("scale", 1.0)), 6),
             "repaired_mismatch_count": repaired_mismatches,
             "suspect_mismatch_count": suspect_mismatches,
         }
     return final_list
 
 
+def _is_dialogue_row(row: dict[str, Any]) -> bool:
+    if _is_top_pos(row) or row.get("motion") or row.get("credit") or row.get("lyric"):
+        return False
+    zh = (row.get("zh") or "").strip()
+    en = (row.get("en") or "").strip()
+    if zh and (_is_zh_scene_note(zh) or is_credits_or_watermark(zh) or is_sdh_sound_cue(zh)):
+        return False
+    if en and (is_credits_or_watermark(en) or is_sdh_sound_cue(en)):
+        return False
+    return bool(zh or en)
+
+
 def detect_misaligned_bilingual_cues(
     subtitles: list[dict[str, Any]],
 ) -> list[int]:
+    """Return suspect dialogue indices without changing the rows."""
+    return _scan_bilingual_alignment(subtitles)[0]
+
+
+def _scan_bilingual_alignment(
+    subtitles: list[dict[str, Any]],
+) -> tuple[list[int], list[int]]:
     """
     Scan bottom bilingual dialogue rows and return indices of cues whose CN/EN pairing
-    looks semantically or structurally misaligned (severe length ratio mismatch,
-    affirmative/question contradiction, number mismatch, or clear ±1 neighbor swap proof).
+    looks semantically or structurally misaligned:
+      1) Severe cross-lingual mismatch (length ratio, polarity conflict, number conflict)
+      2) Immediate ±1 neighbor swap proof (against bilingual OR single-language orphan neighbors)
+      3) 2-row local shift-by-1 proof across tightly adjacent dialogue cues
+      4) Asymmetric dual-speaker turn spill onto an immediate neighbor
     """
-    flagged: list[int] = []
+    flagged_set: set[int] = set()
     n = len(subtitles)
 
     def _eligible_bi(row: dict[str, Any]) -> bool:
+        if not _is_dialogue_row(row):
+            return False
+        zh = (row.get("zh") or "").strip()
+        en = (row.get("en") or "").strip()
+        if not (zh and en):
+            return False
+        return has_cjk(zh) and bool(LATIN_RE.search(en)) and not (has_jp_kana(en) or has_hangul(en))
+
+    bi_scores: dict[int, tuple[int, bool]] = {}
+    for i, row in enumerate(subtitles):
+        if _eligible_bi(row):
+            zh = (row.get("zh") or "").strip()
+            en = (row.get("en") or "").strip()
+            sc, severe = _fast_bilingual_semantic_score(zh, en)
+            bi_scores[i] = (sc, severe)
+            if severe:
+                flagged_set.add(i)
+
+    # Protect clean 2-cue human clause inversions (ONE multi-clause sentence split across 2 cues,
+    # e.g. EN 'Shut down a billion-dollar platform' + 'over something that's ten times...' vs
+    # ZH '为了比它大十倍的东西' + '关掉一座十亿美元的钻油平台'). Never applies to two separate
+    # terminal-punctuated sentences (like shifted 'What?' + 'Yeah.')!
+    inverted_protected: set[int] = set()
+    for i in sorted(bi_scores):
+        if i in inverted_protected or (i + 1) not in bi_scores:
+            continue
+        r0, r1 = subtitles[i], subtitles[i + 1]
+        if abs(int(r1["start_ms"]) - int(r0["end_ms"])) > 600:
+            continue
+        if not (bi_scores[i][1] or bi_scores[i + 1][1]):
+            continue
+        z0, e0 = (r0.get("zh") or "").strip(), (r0.get("en") or "").strip()
+        z1, e1 = (r1.get("zh") or "").strip(), (r1.get("en") or "").strip()
+        # Must be a continuation of ONE sentence (first EN cue has no terminal . ? ! and both halves are substantial)
+        if e0.rstrip("\"'”’)]}").endswith((".", "?", "!")):
+            continue
+        if len(CJK_RE.findall(z0)) < 4 or len(CJK_RE.findall(z1)) < 4:
+            continue
+        if len(_EN_WORD_RE.findall(e0.lower())) < 3 or len(_EN_WORD_RE.findall(e1.lower())) < 3:
+            continue
+        c01, b01 = _fast_bilingual_semantic_score(z0, e1)
+        c10, b10 = _fast_bilingual_semantic_score(z1, e0)
+        if not b01 and not b10 and (c01 + c10) >= (bi_scores[i][0] + bi_scores[i + 1][0]) + 1800:
+            comb_sc, comb_bad = _fast_bilingual_semantic_score(f"{z0} {z1}", f"{e0} {e1}")
+            if not comb_bad and comb_sc >= 1800:
+                inverted_protected.add(i)
+                inverted_protected.add(i + 1)
+                flagged_set.discard(i)
+                flagged_set.discard(i + 1)
+
+    for i, (sc, severe) in bi_scores.items():
+        if severe or i in inverted_protected:
+            continue
+        row = subtitles[i]
+        zh = (row.get("zh") or "").strip()
+        en = (row.get("en") or "").strip()
+
+        # 1) Check immediate ±1 neighbors (both bilingual AND single-language orphan rows!)
+        for nb in (i - 1, i + 1):
+            if not (0 <= nb < n) or (nb not in bi_scores and not _is_dialogue_row(subtitles[nb])):
+                continue
+            gap = abs(int(subtitles[nb]["start_ms"]) - int(row["start_ms"]))
+            if gap > 3200:
+                continue
+            nb_row = subtitles[nb]
+            nb_zh = (nb_row.get("zh") or "").strip()
+            nb_en = (nb_row.get("en") or "").strip()
+
+            if nb in bi_scores:
+                if sc <= 0 and nb not in inverted_protected:
+                    alt_sc, alt_bad = _fast_bilingual_semantic_score(zh, nb_en)
+                    # Don't flag if neighbor is already strongly matched with its own ZH unless our gain is overwhelming
+                    nb_sc = bi_scores[nb][0]
+                    if not alt_bad and alt_sc >= sc + 2400 and (nb_sc <= 950 or alt_sc >= nb_sc + 1400):
+                        flagged_set.add(i)
+                        break
+            elif nb_en and not nb_zh and LATIN_RE.search(nb_en):
+                # Adjacent EN-only orphan: does our ZH strongly belong to that orphan EN?
+                alt_sc, alt_bad = _fast_bilingual_semantic_score(zh, nb_en)
+                if not alt_bad and (alt_sc >= max(950, sc + 950) or (sc < 0 and alt_sc >= 0)):
+                    flagged_set.add(i)
+                    break
+            elif nb_zh and not nb_en and has_cjk(nb_zh):
+                # Adjacent ZH-only orphan: does our EN strongly belong to that orphan ZH?
+                alt_sc, alt_bad = _fast_bilingual_semantic_score(nb_zh, en)
+                if not alt_bad and (alt_sc >= max(950, sc + 950) or (sc < 0 and alt_sc >= 0)):
+                    flagged_set.add(i)
+                    break
+
+        if i in flagged_set:
+            continue
+
+        # 2) 2-row local shift-by-1 proof (catches rapid-fire shifted chains like #797-#803 where
+        #    individual cues have sc <= 950, while shifting EN by ±1 strictly improves BOTH rows
+        #    without stealing from an already strongly-matched donor row!)
+        if sc <= 950 and (i + 1) in bi_scores and (i + 1) not in inverted_protected:
+            nxt = subtitles[i + 1]
+            if abs(int(nxt["start_ms"]) - int(row["end_ms"])) <= 1800:
+                n_sc, _ = bi_scores[i + 1]
+                cur_pair_sum = sc + n_sc
+                n_zh = (nxt.get("zh") or "").strip()
+                n_en = (nxt.get("en") or "").strip()
+                # Test shift EN backward: (zh[i], en[i+1]) + (zh[i+1], en[i+2])
+                if (i + 2) in bi_scores and (i + 2) not in inverted_protected and abs(int(subtitles[i + 2]["start_ms"]) - int(nxt["end_ms"])) <= 1800:
+                    donor_sc = bi_scores[i + 2][0]
+                    s1, b1 = _fast_bilingual_semantic_score(zh, n_en)
+                    s2, b2 = _fast_bilingual_semantic_score(n_zh, (subtitles[i + 2].get("en") or "").strip())
+                    if (
+                        not b1 and not b2
+                        and s1 > sc and s2 > n_sc
+                        and (s1 + s2) >= cur_pair_sum + max(2600, donor_sc + 1400 if donor_sc > 950 else 0)
+                    ):
+                        flagged_set.add(i)
+                        flagged_set.add(i + 1)
+                        continue
+                # Test shift EN forward: (zh[i], en[i-1]) + (zh[i+1], en[i])
+                if (i - 1) in bi_scores and (i - 1) not in inverted_protected and abs(int(row["start_ms"]) - int(subtitles[i - 1]["end_ms"])) <= 1800:
+                    donor_sc = bi_scores[i - 1][0]
+                    s1, b1 = _fast_bilingual_semantic_score(zh, (subtitles[i - 1].get("en") or "").strip())
+                    s2, b2 = _fast_bilingual_semantic_score(n_zh, en)
+                    if (
+                        not b1 and not b2
+                        and s1 > sc and s2 > n_sc
+                        and (s1 + s2) >= cur_pair_sum + max(2600, donor_sc + 1400 if donor_sc > 950 else 0)
+                    ):
+                        flagged_set.add(i)
+                        flagged_set.add(i + 1)
+                        continue
+
+        # 3) Asymmetric dual-speaker turn spill onto immediate next row (e.g. EN='- Sure. - Thanks.' + next ZH='谢谢')
+        if ("-" in en or "-" in zh) and (i + 1) < n and _is_dialogue_row(subtitles[i + 1]):
+            gap_n = int(subtitles[i + 1]["start_ms"]) - int(row["end_ms"])
+            if -500 <= gap_n <= 1200:
+                en_t = _extract_spoken_turns_for_merge(en) if "-" in en else []
+                zh_t = _extract_spoken_turns_for_merge(zh) if "-" in zh else []
+                nxt_zh = (subtitles[i + 1].get("zh") or "").strip()
+                nxt_en = (subtitles[i + 1].get("en") or "").strip()
+                if en_t and not zh_t and nxt_zh:
+                    nxt_sc = bi_scores[i + 1][0] if (i + 1) in bi_scores else -900
+                    spill_sc, spill_bad = _fast_bilingual_semantic_score(nxt_zh, en_t[-1])
+                    if not spill_bad and spill_sc >= max(1800, nxt_sc + 1400):
+                        flagged_set.add(i)
+                        if (i + 1) in bi_scores:
+                            flagged_set.add(i + 1)
+                elif zh_t and not en_t and nxt_en:
+                    nxt_sc = bi_scores[i + 1][0] if (i + 1) in bi_scores else -900
+                    spill_sc, spill_bad = _fast_bilingual_semantic_score(zh_t[-1], nxt_en)
+                    if not spill_bad and spill_sc >= max(1800, nxt_sc + 1400):
+                        flagged_set.add(i)
+                        if (i + 1) in bi_scores:
+                            flagged_set.add(i + 1)
+
+    # A monotonic alignment cannot express a genuine adjacent transposition.
+    # Require independent, complete utterances and strong evidence in BOTH
+    # directions. Leave longer shifts and translated clause inversions alone.
+    swaps = []
+    candidates = {i for idx in flagged_set for i in (idx - 1, idx)}
+    for i in sorted(candidates):
+        if i not in bi_scores or i + 1 not in bi_scores:
+            continue
+        if i in inverted_protected or i + 1 in inverted_protected:
+            continue
+        if i - 1 in flagged_set or i + 2 in flagged_set or (swaps and swaps[-1] + 1 == i):
+            continue
+        a, b = subtitles[i], subtitles[i + 1]
+        if abs(int(b["start_ms"]) - int(a["end_ms"])) > 900:
+            continue
+        if max(bi_scores[i][0], bi_scores[i + 1][0]) > 950:
+            continue
+        if any(not re.search(r"(?<!\.)[.!?][\"'”’)]*$", r["en"].strip()) for r in (a, b)):
+            continue
+        if any(_extract_spoken_turns_for_merge(r[key]) for r in (a, b) for key in ("zh", "en")):
+            continue
+        ab, bad_ab = _fast_bilingual_semantic_score(a["zh"], b["en"])
+        ba, bad_ba = _fast_bilingual_semantic_score(b["zh"], a["en"])
+        if not (bad_ab or bad_ba) and min(ab, ba) >= 1900 and (
+            min(ab - bi_scores[i][0], ba - bi_scores[i + 1][0]) >= 1500
+        ):
+            swaps.append(i)
+    for i in swaps:
+        flagged_set.update((i, i + 1))
+    return sorted(flagged_set), swaps
+
+
+_EN_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<=[.?!…])|(?<=,))\s+(?=[A-Za-z\"'])")
+_ZH_CLAUSE_SPLIT_RE = re.compile(r"(?:(?<=[。？！?!，,；;…])|\s+)")
+
+
+def _candidate_clause_splits(text: str, *, is_en: bool) -> list[tuple[str, str]]:
+    """Return clean `(head, tail)` sentence/clause splits of `text` for boundary rebalancing."""
+    s = (text or "").strip()
+    if not s:
+        return []
+    out: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    if is_en:
+        # Prefer strong sentence breaks (. ? !) and clean comma clause breaks
+        for m in _EN_CLAUSE_SPLIT_RE.finditer(s):
+            head = s[: m.start()].strip()
+            tail = s[m.end() :].strip()
+            if not head or not tail:
+                continue
+            # Require at least 2 words on each side (or 1 strong sentence-ending word like 'No.' / 'Hey,')
+            h_w = len(_EN_WORD_RE.findall(head.lower()))
+            t_w = len(_EN_WORD_RE.findall(tail.lower()))
+            if h_w < 1 or t_w < 2:
+                continue
+            # For comma splits, require substantial clause (>= 3 words on both sides) so we never rip short phrases
+            if head.endswith(",") and (h_w < 3 or t_w < 3):
+                continue
+            pair = (head, tail)
+            if pair not in seen:
+                seen.add(pair)
+                out.append(pair)
+    else:
+        for m in _ZH_CLAUSE_SPLIT_RE.finditer(s):
+            head = s[: m.start()].strip()
+            tail = s[m.end() :].strip()
+            if len(CJK_RE.findall(head)) >= 2 and len(CJK_RE.findall(tail)) >= 2:
+                pair = (head, tail)
+                if pair not in seen:
+                    seen.add(pair)
+                    out.append(pair)
+    return out
+
+
+def _rebalance_cross_cue_boundaries(
+    subtitles: list[dict[str, Any]],
+    hint_map: dict[str, str] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    Rebalance adjacent bilingual cues where a sentence or clause straddled the cue cut in one
+    track only (e.g. r1='不是吧' / 'Oh, no. What are you talking about?' +
+    r2='你们在说什么 这就是避孕药' / 'It's birth control.').
+    Strict guardrails require:
+      1) Opposing length imbalance before, strictly reduced on BOTH cues after
+      2) Clean sentence/clause boundary
+      3) Strong semantic proof that the moved clause belongs to its destination cue.
+    """
+    n = len(subtitles)
+    if n < 2:
+        return subtitles, 0
+
+    work = [dict(r) for r in subtitles]
+    rebalanced = 0
+
+    def _eligible(row: dict[str, Any]) -> bool:
         if _is_top_pos(row) or row.get("motion") or row.get("credit") or row.get("lyric"):
             return False
         zh = (row.get("zh") or "").strip()
         en = (row.get("en") or "").strip()
         if not (zh and en):
             return False
+        if _extract_spoken_turns_for_merge(zh) or _extract_spoken_turns_for_merge(en):
+            return False
         if _is_zh_scene_note(zh) or is_credits_or_watermark(zh) or is_credits_or_watermark(en):
             return False
         return has_cjk(zh) and bool(LATIN_RE.search(en)) and not (has_jp_kana(en) or has_hangul(en))
 
-    for i, row in enumerate(subtitles):
-        if not _eligible_bi(row):
+    def _pair_imbalance(z1: str, e1: str, z2: str, e2: str) -> float:
+        u1z, u1e = _visual_lang_units(z1, e1)
+        u2z, u2e = _visual_lang_units(z2, e2)
+        return abs(u1z - u1e) + abs(u2z - u2e)
+
+    i = 0
+    while i + 1 < n:
+        r1, r2 = work[i], work[i + 1]
+        gap = int(r2["start_ms"]) - int(r1["end_ms"])
+        if gap > 600 or gap < -800:
+            i += 1
             continue
-        zh = (row.get("zh") or "").strip()
-        en = (row.get("en") or "").strip()
-        sc, severe = _fast_bilingual_semantic_score(zh, en)
-        if severe:
-            flagged.append(i)
+        z1, e1 = (r1.get("zh") or "").strip(), (r1.get("en") or "").strip()
+        z2, e2 = (r2.get("zh") or "").strip(), (r2.get("en") or "").strip()
+        if not (z1 and e1 and z2 and e2):
+            i += 1
             continue
-        # Check if swapping with immediate close neighbor dramatically improves score
-        if sc <= 0:
-            for nb in (i - 1, i + 1):
-                if 0 <= nb < n and _eligible_bi(subtitles[nb]):
-                    gap = abs(int(subtitles[nb]["start_ms"]) - int(row["start_ms"]))
-                    if gap <= 3000:
-                        nb_en = (subtitles[nb].get("en") or "").strip()
-                        alt_sc, alt_bad = _fast_bilingual_semantic_score(zh, nb_en)
-                        if not alt_bad and alt_sc >= sc + 2600:
-                            flagged.append(i)
-                            break
-    return flagged
+        # Fast pre-filter before regex eligibility checks
+        d1_approx = len(z1) * 3 - len(e1)
+        d2_approx = len(z2) * 3 - len(e2)
+        if not ((d1_approx >= 6 and d2_approx <= -6) or (d1_approx <= -6 and d2_approx >= 6)):
+            i += 1
+            continue
+        if not (_eligible(r1) and _eligible(r2)):
+            i += 1
+            continue
+
+        u1z, u1e = _visual_lang_units(z1, e1)
+        u2z, u2e = _visual_lang_units(z2, e2)
+        d1 = u1z - u1e
+        d2 = u2z - u2e
+        # Require opposing length imbalances (one cue is ZH-heavy and the neighbor is EN-heavy)
+        if not ((d1 >= 10 and d2 <= -10) or (d1 <= -10 and d2 >= 10)):
+            i += 1
+            continue
+
+        before_imb = abs(d1) + abs(d2)
+        h_e1 = (hint_map or {}).get(e1, "")
+        h_e2 = (hint_map or {}).get(e2, "")
+        old_s1, old_b1 = _fast_bilingual_semantic_score(z1, e1, h_e1)
+        old_s2, old_b2 = _fast_bilingual_semantic_score(z2, e2, h_e2)
+        old_sem = old_s1 + old_s2
+        old_bad = int(old_b1) + int(old_b2)
+
+        best_move: tuple[float, str, str, str, str] | None = None
+
+        def _try_candidate(
+            nz1: str, ne1: str, nz2: str, ne2: str,
+            moved_seg: str, src_other: str, dst_other: str, moved_is_en: bool,
+        ) -> None:
+            nonlocal best_move
+            after_imb = _pair_imbalance(nz1, ne1, nz2, ne2)
+            if after_imb > before_imb * 0.80:
+                return
+            # Moved segment must semantically match destination strictly better than source!
+            seg_h = (hint_map or {}).get(moved_seg, "") if moved_is_en else ""
+            dst_sc, dst_bad = (
+                _fast_bilingual_semantic_score(dst_other, moved_seg, seg_h)
+                if moved_is_en
+                else _fast_bilingual_semantic_score(moved_seg, dst_other, (hint_map or {}).get(dst_other, ""))
+            )
+            src_sc, _ = (
+                _fast_bilingual_semantic_score(src_other, moved_seg, seg_h)
+                if moved_is_en
+                else _fast_bilingual_semantic_score(moved_seg, src_other, (hint_map or {}).get(src_other, ""))
+            )
+            if dst_bad or dst_sc < 1400 or dst_sc < src_sc + 950:
+                return
+            ns1, nb1 = _fast_bilingual_semantic_score(nz1, ne1, (hint_map or {}).get(ne1, ""))
+            ns2, nb2 = _fast_bilingual_semantic_score(nz2, ne2, (hint_map or {}).get(ne2, ""))
+            new_sem = ns1 + ns2
+            new_bad = int(nb1) + int(nb2)
+            if new_bad > old_bad:
+                return
+            sem_gain = new_sem - old_sem
+            if sem_gain < 1400 and not (new_bad < old_bad and sem_gain >= 600):
+                return
+            # Prefer larger semantic gain + larger imbalance reduction
+            rank = sem_gain + (before_imb - after_imb) * 40.0 + (dst_sc - src_sc) * 0.5
+            if best_move is None or rank > best_move[0]:
+                best_move = (rank, nz1, ne1, nz2, ne2)
+
+        if d1 <= -10 and d2 >= 10:
+            # r1 is EN-heavy, r2 is ZH-heavy -> move trailing EN from r1->r2 OR leading ZH from r2->r1
+            for e_head, e_tail in _candidate_clause_splits(e1, is_en=True):
+                _try_candidate(z1, e_head, z2, f"{e_tail} {e2}", e_tail, z1, z2, True)
+            for z_head, z_tail in _candidate_clause_splits(z2, is_en=False):
+                _try_candidate(f"{z1} {z_head}", e1, z_tail, e2, z_head, e2, e1, False)
+        else:
+            # r1 is ZH-heavy, r2 is EN-heavy -> move leading EN from r2->r1 OR trailing ZH from r1->r2
+            for e_head, e_tail in _candidate_clause_splits(e2, is_en=True):
+                _try_candidate(z1, f"{e1} {e_head}", z2, e_tail, e_head, z2, z1, True)
+            for z_head, z_tail in _candidate_clause_splits(z1, is_en=False):
+                _try_candidate(z_head, e1, f"{z_tail} {z2}", e2, z_tail, e1, e2, False)
+
+        if best_move is not None:
+            _, nz1, ne1, nz2, ne2 = best_move
+            r1["zh"], r1["en"] = nz1, ne1
+            r2["zh"], r2["en"] = nz2, ne2
+            rebalanced += 1
+            i += 2
+            continue
+        i += 1
+
+    return work, rebalanced
 
 
 def repair_misaligned_bilingual_cues(
@@ -3359,76 +4450,78 @@ def repair_misaligned_bilingual_cues(
     *,
     use_translation_hints: bool = False,
     translator_fn: Any = None,
+    time_base: str = "en",
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """
     Detect local misaligned bilingual clusters and realign them via semantic + length +
     time monotonic DP (optionally boosted by translating ONLY the English lines inside
-    flagged suspect windows). Never mutates cleanly aligned sections.
+    flagged suspect windows), followed by cross-cue clause boundary rebalancing.
+    Never mutates cleanly aligned sections.
     """
-    flagged = detect_misaligned_bilingual_cues(subtitles)
-    if not flagged:
-        return [dict(x) for x in subtitles], {
-            "flagged_count": 0,
-            "repaired_windows": 0,
-            "repaired_cues": 0,
-            "remaining_suspect_count": 0,
-        }
-
+    flagged, swaps = _scan_bilingual_alignment(subtitles)
+    flagged_count = len(flagged)
+    swapped = {k for i in swaps for k in (i, i + 1)}
+    if swaps:
+        subtitles = [dict(r) for r in subtitles]
+        moving = "en" if time_base == "zh" else "zh"
+        for i in swaps:
+            a, b = subtitles[i], subtitles[i + 1]
+            a[moving], b[moving] = b[moving], a[moving]
+            if "_cn_s" in a and "_cn_s" in b and "_en_s" in a and "_en_s" in b:
+                if moving == "zh":
+                    a["_cn_s"], b["_cn_s"] = b["_cn_s"], a["_cn_s"]
+                    a["_cn_e"], b["_cn_e"] = b["_cn_e"], a["_cn_e"]
+                else:
+                    a["_en_s"], b["_en_s"] = b["_en_s"], a["_en_s"]
+                    a["_en_e"], b["_en_e"] = b["_en_e"], a["_en_e"]
+                if time_base == "union":
+                    for row in (a, b):
+                        row["start_ms"], row["end_ms"] = _resolve_merged_times(
+                            int(row["_cn_s"]), int(row["_cn_e"]),
+                            int(row["_en_s"]), int(row["_en_e"]),
+                            "union", int(row["_en_s"]), int(row["_en_e"]),
+                        )
+        flagged = [i for i in flagged if i not in swapped]
     n = len(subtitles)
 
-    def _window_eligible(row: dict[str, Any]) -> bool:
-        if _is_top_pos(row) or row.get("motion") or row.get("credit") or row.get("lyric"):
-            return False
-        zh = (row.get("zh") or "").strip()
-        en = (row.get("en") or "").strip()
-        if not (zh or en):
-            return False
-        if (zh and (_is_zh_scene_note(zh) or is_credits_or_watermark(zh))) or (
-            en and (is_credits_or_watermark(en) or is_sdh_sound_cue(en))
-        ):
-            return False
-        return True
+    def window_edge(idx: int, direction: int) -> int:
+        # Grow from the flagged row, stopping at the first gap, annotation or
+        # newly resolved pair. A barrier on one side must not block the other.
+        edge = idx
+        for distance in (1, 2, 3):
+            k = idx + direction * distance
+            if not 0 <= k < n or k in swapped or not _is_dialogue_row(subtitles[k]):
+                break
+            left, right = sorted((edge, k))
+            gap = int(subtitles[right]["start_ms"]) - int(subtitles[left]["end_ms"])
+            if gap > 3500:
+                break
+            if distance == 3:
+                row = subtitles[k]
+                if gap > 2000 or (row.get("zh") and row.get("en") and not (
+                    _extract_spoken_turns_for_merge(row["zh"]) or _extract_spoken_turns_for_merge(row["en"])
+                )):
+                    break
+            edge = k
+        return edge
 
-    # Build padded contiguous windows around flagged cues
-    raw_windows: list[tuple[int, int]] = []
-    for idx in flagged:
-        lo = max(0, idx - 2)
-        hi = min(n - 1, idx + 2)
-        # Shrink ends across non-eligible rows or large time gaps (> 3.5s)
-        while lo < idx and (
-            not _window_eligible(subtitles[lo])
-            or int(subtitles[lo + 1]["start_ms"]) - int(subtitles[lo]["end_ms"]) > 3500
-        ):
-            lo += 1
-        while hi > idx and (
-            not _window_eligible(subtitles[hi])
-            or int(subtitles[hi]["start_ms"]) - int(subtitles[hi - 1]["end_ms"]) > 3500
-        ):
-            hi -= 1
-        if raw_windows and lo <= raw_windows[-1][1] + 1 and (hi - raw_windows[-1][0] + 1) <= 14:
-            gap_between = int(subtitles[lo]["start_ms"]) - int(subtitles[raw_windows[-1][1]]["end_ms"])
-            if gap_between <= 3500:
-                raw_windows[-1] = (raw_windows[-1][0], max(raw_windows[-1][1], hi))
-                continue
-        raw_windows.append((lo, hi))
-
-    # Filter out any window containing ineligible rows in the middle
     windows: list[tuple[int, int]] = []
-    for lo, hi in raw_windows:
-        if hi > lo and all(_window_eligible(subtitles[k]) for k in range(lo, hi + 1)):
+    for idx in flagged:
+        lo, hi = window_edge(idx, -1), window_edge(idx, 1)
+        if windows:
+            prev_lo, prev_hi = windows[-1]
+            if lo <= prev_hi + 1 and hi - prev_lo < 20:
+                gap = int(subtitles[lo]["start_ms"]) - int(subtitles[prev_hi]["end_ms"])
+                if gap <= 3500:
+                    windows[-1] = (prev_lo, max(hi, prev_hi))
+                    continue
+            lo = max(lo, prev_hi + 1)
+        if lo < hi:
             windows.append((lo, hi))
-
-    if not windows:
-        return [dict(x) for x in subtitles], {
-            "flagged_count": len(flagged),
-            "repaired_windows": 0,
-            "repaired_cues": 0,
-            "remaining_suspect_count": len(flagged),
-        }
 
     # Optionally translate ONLY the English cues in the flagged windows!
     hint_map: dict[str, str] = {}
-    if use_translation_hints or translator_fn is not None:
+    if windows and (use_translation_hints or translator_fn is not None):
         en_to_translate: list[str] = []
         seen_en: set[str] = set()
         for lo, hi in windows:
@@ -3463,8 +4556,8 @@ def repair_misaligned_bilingual_cues(
         return " ".join(p for p in parts if p)
 
     out_rows: list[dict[str, Any]] = []
-    repaired_windows = 0
-    repaired_cues = 0
+    repaired_windows = len(swaps)
+    repaired_cues = len(swapped)
     cursor = 0
 
     for lo, hi in windows:
@@ -3473,34 +4566,48 @@ def repair_misaligned_bilingual_cues(
         out_rows.extend(dict(subtitles[k]) for k in range(cursor, lo))
         win = subtitles[lo : hi + 1]
 
-        # Extract CN and EN atoms (expanding dual-speaker turns inside suspect windows)
+        # Extract CN and EN atoms (expanding dual-speaker turns inside suspect windows),
+        # using true unmerged track timestamps `_cn_s/_en_s` when preserved by `merge_two_subtitles`.
+        has_raw_times = any("_cn_s" in r and "_en_s" in r for r in win)
         cn_atoms: list[dict[str, Any]] = []
         en_atoms: list[dict[str, Any]] = []
         for r in win:
             zh_s = (r.get("zh") or "").strip()
             en_s = (r.get("en") or "").strip()
+            zt = _extract_spoken_turns_for_merge(zh_s) if zh_s else []
+            et = _extract_spoken_turns_for_merge(en_s) if en_s else []
+            # Keep an already-matched, non-staggered symmetric dual-speaker row intact so we don't
+            # break apart clean edge rows when repairing an adjacent shifted cluster.
+            keep_sym_intact = bool(zt and et and len(zt) == len(et) and not _turns_look_staggered(zt, et))
             if zh_s:
-                zt = _extract_spoken_turns_for_merge(zh_s)
-                if zt:
-                    cn_atoms.extend(_expand_cue_to_turns(r, "zh", zt))
+                c_base = dict(r, zh=zh_s, en="")
+                if "_cn_s" in r and "_cn_e" in r:
+                    c_base["start_ms"] = int(r["_cn_s"])
+                    c_base["end_ms"] = int(r["_cn_e"])
+                if zt and not keep_sym_intact:
+                    cn_atoms.extend(_expand_cue_to_turns(c_base, "zh", zt))
                 else:
-                    cn_atoms.append(dict(r, zh=zh_s, en=""))
+                    cn_atoms.append(c_base)
             if en_s:
-                et = _extract_spoken_turns_for_merge(en_s)
-                if et:
-                    en_atoms.extend(_expand_cue_to_turns(r, "en", et))
+                e_base = dict(r, zh="", en=en_s)
+                if "_en_s" in r and "_en_e" in r:
+                    e_base["start_ms"] = int(r["_en_s"])
+                    e_base["end_ms"] = int(r["_en_e"])
+                if et and not keep_sym_intact:
+                    en_atoms.extend(_expand_cue_to_turns(e_base, "en", et))
                 else:
-                    en_atoms.append(dict(r, zh="", en=en_s))
+                    en_atoms.append(e_base)
 
         m, k_en = len(cn_atoms), len(en_atoms)
-        if m == 0 or k_en == 0 or m > 18 or k_en > 18:
+        if m == 0 or k_en == 0 or m > 24 or k_en > 24:
             out_rows.extend(dict(r) for r in win)
             cursor = hi + 1
             continue
 
-        # Baseline score of original window
+        # Baseline score & substantial orphan count of original window
         old_sem = 0
         old_bad = 0
+        old_heavy_orphans = 0
         for r in win:
             zh_s = (r.get("zh") or "").strip()
             en_s = (r.get("en") or "").strip()
@@ -3511,6 +4618,10 @@ def repair_misaligned_bilingual_cues(
                     old_bad += 1
             else:
                 old_sem -= 900
+                if (zh_s and len(re.sub(r"[\s\W_]+", "", zh_s)) >= 5) or (
+                    en_s and len(_EN_WORD_RE.findall(en_s.lower())) >= 4
+                ):
+                    old_heavy_orphans += 1
 
         # Exact monotonic 2D DP inside the small local window
         NEG_INF = -10**12
@@ -3522,14 +4633,38 @@ def repair_misaligned_bilingual_cues(
             c_s, c_e = int(cn_atoms[ci1]["start_ms"]), int(cn_atoms[ci2 - 1]["end_ms"])
             e_s, e_e = int(en_atoms[ej1]["start_ms"]), int(en_atoms[ej2 - 1]["end_ms"])
             mid_dist = abs((c_s + c_e) * 0.5 - (e_s + e_e) * 0.5)
-            if mid_dist > 4500:
+            if mid_dist > 5500:
+                return NEG_INF
+            if not has_raw_times and abs(ci1 - ej1) > 4:
                 return NEG_INF
             zh_j = _join_merged_slice_texts([cn_atoms[x]["zh"] for x in range(ci1, ci2)])
             en_j = _join_merged_slice_texts([en_atoms[x]["en"] for x in range(ej1, ej2)])
             zh_h = " ".join(hint_map.get(en_atoms[x]["en"], "") for x in range(ej1, ej2)).strip()
             sem_sc, _ = _fast_bilingual_semantic_score(zh_j, en_j, zh_h)
-            time_sc = 1800 - int(round(mid_dist * 0.7))
-            multi_pen = -500 if (ci2 - ci1 > 1 or ej2 - ej1 > 1) else 0
+            if has_raw_times:
+                # True unmerged track timestamps: meaningful proximity weight
+                time_sc = 1200 - int(round(mid_dist * 0.45))
+            else:
+                # Already-merged rows share identical timestamps by construction; keep proximity
+                # as a gentle tie-breaker so fixing a 1-line shift isn't penalized -1000/row!
+                time_sc = 400 - int(round(mid_dist * 0.12))
+            multi_pen = -1100 if (ci2 - ci1 > 1 or ej2 - ej1 > 1) else 0
+            # Guard against dumping an unrelated full sentence onto an already-matched neighbor
+            # in (1, 2) or (2, 1) just to dodge a mismatch penalty elsewhere!
+            if ej2 - ej1 == 2 and ci2 - ci1 == 1:
+                u_z, u_e = _visual_lang_units(zh_j, en_j)
+                if u_e > u_z * 1.75 + 16:
+                    s_a, _ = _fast_bilingual_semantic_score(zh_j, en_atoms[ej1]["en"], hint_map.get(en_atoms[ej1]["en"], ""))
+                    s_b, _ = _fast_bilingual_semantic_score(zh_j, en_atoms[ej1 + 1]["en"], hint_map.get(en_atoms[ej1 + 1]["en"], ""))
+                    if s_a <= 0 or s_b <= 0:
+                        multi_pen -= 2400
+            elif ci2 - ci1 == 2 and ej2 - ej1 == 1:
+                u_z, u_e = _visual_lang_units(zh_j, en_j)
+                if u_z > u_e * 1.75 + 16:
+                    s_a, _ = _fast_bilingual_semantic_score(cn_atoms[ci1]["zh"], en_j, zh_h)
+                    s_b, _ = _fast_bilingual_semantic_score(cn_atoms[ci1 + 1]["zh"], en_j, zh_h)
+                    if s_a <= 0 or s_b <= 0:
+                        multi_pen -= 2400
             return sem_sc + time_sc + multi_pen
 
         for i in range(m + 1):
@@ -3540,14 +4675,14 @@ def repair_misaligned_bilingual_cues(
                 # Skip CN cue
                 if i < m:
                     zh_skip_len = len(re.sub(r"[\s\W_]+", "", cn_atoms[i]["zh"]))
-                    skip_pen = -1100 if zh_skip_len <= 4 else -2600
+                    skip_pen = -900 if zh_skip_len <= 4 else -2400
                     if cur_v + skip_pen > dp[i + 1][j]:
                         dp[i + 1][j] = cur_v + skip_pen
                         parent[i + 1][j] = (i, j, "skip_c")
                 # Skip EN cue (cheap for 1-2 word interjections like 'Ah.', 'Oh.', 'Yeah.')
                 if j < k_en:
                     en_skip_w = len(_EN_WORD_RE.findall(en_atoms[j]["en"].lower()))
-                    skip_pen = -900 if en_skip_w <= 2 else -2600
+                    skip_pen = -800 if en_skip_w <= 2 else -2400
                     if cur_v + skip_pen > dp[i][j + 1]:
                         dp[i][j + 1] = cur_v + skip_pen
                         parent[i][j + 1] = (i, j, "skip_e")
@@ -3574,17 +4709,22 @@ def repair_misaligned_bilingual_cues(
         rebuilt: list[dict[str, Any]] = []
         new_sem = 0
         new_bad = 0
+        new_heavy_orphans = 0
         for ci1, ci2, ej1, ej2, kind in ops:
             if kind == "skip_c":
                 row_c = dict(cn_atoms[ci1])
                 row_c["en"] = ""
                 rebuilt.append(row_c)
                 new_sem -= 900
+                if len(re.sub(r"[\s\W_]+", "", row_c["zh"])) >= 5:
+                    new_heavy_orphans += 1
             elif kind == "skip_e":
                 row_e = dict(en_atoms[ej1])
                 row_e["zh"] = ""
                 rebuilt.append(row_e)
                 new_sem -= 900
+                if len(_EN_WORD_RE.findall(row_e["en"].lower())) >= 4:
+                    new_heavy_orphans += 1
             else:
                 zh_j = _join_merged_slice_texts([cn_atoms[x]["zh"] for x in range(ci1, ci2)])
                 en_j = _join_merged_slice_texts([en_atoms[x]["en"] for x in range(ej1, ej2)])
@@ -3593,16 +4733,28 @@ def repair_misaligned_bilingual_cues(
                 new_sem += sc
                 if bad:
                     new_bad += 1
-                # Anchor timing on the EN span (which reflects spoken audio) when available
-                base_r = dict(en_atoms[ej1])
-                base_r["start_ms"] = int(en_atoms[ej1]["start_ms"])
-                base_r["end_ms"] = int(en_atoms[ej2 - 1]["end_ms"])
+                # Respect the chosen master track even when the local path changes.
+                # On already-merged subtitles without raw track times, never union two different
+                # row slots (which would double cue durations and create 100% overlaps).
+                cs, ce = int(cn_atoms[ci1]["start_ms"]), int(cn_atoms[ci2 - 1]["end_ms"])
+                es, ee = int(en_atoms[ej1]["start_ms"]), int(en_atoms[ej2 - 1]["end_ms"])
+                base_r = dict(cn_atoms[ci1] if time_base == "zh" else en_atoms[ej1])
+                eff_base = time_base if (has_raw_times or time_base != "union") else "en"
+                base_r["start_ms"], base_r["end_ms"] = _resolve_merged_times(
+                    cs, ce, es, ee, eff_base, es, ee
+                )
+                if has_raw_times:
+                    base_r.update(_cn_s=cs, _cn_e=ce, _en_s=es, _en_e=ee)
                 base_r["zh"] = zh_j
                 base_r["en"] = en_j
                 rebuilt.append(base_r)
 
-        if (new_bad < old_bad and new_sem >= old_sem + 1200) or (
-            new_bad <= old_bad and new_sem >= old_sem + 3000
+        heavy_ok = (new_heavy_orphans <= old_heavy_orphans) or (
+            new_bad < old_bad and new_sem >= old_sem + 2500
+        )
+        if heavy_ok and (
+            (new_bad < old_bad and new_sem >= old_sem + 900)
+            or (new_bad <= old_bad and new_sem >= old_sem + 1800)
         ):
             rebuilt.sort(key=lambda r: (int(r["start_ms"]), int(r["end_ms"])))
             out_rows.extend(rebuilt)
@@ -3616,12 +4768,22 @@ def repair_misaligned_bilingual_cues(
         cursor = hi + 1
 
     out_rows.extend(dict(subtitles[k]) for k in range(cursor, n))
-    reindex_subtitles(out_rows)
-    rem_suspect = len(detect_misaligned_bilingual_cues(out_rows))
+
+    # Cross-cue clause boundary rebalancing for straddling sentences/clauses
+    out_rows, rebalanced_cnt = _rebalance_cross_cue_boundaries(out_rows, hint_map)
+    if rebalanced_cnt > 0:
+        repaired_cues += rebalanced_cnt
+
+    if repaired_windows > 0 or rebalanced_cnt > 0:
+        reindex_subtitles(out_rows)
+        rem_suspect = len(detect_misaligned_bilingual_cues(out_rows))
+    else:
+        rem_suspect = len(flagged)
     return out_rows, {
-        "flagged_count": len(flagged),
+        "flagged_count": flagged_count,
         "repaired_windows": repaired_windows,
         "repaired_cues": repaired_cues,
+        "rebalanced_boundaries": rebalanced_cnt,
         "remaining_suspect_count": rem_suspect,
     }
 
@@ -3635,14 +4797,14 @@ def _find_best_orphan_neighbor(
     Otherwise return (-1, -999999).
     """
     cur = subs[idx]
-    if _is_top_pos(cur) or cur.get("motion"):
+    if _is_top_pos(cur) or cur.get("motion") or cur.get("credit"):
         return -1, -999999
     zh = (cur.get("zh") or "").strip()
     en = (cur.get("en") or "").strip()
     if not (bool(zh) ^ bool(en)):
         return -1, -999999
     single_txt = zh or en
-    if is_pure_sdh_noise(single_txt) or is_sdh_sound_cue(single_txt) or is_credits_or_watermark(single_txt):
+    if (zh and _is_zh_scene_note(zh)) or is_pure_sdh_noise(single_txt) or is_sdh_sound_cue(single_txt) or is_credits_or_watermark(single_txt):
         return -1, -999999
 
     c_s, c_e = int(cur["start_ms"]), int(cur["end_ms"])
@@ -3652,11 +4814,11 @@ def _find_best_orphan_neighbor(
         if nb < 0 or nb >= len(subs):
             continue
         other = subs[nb]
-        if _is_top_pos(other) or other.get("motion"):
+        if _is_top_pos(other) or other.get("motion") or other.get("credit"):
             continue
         o_zh = (other.get("zh") or "").strip()
         o_en = (other.get("en") or "").strip()
-        if is_credits_or_watermark(o_zh) or is_credits_or_watermark(o_en):
+        if _is_zh_scene_note(o_zh) or is_credits_or_watermark(o_zh) or is_credits_or_watermark(o_en):
             continue
         # Neighbor must have the language that cur is missing, AND also have cur's language
         # (classic 1-to-2 split where neighbor got paired and cur was left orphaned!)
@@ -3679,6 +4841,13 @@ def _find_best_orphan_neighbor(
             min_ov = -700
         elif en and _extract_dual_speaker_turns(o_zh) and not _extract_dual_speaker_turns(o_en):
             min_ov = -700
+        elif "_cn_s" in other and "_en_s" in other:
+            # With two source tracks, only overlap with the *opposite* line
+            # supports a split. A few frames of jitter or a wider output union
+            # should not attach an untranslated sentence to a complete pair.
+            src = "_en" if zh else "_cn"
+            ov = min(c_e, other[src + "_e"]) - max(c_s, other[src + "_s"])
+            min_ov = min(250, max(100, (c_e - c_s) // 4))
         if ov >= min_ov and ov > best_ov:
             best_ov = ov
             best_nb = nb

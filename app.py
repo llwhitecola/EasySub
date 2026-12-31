@@ -933,13 +933,28 @@ class DesktopBridgeApi:
                     if dash_st["orphan_dash_cleaned"] > 0:
                         summary_parts.append(f"清除单句冗余破折号 {dash_st['orphan_dash_cleaned']} 处")
 
+                # 1.8 Detect and realign locally shifted/misaligned bilingual pairs BEFORE orphan-merging
+                # so shifted chains ending in a single-language orphan align 1-to-1 instead of gluing wrongly!
+                online = options.get("online_anchors") is True
+                STATE.set_task(
+                    True,
+                    "正在使用在线翻译核对并纠偏中英错位…" if online else "正在扫描并纠偏中英语义错位…",
+                    46,
+                )
+                work, align_st = repair_misaligned_bilingual_cues(
+                    work,
+                    use_translation_hints=online,
+                )
+                if align_st["repaired_cues"] > 0:
+                    summary_parts.append(f"语义纠偏中英错位 {align_st['repaired_cues']} 处")
+
                 # 2. Fix 1-to-2 split-sentence orphans (merge or AI semantic split)
                 orphan_mode = options.get("orphan_mode", "merge")
                 if orphan_mode in ("merge", "ai_split"):
                     STATE.set_task(
                         True,
                         "正在合并断句孤行…" if orphan_mode == "merge" else "正在通过 AI 语义切分补齐断句孤行…",
-                        50,
+                        54,
                     )
                     work, fixed_orphans = fix_split_orphan_lines(
                         work,
@@ -954,19 +969,6 @@ class DesktopBridgeApi:
                         action_lbl = "吸附合并断句孤行" if orphan_mode == "merge" else "AI 切分对齐断句孤行"
                         summary_parts.append(f"{action_lbl} {fixed_orphans} 处")
 
-                # 2.2 Detect and realign locally shifted/misaligned bilingual pairs (semantic + optional translation hints)
-                online = options.get("online_anchors") is True
-                STATE.set_task(
-                    True,
-                    "正在使用在线翻译核对并纠偏中英错位…" if online else "正在扫描并纠偏中英语义错位…",
-                    56,
-                )
-                work, align_st = repair_misaligned_bilingual_cues(
-                    work,
-                    use_translation_hints=online,
-                )
-                if align_st["repaired_cues"] > 0:
-                    summary_parts.append(f"语义纠偏中英错位 {align_st['repaired_cues']} 处")
                 if align_st["remaining_suspect_count"] > 0 and not online:
                     summary_parts.append(
                         f"检测到 {align_st['remaining_suspect_count']} 句疑似错位（可勾选「在线词义对齐」翻译核对）"
@@ -1413,6 +1415,9 @@ class DesktopBridgeApi:
                     "matched_count": stats["matched_count"],
                     "unmatched_secondary": stats["unmatched_secondary"],
                     "detected_offset_ms": stats.get("detected_offset_ms", 0),
+                    "detected_warp_mode": stats.get("detected_warp_mode", "none"),
+                    "detected_drift_ms": stats.get("detected_drift_ms", 0),
+                    "detected_fps_ratio": stats.get("detected_fps_ratio", 1.0),
                     "repaired_mismatch_count": stats.get("repaired_mismatch_count", 0),
                     "suspect_mismatch_count": stats.get("suspect_mismatch_count", 0),
                 }
