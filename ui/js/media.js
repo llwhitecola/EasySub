@@ -1,7 +1,7 @@
 /* Opening video / audio, drag & drop, the media chip in the header. */
 
 import { byId, fmtTime } from "./util.js";
-import { isCurrent, jobMark, clearDemo, emit, invalidate, normalizeCues, on, ownCues, replaceCues, state, syncDuration } from "./store.js";
+import { isCurrent, jobMark, clearDemo, dominantMonoLang, emit, invalidate, normalizeCues, on, ownCues, replaceCues, state, syncDuration } from "./store.js";
 import { toast, withBusy } from "./feedback.js";
 import { call, callQuiet } from "./bridge.js";
 import { attachMedia, isPlaying, seekTo } from "./player.js";
@@ -169,11 +169,52 @@ async function loadWaveform(media) {
   }
 }
 
-/** Replace the list with a subtitle / project file. */
+export function mergeDetails(res) {
+  if (res.matched_count === undefined) return "";
+  const notes = [`配对 ${res.matched_count} 组`, `单独保留 ${res.unmatched_secondary || 0} 句`];
+  const seconds = (ms) => (ms / 1000).toFixed(2) + " 秒";
+  if (res.detected_warp_mode === "piecewise") {
+    const drift = res.detected_fps_ratio && res.detected_fps_ratio !== 1 ? "并修正时间漂移" : "";
+    notes.push(`已分段校准${drift}（各段偏移量最大相差 ${seconds(res.detected_drift_ms)}）`);
+  } else if (res.detected_warp_mode === "linear") {
+    notes.push(`已校准时间漂移（累计 ${seconds(res.detected_drift_ms)}）`);
+  } else if (res.detected_offset_ms) {
+    const direction = res.detected_offset_ms > 0 ? "早" : "晚";
+    notes.push(`已校准时差（原中文轨比外语轨${direction} ${seconds(Math.abs(res.detected_offset_ms))}）`);
+  }
+  if (res.repaired_mismatch_count) notes.push(`自动纠偏 ${res.repaired_mismatch_count} 处错位`);
+  if (res.suspect_mismatch_count) notes.push(`另有 ${res.suspect_mismatch_count} 句疑似错位，可在智能精修中核对`);
+  return "，" + notes.join("，");
+}
+
+/** Open or auto-merge a dropped subtitle / project file. */
 export async function loadSubtitleFile(path) {
   const mark = jobMark();
-  const res = await call("load_subtitle_by_path", path, "replace", "auto", "time", []);
-  return acceptReply(mark) && applyLoadedSubtitles(res);
+  const existing = ownCues();
+  const tryAutoMerge = existing.length > 0 && !/\.json$/i.test(path) && Boolean(dominantMonoLang(existing));
+  const res = tryAutoMerge
+    ? await call(
+        "load_subtitle_by_path",
+        path,
+        "auto_merge",
+        "auto",
+        byId("selMergeAlign")?.value || "time",
+        existing,
+        byId("selMergeBase")?.value || "union",
+        Math.max(0, Number(byId("numMergeTol")?.value) || 800),
+      )
+    : await call("load_subtitle_by_path", path, "replace", "auto", "time", []);
+  if (!acceptReply(mark)) return false;
+  if (res.ok && res.merged) {
+    if (res.warning) toast(res.warning, { type: "error", ms: 10000 });
+    replaceCues(res.subtitles, "合并双语", state.subtitleFileName ? {} : {
+      sourceName: res.file_name || "",
+      sourcePath: res.file_path || "",
+    });
+    toast(`已自动合入第二份字幕，共 ${res.count} 句${mergeDetails(res)}`, { type: "success", action: undoAction() });
+    return true;
+  }
+  return applyLoadedSubtitles(res);
 }
 
 function replaceImportedCues(res, label) {
@@ -226,13 +267,18 @@ function bindDrop() {
     depth++;
     const item = Array.from(e.dataTransfer.items || []).find((it) => it.kind === "file");
     const type = item?.type || "";
+    const mono = dominantMonoLang(ownCues());
     const [title, note] = /^video\//.test(type)
       ? ["松手，打开这部影片", "会自动提取声波与内嵌字幕，同名字幕也会一起载入"]
       : /^audio\//.test(type)
         ? ["松手，打开这段声音", "会自动提取声波，方便对照声音打轴"]
         : /text|json|subrip/.test(type)
-          ? ["松手，导入这份字幕", "会替换当前列表，可以撤销"]
-          : ["松手载入", "视频、音频或字幕文件"];
+          ? mono
+            ? ["松手，合入或导入这份字幕", "若为另一语种将自动合轴为双语；同语种或工程文件则替换当前列表（均可撤销）"]
+            : ["松手，导入这份字幕", "会替换当前列表，可以撤销"]
+          : mono
+            ? ["松手载入", "另一语种字幕将自动合轴成双语；影片或同语种字幕将直接打开"]
+            : ["松手载入", "视频、音频或字幕文件"];
     byId("dropTitle").textContent = title;
     byId("dropNote").textContent = note;
     curtain.classList.add("on");

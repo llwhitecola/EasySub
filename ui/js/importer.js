@@ -1,18 +1,19 @@
 /* Import dialog: open a file, merge a second file, pair rows in the table, paste text. */
 
 import { $$, byId, h } from "./util.js";
-import { jobMark, on, ownCues, replaceCues, state } from "./store.js";
+import { dominantMonoLang, jobMark, on, ownCues, replaceCues, state } from "./store.js";
 import { closeModal, openModal, toast, withBusy } from "./feedback.js";
 import { bindSeg } from "./controls.js";
 import { call } from "./bridge.js";
-import { applyLoadedSubtitles } from "./media.js";
+import { applyLoadedSubtitles, mergeDetails } from "./media.js";
 import { acceptReply, undoAction } from "./cues.js";
 
 let tabs = null;
 
-export function openImport(pane = "open") {
-  showPane(pane);
-  tabs.set(pane, { animate: false });
+export function openImport(pane = "") {
+  const target = pane || (dominantMonoLang(ownCues()) ? "merge" : "open");
+  showPane(target);
+  tabs.set(target, { animate: false });
   openModal("modalImport");
 }
 
@@ -21,8 +22,15 @@ function showPane(name) {
   if (name === "pair") byId("pairReport").hidden = true;
   if (name === "tracks") renderTracks();
   if (name === "paste") setTimeout(() => byId("txtPaste").focus(), 60);
-  const n = ownCues().length;
-  byId("mergeState").textContent = n ? `当前列表有 ${n} 句，会作为第一份字幕。` : "当前列表还没有你的字幕，请先打开第一份。";
+  const cues = ownCues();
+  const n = cues.length;
+  const mono = dominantMonoLang(cues);
+  const langLabel = mono === "zh" ? "中文" : mono === "en" ? "外语" : "";
+  byId("mergeState").textContent = n
+    ? (langLabel
+        ? `当前列表已有 ${n} 句${langLabel}字幕，将作为第一份字幕与你选择的文件合轴成双语。`
+        : `当前列表有 ${n} 句，会作为第一份字幕。`)
+    : "当前列表还没有你的字幕，请先打开第一份。";
 }
 
 async function pickReplace(btn) {
@@ -32,24 +40,6 @@ async function pickReplace(btn) {
     if (res.cancelled || !acceptReply(mark)) return;
     if (applyLoadedSubtitles(res)) closeModal("modalImport");
   });
-}
-
-function mergeDetails(res) {
-  if (res.matched_count === undefined) return "";
-  const notes = [`配对 ${res.matched_count} 组`, `单独保留 ${res.unmatched_secondary || 0} 句`];
-  const seconds = ms => (ms / 1000).toFixed(2) + " 秒";
-  if (res.detected_warp_mode === "piecewise") {
-    const drift = res.detected_fps_ratio && res.detected_fps_ratio !== 1 ? "并修正时间漂移" : "";
-    notes.push(`已分段校准${drift}（各段偏移量最大相差 ${seconds(res.detected_drift_ms)}）`);
-  } else if (res.detected_warp_mode === "linear") {
-    notes.push(`已校准时间漂移（累计 ${seconds(res.detected_drift_ms)}）`);
-  } else if (res.detected_offset_ms) {
-    const direction = res.detected_offset_ms > 0 ? "早" : "晚";
-    notes.push(`已校准时差（原中文轨比外语轨${direction} ${seconds(Math.abs(res.detected_offset_ms))}）`);
-  }
-  if (res.repaired_mismatch_count) notes.push(`自动纠偏 ${res.repaired_mismatch_count} 处错位`);
-  if (res.suspect_mismatch_count) notes.push(`另有 ${res.suspect_mismatch_count} 句疑似错位，可在智能精修中核对`);
-  return "，" + notes.join("，");
 }
 
 async function pickMerge(btn) {
@@ -196,7 +186,9 @@ function renderTracks() {
       ? `「${state.videoName}」包含 ${tracks.length} 条内嵌字幕轨道，但均为图形或暂不支持的格式。`
       : `「${state.videoName}」检测到 ${tracks.length} 条内嵌字幕轨道，但未能成功提取，详情见下方轨道状态。`;
 
-  const hasCues = ownCues().length > 0;
+  const cues = ownCues();
+  const hasCues = cues.length > 0;
+  const preferMerge = hasCues && Boolean(dominantMonoLang(cues));
   for (const t of tracks) {
     const tags = [];
     if (t.lang_name) tags.push(h("span", { class: "track-tag" }, t.lang_name));
@@ -206,11 +198,12 @@ function renderTracks() {
 
     const acts = h("div", { class: "track-acts" });
     if (t.extracted) {
-      const btnLoad = h("button", { class: "btn btn-primary btn-sm", type: "button" }, "载入");
+      const btnLoad = h("button", { class: preferMerge ? "btn btn-sm" : "btn btn-primary btn-sm", type: "button" }, preferMerge ? "替换载入" : "载入");
       btnLoad.addEventListener("click", () => loadTrack(t.sub_index, "replace", btnLoad));
-      const btnMerge = h("button", { class: "btn btn-sm", type: "button", disabled: !hasCues, "data-tip": hasCues ? "按时间合并到当前字幕列表，组成双语" : "请先载入一条字幕后再合并" }, "合入双语");
+      const btnMerge = h("button", { class: preferMerge ? "btn btn-primary btn-sm" : "btn btn-sm", type: "button", disabled: !hasCues, "data-tip": hasCues ? "按时间合并到当前字幕列表，组成双语" : "请先载入一条字幕后再合并" }, "合入双语");
       btnMerge.addEventListener("click", () => loadTrack(t.sub_index, "merge", btnMerge));
-      acts.append(btnLoad, btnMerge);
+      if (preferMerge) acts.append(btnMerge, btnLoad);
+      else acts.append(btnLoad, btnMerge);
     }
 
     list.append(
@@ -230,8 +223,8 @@ export function initImporter() {
   tabs = bindSeg(byId("importTabs"), showPane, "aria-selected");
   on("tracks-changed", renderTracks);
   on("cues", () => { if (!byId("modalImport").hidden) renderTracks(); });
-  on("open-import", (pane) => openImport(pane || "open"));
-  byId("btnOpenImport").addEventListener("click", () => openImport("open"));
+  on("open-import", (pane) => openImport(pane || ""));
+  byId("btnOpenImport").addEventListener("click", () => openImport());
   byId("btnPickReplace").addEventListener("click", (e) => pickReplace(e.currentTarget));
   byId("btnPickMerge").addEventListener("click", (e) => pickMerge(e.currentTarget));
   byId("btnPairPreview").addEventListener("click", (e) => pairRows(true, e.currentTarget));

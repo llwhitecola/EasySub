@@ -191,6 +191,34 @@ class PairTests(unittest.TestCase):
             self.assertLessEqual(a["end_ms"], b["start_ms"])
         self.assertEqual(max(r["end_ms"] - r["start_ms"] for r in paired), 1250)
 
+    def test_auto_merge_opposite_language_and_replace_same_language(self):
+        import tempfile
+        from app import DesktopBridgeApi
+
+        api = DesktopBridgeApi()
+        en_cues = [
+            dict(id=1, start_ms=1000, end_ms=2500, zh="", en="Hello world."),
+            dict(id=2, start_ms=3000, end_ms=4500, zh="", en="Good night."),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            zh_path = Path(tmp) / "chs.srt"
+            zh_path.write_text(
+                "1\n00:00:01,000 --> 00:00:02,500\n你好世界\n\n2\n00:00:03,000 --> 00:00:04,500\n晚安\n",
+                encoding="utf-8",
+            )
+            res = api.load_subtitle_by_path(str(zh_path), action="auto_merge", current_subtitles=en_cues)
+            self.assertTrue(res["ok"] and res.get("merged"))
+            self.assertEqual([(r["zh"], r["en"]) for r in res["subtitles"]], [("你好世界", "Hello world."), ("晚安", "Good night.")])
+
+            en2_path = Path(tmp) / "eng2.srt"
+            en2_path.write_text(
+                "1\n00:00:01,000 --> 00:00:02,500\nFresh line.\n",
+                encoding="utf-8",
+            )
+            res2 = api.load_subtitle_by_path(str(en2_path), action="auto_merge", current_subtitles=en_cues)
+            self.assertTrue(res2["ok"] and not res2.get("merged"))
+            self.assertEqual([r["en"] for r in res2["subtitles"]], ["Fresh line."])
+
 
 if __name__ == "__main__":
     unittest.main()

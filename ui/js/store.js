@@ -331,6 +331,26 @@ export const isCurrent = (mark) => mark.revision === revision && mark.media === 
 /** The list without the demo lines: placeholders are never part of someone's work. */
 export const ownCues = () => (state.isDemo ? [] : state.subtitles);
 
+/** Return 'zh' | 'en' if cues are predominantly single-language dialogue, else ''. */
+export function dominantMonoLang(cues = ownCues()) {
+  let zhOnly = 0;
+  let enOnly = 0;
+  let both = 0;
+  for (const c of cues || []) {
+    if (!c || isTop(c) || isMotion(c) || isCredit(c)) continue;
+    const z = trimmed(c.zh);
+    const e = trimmed(c.en);
+    if (z && e) both++;
+    else if (z) zhOnly++;
+    else if (e) enOnly++;
+  }
+  const total = zhOnly + enOnly + both;
+  if (!total || both > total * 0.15) return "";
+  if (zhOnly >= total * 0.7 && zhOnly > 0) return "zh";
+  if (enOnly >= total * 0.7 && enOnly > 0) return "en";
+  return "";
+}
+
 /** Drop untouched demo lines without leaving an undo step that could bring them back. */
 export function clearDemo() {
   if (!state.isDemo) return;

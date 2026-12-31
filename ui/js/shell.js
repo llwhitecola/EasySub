@@ -252,7 +252,7 @@ function bindKeys() {
         return byId("inpSearch").select();
       }
       if (key === "o") return openVideoDialog(byId("btnOpenVideo"));
-      if (key === "i" && !typing) return openImport("open");
+      if (key === "i" && !typing) return openImport();
       if (key === "s") return openExport();
       if (!typing && key === "z") {
         e.preventDefault();

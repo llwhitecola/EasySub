@@ -116,6 +116,35 @@ await new Promise(r => setTimeout(r, 0));
 assert.equal(state.embeddedTracks.length, 1);
 assert.equal(state.subtitles[0].zh, "内嵌中文字幕");
 
+// Dropping a second opposite-language subtitle auto-merges instead of overwriting!
+const { loadSubtitleFile } = await import("../ui/js/media.js");
+let seenAction = "";
+api.load_subtitle_by_path = async (_path, action) => {
+  seenAction = action;
+  return {
+    ok: true,
+    merged: true,
+    count: 1,
+    matched_count: 1,
+    unmatched_secondary: 0,
+    subtitles: [{ id: 1, start_ms: 0, end_ms: 1500, zh: "内嵌中文字幕", en: "Embedded EN" }],
+  };
+};
+assert.equal(store.dominantMonoLang(), "zh");
+await loadSubtitleFile("second.en.srt");
+assert.equal(seenAction, "auto_merge");
+assert.equal(state.subtitles[0].zh, "内嵌中文字幕");
+assert.equal(state.subtitles[0].en, "Embedded EN");
+assert.equal(store.dominantMonoLang(), "");
+// Once already bilingual, dropping a new file replaces as usual
+api.load_subtitle_by_path = async (_path, action) => {
+  seenAction = action;
+  return { ok: true, count: 1, file_name: "fresh.srt", subtitles: [{ id: 1, start_ms: 0, end_ms: 1200, zh: "新字幕", en: "" }] };
+};
+await loadSubtitleFile("fresh.srt");
+assert.equal(seenAction, "replace");
+assert.equal(state.subtitles[0].zh, "新字幕");
+
 const { drawCue } = await import("../ui/js/subs-render.js");
 const painted = [];
 const ctx = { measureText, save() {}, restore() {}, translate() {}, scale() {}, fillText: t => painted.push(t) };

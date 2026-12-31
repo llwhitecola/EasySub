@@ -1392,7 +1392,42 @@ class DesktopBridgeApi:
             warning = f"{warnings[0]} 共跳过 {len(warnings)} 行。" if warnings else ""
             if warning and not loaded:
                 return {"ok": False, "error": warning}
-            if action == "merge" and current_subtitles:
+
+            def _dominant_mono_lang(cues: list[dict[str, Any]]) -> str:
+                zh_only = en_only = both = 0
+                for c in cues:
+                    if c.get("pos") in ("top", "top_right") or c.get("motion") or c.get("credit"):
+                        continue
+                    z = (c.get("zh") or "").strip()
+                    e = (c.get("en") or "").strip()
+                    if z and e:
+                        both += 1
+                    elif z:
+                        zh_only += 1
+                    elif e:
+                        en_only += 1
+                total = zh_only + en_only + both
+                if not total or both > total * 0.15:
+                    return ""
+                if zh_only >= total * 0.70 and zh_only > 0:
+                    return "zh"
+                if en_only >= total * 0.70 and en_only > 0:
+                    return "en"
+                return ""
+
+            should_merge = False
+            if current_subtitles and loaded:
+                if action == "merge":
+                    should_merge = True
+                elif action == "auto_merge" and ext != ".json":
+                    cur_lang = _dominant_mono_lang(current_subtitles)
+                    new_lang = _dominant_mono_lang(loaded)
+                    if cur_lang and new_lang and cur_lang != new_lang:
+                        should_merge = True
+            elif action == "merge" and current_subtitles:
+                should_merge = True
+
+            if should_merge:
                 merged, stats = merge_two_subtitles(
                     current_subtitles,
                     loaded,
@@ -1406,6 +1441,7 @@ class DesktopBridgeApi:
                     STATE.subtitle_path = path
                 return {
                     "ok": True,
+                    "merged": True,
                     "file_name": path.name,
                     "file_path": str(path),
                     "file_stem": strip_subtitle_stem_tags(path.name),
